@@ -111,6 +111,54 @@ def test_codex_version_probe_keeps_stderr_diagnostics_separate(tmp_path):
     assert diagnostics == "WARNING: stale arg0 cleanup failed"
 
 
+@pytest.mark.parametrize(
+    ("supported_range", "codex_version", "accepted"),
+    [
+        ("^0.172.0", "0.172.0", True),
+        ("^0.172.0", "0.172.3", True),
+        ("^0.172.0", "0.173.0", False),
+        (None, "0.172.0", False),
+    ],
+)
+def test_codex_acp_compatibility_guard(
+    tmp_path, supported_range, codex_version, accepted
+):
+    """Reject an image CLI outside the installed adapter's declared range."""
+    package = tmp_path / "package.json"
+    metadata = {"dependencies": {}}
+    if supported_range is not None:
+        metadata["dependencies"]["@openai/codex"] = supported_range
+    package.write_text(json.dumps(metadata), encoding="utf-8")
+    npm_root = Path(
+        subprocess.check_output(["npm", "root", "-g"], text=True).strip()
+    )
+
+    result = subprocess.run(
+        [
+            "node",
+            str(repo_path("scripts/verify_codex_acp_compatibility.cjs")),
+            str(package),
+            codex_version,
+            str(npm_root / "npm/node_modules/semver"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert (result.returncode == 0) is accepted, result.stdout + result.stderr
+
+
+def test_dockerfile_runs_codex_acp_compatibility_guard():
+    """The tested guard must remain attached to the adapter install layer."""
+    dockerfile = repo_path("Dockerfile").read_text(encoding="utf-8")
+
+    assert (
+        "source=scripts/verify_codex_acp_compatibility.cjs," in dockerfile
+    )
+    assert "node /tmp/verify_codex_acp_compatibility.cjs" in dockerfile
+
+
 def test_agent_slurm_template_uses_the_submission_directory():
     guidance = resolve_source("/opt/AGENTS.md", "config/agents/AGENTS.md").read_text(
         encoding="utf-8"

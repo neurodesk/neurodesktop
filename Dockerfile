@@ -1065,8 +1065,9 @@ RUN echo "Installing neurocommand ref ${NEUROCOMMAND_REF}" \
 # their own runtime-only layer below so adapter updates do not rebuild
 # frontend assets. The adapter is installed without its bundled binary and
 # drives this install via CODEX_PATH. Validate CLI upgrades with the actual T3
-# and ACP initialization probes, especially outside the adapter dependency range.
-ARG CODEX_CLI_VERSION="0.167.0"
+# and ACP initialization probes; the adapter layer also enforces its declared
+# Codex dependency range.
+ARG CODEX_CLI_VERSION="0.172.0"
 ARG CLAUDE_CODE_VERSION="2.1.316"
 RUN npm_config_cache=/tmp/npm-root-cache npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
     && codex_installed_version="$(codex --version)" \
@@ -1187,11 +1188,15 @@ RUN --mount=type=bind,source=config/agents/t3-provider-bin,target=/tmp/t3-provid
 # CODEX_CLI_VERSION rather than its bundled dependency. The
 # size assertion fails the build if a future adapter release relocates its
 # vendored binary and reintroduces the duplicate.
-ARG CODEX_ACP_VERSION="2.6.0"
+ARG CODEX_ACP_VERSION="2.12.1"
 ARG CLAUDE_AGENT_ACP_VERSION="0.99.1"
-RUN npm_config_cache=/tmp/npm-acp-cache retry npm install -g \
+RUN --mount=type=bind,source=scripts/verify_codex_acp_compatibility.cjs,target=/tmp/verify_codex_acp_compatibility.cjs,ro \
+    npm_config_cache=/tmp/npm-acp-cache retry npm install -g \
     "@agentclientprotocol/codex-acp@${CODEX_ACP_VERSION}" \
     "@agentclientprotocol/claude-agent-acp@${CLAUDE_AGENT_ACP_VERSION}" \
+    && node /tmp/verify_codex_acp_compatibility.cjs \
+    "$(npm root -g)/@agentclientprotocol/codex-acp/package.json" \
+    "${CODEX_CLI_VERSION}" "$(npm root -g)/npm/node_modules/semver" \
     && rm -rf /root/.npm /tmp/npm-acp-cache /home/${NB_USER}/.npm \
     "$(npm root -g)"/@agentclientprotocol/*/node_modules/@openai/codex-* \
     "$(npm root -g)"/@agentclientprotocol/*/node_modules/@anthropic-ai/claude-agent-sdk-*-* \
