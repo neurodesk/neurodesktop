@@ -2,6 +2,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -109,6 +110,161 @@ def test_codex_version_probe_keeps_stderr_diagnostics_separate(tmp_path):
     assert code == 0
     assert version == "codex-cli 0.167.0"
     assert diagnostics == "WARNING: stale arg0 cleanup failed"
+
+
+@pytest.fixture(scope="module")
+def npm_semver_path() -> str:
+    npm_executable = shutil.which("npm")
+    assert npm_executable, "npm is required to resolve semver for compatibility guard tests"
+    completed = subprocess.run(
+        [
+            "node",
+            "-e",
+            (
+                "const fs = require('node:fs');"
+                "const { createRequire } = require('node:module');"
+                "const req = createRequire(fs.realpathSync(process.argv[1]));"
+                "process.stdout.write(req.resolve('semver'));"
+            ),
+            npm_executable,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return completed.stdout.strip()
+
+
+@pytest.mark.parametrize(
+    ("supported_range", "codex_version", "range_exception", "expected_code", "expected_output"),
+    [
+        ("^0.172.0", "0.172.0", "", 0, "satisfies codex-acp ^0.172.0"),
+        ("^0.172.0", "0.172.3", "", 0, "satisfies codex-acp ^0.172.0"),
+        ("^0.172.0", "0.173.0", "", 1, "outside codex-acp's supported range ^0.172.0"),
+        ("^0.172.0", "0.171.0", "", 1, "outside codex-acp's supported range ^0.172.0"),
+        ("^0.172.0", "0.172.1-alpha.1", "", 1, "outside codex-acp's supported range ^0.172.0"),
+        ("^0.172.1-alpha.0", "0.172.1-alpha.1", "", 0, "satisfies codex-acp ^0.172.1-alpha.0"),
+        ("^0.172.0", "0.173.0", "0.173.0", 0, "WARNING: Allowing Codex CLI 0.173.0"),
+        ("^0.172.0", "0.173.0", "0.172.9", 1, "does not match 0.173.0"),
+        ("^0.172.0", "0.172.0", "0.172.0", 0, "NOTE: CODEX_ACP_RANGE_EXCEPTION=0.172.0 is unnecessary"),
+        (None, "0.172.0", "", 1, "does not declare an @openai/codex dependency"),
+        (None, "0.172.0", "0.172.0", 1, "does not declare an @openai/codex dependency"),
+        ("", "0.172.0", "", 1, "invalid or unbounded @openai/codex range"),
+        ("", "0.172.0", "0.172.0", 1, "invalid or unbounded @openai/codex range"),
+        ("*", "0.172.0", "", 1, "invalid or unbounded @openai/codex range"),
+        ("*", "0.172.0", "0.172.0", 1, "invalid or unbounded @openai/codex range"),
+        ("latest", "0.172.0", "", 1, "invalid or unbounded @openai/codex range"),
+        ("latest", "0.172.0", "0.172.0", 1, "invalid or unbounded @openai/codex range"),
+        ("^0.172.0", "not-a-version", "", 2, "Invalid Codex CLI version"),
+    ],
+)
+def test_codex_acp_compatibility_guard(
+    tmp_path,
+    npm_semver_path,
+    supported_range,
+    codex_version,
+    range_exception,
+    expected_code,
+    expected_output,
+):
+    """Enforce codex-acp's declared @openai/codex semver range and explicit exceptions."""
+    package = tmp_path / "package.json"
+    metadata: dict[str, dict[str, str]] = {"dependencies": {}}
+    if supported_range is not None:
+        metadata["dependencies"]["@openai/codex"] = supported_range
+    package.write_text(json.dumps(metadata), encoding="utf-8")
+
+    cmd = [
+        "node",
+        str(repo_path("scripts/verify_codex_acp_compatibility.cjs")),
+        str(package),
+        codex_version,
+        npm_semver_path,
+        range_exception,
+    ]
+
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    combined = result.stdout + result.stderr
+
+    assert result.returncode == expected_code, combined
+    assert expected_output in combined
+
+
+def test_codex_acp_compatibility_guard_handles_relative_and_invalid_metadata(
+    tmp_path, npm_semver_path
+):
+    """Accept relative package.json paths and exit 2 on unreadable or invalid inputs."""
+    script = str(repo_path("scripts/verify_codex_acp_compatibility.cjs"))
+
+    valid = tmp_path / "package.json"
+    valid.write_text(
+        json.dumps({"dependencies": {"@openai/codex": "^0.172.0"}}),
+        encoding="utf-8",
+    )
+    rel_result = subprocess.run(
+        ["node", script, "package.json", "0.172.0", npm_semver_path],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rel_result.returncode == 0, rel_result.stdout + rel_result.stderr
+
+    null_pkg = tmp_path / "null.json"
+    null_pkg.write_text("null\n", encoding="utf-8")
+    null_result = subprocess.run(
+        ["node", script, str(null_pkg), "0.172.0", npm_semver_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert null_result.returncode == 2
+    assert "is not a JSON object" in null_result.stderr
+
+    malformed_pkg = tmp_path / "malformed.json"
+    malformed_pkg.write_text("{not-json\n", encoding="utf-8")
+    malformed_result = subprocess.run(
+        ["node", script, str(malformed_pkg), "0.172.0", npm_semver_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert malformed_result.returncode == 2
+    assert "Unable to read Codex compatibility metadata" in malformed_result.stderr
+
+    bad_semver = tmp_path / "bad_semver.json"
+    bad_semver.write_text("{}\n", encoding="utf-8")
+    bad_semver_result = subprocess.run(
+        ["node", script, str(valid), "0.172.0", str(bad_semver)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_semver_result.returncode == 2
+    assert "does not export valid, validRange, and satisfies" in bad_semver_result.stderr
+
+    missing_result = subprocess.run(
+        ["node", script, str(tmp_path / "missing.json"), "0.172.0", npm_semver_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_result.returncode == 2
+    assert "Unable to read Codex compatibility metadata" in missing_result.stderr
+
+
+def test_dockerfile_runs_codex_acp_compatibility_guard():
+    """The tested guard must run before removing the adapter's vendored binary."""
+    dockerfile = repo_path("Dockerfile").read_text(encoding="utf-8")
+
+    assert (
+        "source=scripts/verify_codex_acp_compatibility.cjs," in dockerfile
+    )
+    assert 'ARG CODEX_ACP_RANGE_EXCEPTION=""' in dockerfile
+    assert '"${CODEX_ACP_RANGE_EXCEPTION}"' in dockerfile
+    guard_pos = dockerfile.index("node /tmp/verify_codex_acp_compatibility.cjs")
+    cleanup_pos = dockerfile.index("node_modules/@openai/codex-*")
+    assert guard_pos < cleanup_pos
 
 
 def test_agent_slurm_template_uses_the_submission_directory():

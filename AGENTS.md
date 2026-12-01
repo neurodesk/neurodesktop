@@ -75,7 +75,8 @@
   See [image release validation](docs/testing.md#image-release-validation).
 
 - Coding-agent CLI upgrades must pass the installed-image T3 and ACP initialization
-  probes; check adapter dependency ranges and record any deliberate exception.
+  probes; check adapter dependency ranges and record any deliberate exception
+  with `CODEX_ACP_RANGE_EXCEPTION` matching `CODEX_CLI_VERSION`.
 
 - Preserve the package-only sudo default and private VS Code socket. For startup
   privilege or desktop credential changes, follow

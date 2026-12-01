@@ -217,7 +217,10 @@
         "@agentclientprotocol/codex-acp",
         "@agentclientprotocol/claude-agent-acp"
       ],
-      "groupName": "coding agents"
+      "groupName": "coding agents",
+      "prBodyNotes": [
+        "If the build fails the codex-acp range guard, wait for a matching adapter release or set `CODEX_ACP_RANGE_EXCEPTION` to `CODEX_CLI_VERSION` after the installed ACP and T3 probes pass."
+      ]
     },
     {
       "description": "The agentic maintenance worker image is CI tooling, reviewed apart from the user image.",

@@ -1030,8 +1030,11 @@ requests a session without credentials or a model prompt. For Codex and Claude,
 an executable shim records the arguments before running the image CLI. A
 successful session or the protocol's authentication-required response is
 accepted only after the expected CLI invocation is observed. Other errors,
-process exits, and timeouts fail the test. This check covers adapter upgrades
-that use an image CLI outside the adapter's declared dependency range.
+process exits, and timeouts fail the test. The adapter build layer enforces the
+pinned `codex-acp` package's declared `@openai/codex` semver range (unless
+`CODEX_ACP_RANGE_EXCEPTION` explicitly matches `CODEX_CLI_VERSION` for a
+deliberate exception), and this runtime probe verifies that the selected CLI
+initializes an ACP session.
 Both image builds require `codex --version` to succeed and match the requested
 pin. Checkout tests execute these guards against matching, stale, and failing
 CLIs. The installed test compares the executable's stdout with its global npm
