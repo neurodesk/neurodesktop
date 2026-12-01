@@ -3,27 +3,12 @@
 
 import os
 from pathlib import Path
-import re
 import sys
 
 SOCKET = Path("/run/neurodesktop-virgl/vtest.sock")
 CLIENT_SOCKET = "/tmp/.virgl_test"
-MANIFEST = Path("/etc/neurodesktop/gpu-containers.tsv")
 RUNTIME_DIR = Path("/opt/apptainer/bin")
 SERVER = "/usr/bin/virgl_test_server"
-
-# Apptainer action options with a separate value. Keep those values out of
-# image detection, including when a bind or overlay itself ends in .sif.
-VALUE_OPTIONS = set("""
-    --app --bind -B --mount --home -H --overlay -o --scratch -S --workdir -W
-    --shell -s --cwd --pwd --hostname --network --network-args --dns
-    --security --apply-cgroups --containlibs --fusemount --tmpdir --no-mount
-    --add-caps --drop-caps --env --env-file --blkio-weight --blkio-weight-device
-    --cpu-shares --cpus --cpuset-cpus --cpuset-mems --memory
-    --memory-reservation --memory-swap --pids-limit --runscript-timeout
-    --netns-path --device --cdi-dirs
-""".split())
-
 
 def render_node(
     driver: Path = Path("/sys/bus/virtio/drivers/virtio_gpu"),
@@ -48,73 +33,31 @@ def render_node(
     return None
 
 
-def action_image(args: list[str]) -> tuple[int, str] | None:
-    # Global logging flags may precede the action. An unrecognized operation
-    # or global option operand leaves the original invocation intact.
-    for index, arg in enumerate(args):
+def runtime_args(args: list[str], socket: Path) -> list[str]:
+    if not socket.is_socket():
+        return args
+
+    # Global logging flags may precede the action. Only commands that enter
+    # a container need the render socket and client environment.
+    for action, arg in enumerate(args):
         if arg.startswith("-"):
             continue
         if arg not in {"exec", "run", "shell"}:
-            return None
-        action = index
-        break
-    else:
-        return None
-
-    remaining = iter(args[action + 1:])
-    for arg in remaining:
-        if arg in VALUE_OPTIONS:
-            next(remaining, None)
-        elif arg == "--":
-            image = next(remaining, None)
-            return (action, image) if image else None
-        elif not arg.startswith("-"):
-            return action, arg
-    return None
-
-
-def allowlisted(image: str, manifest: Path) -> bool:
-    if "://" in image or not Path(image).is_file():
-        return False
-    try:
-        rows = manifest.read_text().splitlines()
-    except FileNotFoundError:
-        return False
-
-    for row in rows:
-        fields = row.partition("#")[0].split()
-        if len(fields) != 2:
-            continue
-        target, version = map(re.escape, fields)
-        pattern = rf"{target}_{version}(?:_[0-9]{{8}})?\.(?:sif|simg)"
-        if re.fullmatch(pattern, Path(image).name):
-            return True
-    return False
-
-
-def runtime_args(args: list[str], socket: Path, manifest: Path) -> list[str]:
-    if not socket.is_socket():
-        return args
-    launch = action_image(args)
-    if launch is None:
-        return args
-    action, image = launch
-    if not allowlisted(image, manifest):
-        return args
-
-    # Bind after Apptainer sets up /tmp, including when a launcher supplies a
-    # different /tmp. Both older and newer Mesa clients can use the same path.
-    settings = ("LIBGL_DRI3_DISABLE=1,LIBGL_ALWAYS_SOFTWARE=1,"
-                f"GALLIUM_DRIVER=virpipe,VTEST_SOCKET_NAME={CLIENT_SOCKET}")
-    return [*args[:action + 1], "--bind", f"{socket}:{CLIENT_SOCKET}:ro",
-            "--env", settings, *args[action + 1:]]
+            return args
+        # Bind after Apptainer sets up /tmp, including a custom /tmp.
+        # Old and new Mesa clients can use the same path.
+        settings = ("LIBGL_DRI3_DISABLE=1,LIBGL_ALWAYS_SOFTWARE=1,"
+                    f"GALLIUM_DRIVER=virpipe,VTEST_SOCKET_NAME={CLIENT_SOCKET}")
+        return [*args[:action + 1], "--bind", f"{socket}:{CLIENT_SOCKET}:ro",
+                "--env", settings, *args[action + 1:]]
+    return args
 
 
 def main() -> int:
     invoked_as = Path(sys.argv[0]).name
     if invoked_as in {"apptainer", "singularity"}:
         runtime = str(RUNTIME_DIR / invoked_as)
-        os.execv(runtime, [runtime, *runtime_args(sys.argv[1:], SOCKET, MANIFEST)])
+        os.execv(runtime, [runtime, *runtime_args(sys.argv[1:], SOCKET)])
 
     node = render_node()
     if sys.argv[1:] == ["check"]:

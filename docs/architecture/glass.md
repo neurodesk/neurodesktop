@@ -66,13 +66,14 @@ unprivileged `virgl_test_server` on the corresponding render node. The bridge
 runs with the desktop service and listens in a private runtime directory. A
 software-only VM skips the bridge.
 
-The Apptainer and Singularity launchers pass the socket and Mesa settings to
-local SIF/SIMG releases listed in `/etc/neurodesktop/gpu-containers.tsv`.
-The allowlist uses the exact release target and version. Architecture variants
-such as `qupath_arm64` have their own release targets. The bridge settings
-apply to the individual invocation, including when the application uses
-`--cleanenv` or a custom temporary directory. A launch without an eligible
-release or a ready bridge uses the image's normal graphics settings.
+When the bridge socket is ready, the Apptainer and Singularity launchers
+supply it and the Mesa client settings to `exec`, `run`, and `shell`
+commands. These settings apply to the individual invocation, including
+launches with `--cleanenv` or a custom temporary directory. Application
+compatibility depends on the graphics libraries in the image. Selecting
+software mode in NeurodeskAppX uses the image's normal graphics settings.
+The empty `/etc/neurodesktop/gpu-containers.tsv` file satisfies a startup
+check in older NeurodeskAppX binaries.
 
 VirGL acceptance requires a known release launched through its usual
 Neurodesk entry point. Check the renderer from within that application and

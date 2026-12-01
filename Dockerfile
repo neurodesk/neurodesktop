@@ -1861,7 +1861,8 @@ RUN find /opt/neurodesktop/glass -type f -exec chmod 0644 {} + \
     && install -m 0644 /opt/neurodesktop/glass/neurodesktop-jupyter.service /etc/systemd/system/ \
     && install -m 0644 /opt/neurodesktop/glass/glass.target /etc/systemd/system/ \
     && install -m 0644 /opt/neurodesktop/glass/neurodesktop-virgl.service /etc/systemd/system/ \
-    && install -D -m 0644 /opt/neurodesktop/glass/gpu-containers.tsv /etc/neurodesktop/gpu-containers.tsv \
+    # Older NeurodeskAppX binaries check that this file exists.
+    && install -D -m 0644 /dev/null /etc/neurodesktop/gpu-containers.tsv \
     && install -D -m 0755 /opt/neurodesktop/glass/virgl.py /usr/local/libexec/neurodesktop-container-runtime \
     && ln -sfn /usr/local/libexec/neurodesktop-container-runtime /usr/local/bin/apptainer \
     && ln -sfn /usr/local/libexec/neurodesktop-container-runtime /usr/local/bin/singularity \

@@ -50,19 +50,11 @@ def endpoint():
 
 
 @pytest.mark.parametrize("launcher", ["apptainer", "singularity"])
-def test_scopes_socket_and_mesa_to_an_exact_allowed_launch(tmp_path, monkeypatch, endpoint, launcher):
-    image = tmp_path / "qupath_arm64_0.7.0_20261013.simg"
-    image.touch()
-    manifest = tmp_path / "gpu-containers.tsv"
-    manifest.write_text("qupath\t0.7.0\n")
+def test_dispatches_an_arbitrarily_named_image(monkeypatch, endpoint, launcher):
     args = ["--silent", "exec", "--cleanenv", "--bind", "/custom-tmp:/tmp",
-            "--pwd", "/work", str(image), "QuPath", "a file.sif"]
-    assert virgl.runtime_args(args, endpoint, manifest) == args
-
-    manifest.write_text("qupath\t0.7.0\nqupath_arm64\t0.7.0\n")
+            "--pwd", "/work", "/data/new build.sif", "viewer", "a file.sif"]
     monkeypatch.setattr(virgl.sys, "argv", [f"/usr/local/bin/{launcher}", *args])
     monkeypatch.setattr(virgl, "SOCKET", endpoint)
-    monkeypatch.setattr(virgl, "MANIFEST", manifest)
     dispatched = []
     monkeypatch.setattr(virgl.os, "execv", lambda path, argv: dispatched.append((path, argv)))
     virgl.main()
@@ -75,32 +67,21 @@ def test_scopes_socket_and_mesa_to_an_exact_allowed_launch(tmp_path, monkeypatch
         *args[2:],
     ])]
 
-    endpoint.unlink()
-    assert virgl.runtime_args(args, endpoint, manifest) == args
-
 
 @pytest.mark.parametrize("command", ["run", "shell"])
-def test_injects_before_end_of_options(tmp_path, command, endpoint):
-    image = tmp_path / "mrtrix3_3.0.8.sif"
-    image.touch()
-    manifest = tmp_path / "gpu-containers.tsv"
-    manifest.write_text("mrtrix3\t3.0.8 # release\n")
-    args = [command, "--", str(image)]
-    amended = virgl.runtime_args(args, endpoint, manifest)
+def test_injects_before_end_of_options(command, endpoint):
+    args = [command, "--", "/data/viewer_arm64.simg"]
+    amended = virgl.runtime_args(args, endpoint)
     assert amended[1] == "--bind"
     assert amended[-2:] == args[-2:]
 
 
-def test_ignores_an_image_in_an_overlay_flag_or_command_argument(tmp_path, endpoint):
-    allowed = tmp_path / "mrtrix3_3.0.8_20260107.sif"
-    other = tmp_path / "mrtrix3_3.0.80_20260107.sif"
-    for image in (allowed, other):
-        image.touch()
-    manifest = tmp_path / "gpu-containers.tsv"
-    manifest.write_text("mrtrix3\t3.0.8\n")
-    for args in (
-        ["exec", "--overlay", str(allowed), str(other), "app", str(allowed)],
-        ["exec", str(other), "app", str(allowed)],
-        ["inspect", str(allowed)],
-    ):
-        assert virgl.runtime_args(args, endpoint, manifest) == args
+def test_preserves_software_launch_without_a_socket(tmp_path):
+    args = ["exec", "/data/viewer.sif", "viewer"]
+    assert virgl.runtime_args(args, tmp_path / "missing") == args
+
+
+@pytest.mark.parametrize("operation", ["inspect", "build", "pull", "instance"])
+def test_non_launch_commands_remain_intact(operation, endpoint):
+    args = ["--silent", operation, "/data/viewer.sif", "exec"]
+    assert virgl.runtime_args(args, endpoint) == args

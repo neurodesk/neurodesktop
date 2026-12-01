@@ -35,7 +35,9 @@ def test_glass_support_is_installed_but_not_enabled_for_container_startup():
         assert path.resolve() == wrapper
         version = subprocess.check_output([str(path), "--version"], text=True)
         assert version.strip()
-    assert Path("/etc/neurodesktop/gpu-containers.tsv").stat().st_uid == 0
+    compatibility_file = Path("/etc/neurodesktop/gpu-containers.tsv")
+    assert compatibility_file.stat().st_uid == 0
+    assert compatibility_file.stat().st_size == 0
     assert not Path("/etc/systemd/system/default.target").is_symlink() or (
         "glass.target" not in os.readlink("/etc/systemd/system/default.target"))
     assert not Path("/etc/systemd/system/multi-user.target.wants/neurodesktop-glass.service").exists()
