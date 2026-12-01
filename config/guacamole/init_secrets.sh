@@ -52,8 +52,15 @@ _neurodesk_init_secrets() {
             ;;
     esac
 
-    mkdir -p "${GUACAMOLE_HOME_LOCAL}" "${SECRETS_DIR}" 2>/dev/null || true
-    chmod 700 "${SECRETS_DIR}" 2>/dev/null || true
+    if ! mkdir -p "${GUACAMOLE_HOME_LOCAL}" "${SECRETS_DIR}"; then
+        echo "[ERROR] Failed to create private Guacamole state directories." >&2
+        return 1
+    fi
+    if [ -L "${SECRETS_DIR}" ] || [ ! -d "${SECRETS_DIR}" ] \
+        || ! chmod 700 "${SECRETS_DIR}"; then
+        echo "[ERROR] Guacamole secrets directory is not a private directory: ${SECRETS_DIR}" >&2
+        return 1
+    fi
 
     _neurodesk_random_token() {
         local length="${1:-24}"
@@ -70,8 +77,13 @@ _neurodesk_init_secrets() {
         local path="$1"
         local length="${2:-24}"
         local secret
+        if { [ -e "${path}" ] || [ -L "${path}" ]; } \
+            && { [ ! -f "${path}" ] || [ -L "${path}" ]; }; then
+            echo "[ERROR] Refusing unsafe Guacamole credential file: ${path}" >&2
+            return 1
+        fi
         if [ -s "${path}" ]; then
-            secret="$(cat "${path}")"
+            secret="$(cat "${path}")" || return 1
             # Older container builds may have written a longer-than-requested
             # value (e.g. 24-char VNC token that got truncated inconsistently
             # between vncpasswd and libguac-client-vnc). Regenerate in that
@@ -79,14 +91,16 @@ _neurodesk_init_secrets() {
             if [ "${#secret}" -ne "${length}" ]; then
                 secret="$(_neurodesk_random_token "${length}")"
                 umask 077
-                printf '%s' "${secret}" > "${path}"
-                chmod 600 "${path}" 2>/dev/null || true
+                printf '%s' "${secret}" > "${path}" || return 1
             fi
         else
             secret="$(_neurodesk_random_token "${length}")"
             umask 077
-            printf '%s' "${secret}" > "${path}"
-            chmod 600 "${path}" 2>/dev/null || true
+            printf '%s' "${secret}" > "${path}" || return 1
+        fi
+        if ! chmod 600 "${path}"; then
+            echo "[ERROR] Failed to make Guacamole credential owner-only: ${path}" >&2
+            return 1
         fi
         printf '%s' "${secret}"
     }
@@ -128,7 +142,10 @@ _neurodesk_init_secrets() {
         echo "[ERROR] Failed to copy ${MAPPING_TEMPLATE} to ${MAPPING_FILE}" >&2
         return 1
     fi
-    chmod 600 "${MAPPING_FILE}" 2>/dev/null || true
+    if ! chmod 600 "${MAPPING_FILE}"; then
+        echo "[ERROR] Failed to make ${MAPPING_FILE} owner-only." >&2
+        return 1
+    fi
 
     # Only root startup provisions the OS account. Shared-host sessions must
     # never reuse a template password or change a host account's credentials.
@@ -176,26 +193,37 @@ PY
             echo "[ERROR] Failed to write ${PROPERTIES_FILE}" >&2
             return 1
         }
-        chmod 600 "${PROPERTIES_FILE}" 2>/dev/null || true
+    fi
+    if ! chmod 600 "${PROPERTIES_FILE}"; then
+        echo "[ERROR] Failed to make ${PROPERTIES_FILE} owner-only." >&2
+        return 1
     fi
 
     # Generate / load persistent secrets.
     local web_user="${NB_USER:-jovyan}"
+    if { [ -e "${WEB_USER_FILE}" ] || [ -L "${WEB_USER_FILE}" ]; } \
+        && { [ ! -f "${WEB_USER_FILE}" ] || [ -L "${WEB_USER_FILE}" ]; }; then
+        echo "[ERROR] Refusing unsafe Guacamole credential file: ${WEB_USER_FILE}" >&2
+        return 1
+    fi
     if [ ! -s "${WEB_USER_FILE}" ]; then
         umask 077
-        printf '%s' "${web_user}" > "${WEB_USER_FILE}"
-        chmod 600 "${WEB_USER_FILE}" 2>/dev/null || true
+        printf '%s' "${web_user}" > "${WEB_USER_FILE}" || return 1
     else
-        web_user="$(cat "${WEB_USER_FILE}")"
+        web_user="$(cat "${WEB_USER_FILE}")" || return 1
+    fi
+    if ! chmod 600 "${WEB_USER_FILE}"; then
+        echo "[ERROR] Failed to make Guacamole credential owner-only: ${WEB_USER_FILE}" >&2
+        return 1
     fi
 
     local web_password vnc_password
-    web_password="$(_neurodesk_load_or_create_secret "${WEB_PASS_FILE}" 24)"
+    web_password="$(_neurodesk_load_or_create_secret "${WEB_PASS_FILE}" 24)" || return 1
     # VNC's VncAuth is DES-based with a fixed 8-byte key: vncpasswd and every
     # libvnc client truncate past 8 anyway, so generating longer strings just
     # introduces a risk of mismatched truncation between the Xvnc stored value
     # and what Guacamole sends. Keep it at exactly 8 random alphanumerics.
-    vnc_password="$(_neurodesk_load_or_create_secret "${VNC_PASS_FILE}" 8)"
+    vnc_password="$(_neurodesk_load_or_create_secret "${VNC_PASS_FILE}" 8)" || return 1
 
     if ! _neurodesk_update_authorize "${web_user}" "${web_password}"; then
         echo "[ERROR] Failed to update Guacamole <authorize> in ${MAPPING_FILE}" >&2

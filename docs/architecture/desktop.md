@@ -98,8 +98,10 @@ port. Its root service starts during initialization so the notebook user does
 not need sudo access to service management. Guacamole and the desktop session
 still start when their launcher opens. Local Slurm and CVMFS retain their root
 startup worker. Guacamole web and VNC credentials remain separate per-user
-secrets. See [startup privileges](../environment-variables.md#startup-privileges)
-for the package-only sudo policy.
+secrets. Startup repairs persisted credential files to mode `0600` and refuses
+linked or non-regular credential paths rather than reusing unsafe state. See
+[startup privileges](../environment-variables.md#startup-privileges) for the
+package-only sudo policy.
 
 Guacamole's Tomcat HTTP connector also listens only on `127.0.0.1`. Each
 launcher configures its per-user port and loopback address together, disables

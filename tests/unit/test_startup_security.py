@@ -29,6 +29,20 @@ def account():
     return SimpleNamespace(pw_name="jovyan", pw_uid=1000, pw_gid=100)
 
 
+def init_secrets_script(tmp_path):
+    script = resolve_source(
+        "/opt/neurodesktop/init_secrets.sh", "config/guacamole/init_secrets.sh"
+    ).read_text()
+    templates = repo_path("config/guacamole")
+    script = script.replace("/etc/guacamole/", str(templates) + "/")
+    script = script.replace(
+        "/run/neurodesktop/rdp/", str(tmp_path / "credentials") + "/"
+    )
+    path = tmp_path / "init_secrets.sh"
+    path.write_text(script)
+    return path
+
+
 def test_rdp_password_is_random_persistent_and_not_in_process_arguments(security):
     module, calls = security
     module.configure_rdp(account(), "3391")
@@ -97,18 +111,13 @@ def test_restrictive_umask_still_allows_runtime_directory_traversal(security):
 
 @pytest.mark.parametrize("provisioned", [True, False])
 def test_guacamole_uses_only_provisioned_os_credential(tmp_path, provisioned):
-    script = resolve_source("/opt/neurodesktop/init_secrets.sh", "config/guacamole/init_secrets.sh").read_text()
-    templates = repo_path("config/guacamole")
-    script = script.replace("/etc/guacamole/", str(templates) + "/")
-    script = script.replace("/run/neurodesktop/rdp/", str(tmp_path / "credentials") + "/")
     credentials = tmp_path / "credentials" / str(os.getuid())
     credentials.mkdir(parents=True)
     username = pwd.getpwuid(os.getuid()).pw_name
     if provisioned:
         (credentials / "username").write_text(username)
         (credentials / "password").write_text("a" * 48)
-    path = tmp_path / "init_secrets.sh"
-    path.write_text(script)
+    path = init_secrets_script(tmp_path)
     home = tmp_path / "home"
     env = {**os.environ, "HOME": str(home), "NB_USER": username,
            "GUACAMOLE_HOME": str(home / "guacamole"), "NEURODESKTOP_DESKTOP_BACKEND": "rdp"}
@@ -122,6 +131,61 @@ def test_guacamole_uses_only_provisioned_os_credential(tmp_path, provisioned):
             assert params["username"] == username
         else:
             assert connections == []
+
+
+def test_guacamole_repairs_reused_credential_permissions(tmp_path):
+    path = init_secrets_script(tmp_path)
+    home = tmp_path / "home"
+    secrets = home / ".neurodesk/secrets"
+    secrets.mkdir(parents=True)
+    credentials = {
+        "guacamole_web_user": pwd.getpwuid(os.getuid()).pw_name,
+        "guacamole_web_password": "a" * 24,
+        "vnc_password": "b" * 8,
+    }
+    for name, value in credentials.items():
+        credential = secrets / name
+        credential.write_text(value)
+        credential.chmod(0o644)
+
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "NB_USER": credentials["guacamole_web_user"],
+        "GUACAMOLE_HOME": str(home / "guacamole"),
+    }
+    subprocess.run(["bash", str(path)], env=env, capture_output=True, check=True)
+
+    for name, value in credentials.items():
+        credential = secrets / name
+        assert credential.read_text() == value
+        assert credential.stat().st_mode & 0o777 == 0o600
+
+
+def test_guacamole_rejects_linked_credential_file(tmp_path):
+    path = init_secrets_script(tmp_path)
+    home = tmp_path / "home"
+    secrets = home / ".neurodesk/secrets"
+    secrets.mkdir(parents=True)
+    target = tmp_path / "shared-password"
+    target.write_text("a" * 24)
+    target.chmod(0o644)
+    (secrets / "guacamole_web_password").symlink_to(target)
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "NB_USER": pwd.getpwuid(os.getuid()).pw_name,
+        "GUACAMOLE_HOME": str(home / "guacamole"),
+    }
+
+    result = subprocess.run(
+        ["bash", str(path)], env=env, capture_output=True, text=True
+    )
+
+    assert result.returncode != 0
+    assert "Refusing unsafe Guacamole credential file" in result.stderr
+    assert target.read_text() == "a" * 24
+    assert target.stat().st_mode & 0o777 == 0o644
 
 
 def test_package_policy_removes_both_legacy_full_sudo_rules(security):
