@@ -456,7 +456,7 @@ reviewed; the Dockerfile itself is authoritative.
   `8dccb39808f8a1b77712a9a5773a7d2601a56683`
 - `GUACAMOLE_VERSION`, `TOMCAT_REL`, `TOMCAT_VERSION`,
   `TOMCAT_MIGRATION_VERSION`: Guacamole release (`1.6.0`) and the Tomcat
-  major/exact/migration-tool versions serving it (`11`, `11.0.27`, `1.0.13`)
+  major/exact/migration-tool versions serving it (`11`, `11.0.29`, `1.0.13`)
 - `VIRTUALGL_VERSION`, `VIRTUALGL_AMD64_SHA256`, `VIRTUALGL_ARM64_SHA256`:
   VirtualGL release and architecture-specific Debian package checksums.
   The version defaults to `3.1.5`; update its verified checksums together with
