@@ -119,3 +119,12 @@ vulnerabilities:
       Denial of service from socket reference-count memory ordering in the
       kernel. linux-libc-dev only installs kernel headers; containers run the
       host kernel, so the image ships none of the affected networking code.
+  - id: CVE-2026-137199
+    purls:
+      - pkg:npm/cross-spawn@7.0.6
+    expired_at: 2027-01-19
+    statement: >-
+      Command injection while cross-spawn invokes batch files through cmd.exe
+      affects Windows only. Neurodesktop installs T3 Code's Linux archives, so
+      this image cannot execute the affected Windows command path. Remove this
+      exception when the pinned T3 Code archive includes a fixed cross-spawn.

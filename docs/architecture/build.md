@@ -31,11 +31,11 @@ than downloading it through `get.trivy.dev`.
 
 The shared [Trivy policy](../../.trivyignore.yaml) records individual scan
 exceptions. The first three kernel CVE exceptions cover `linux-libc-dev`
-7.0.0-43.43 and 7.0.0-44.44. The exceptions for the nine findings from the
-November 24 and 25 scans cover only 7.0.0-44.44. All twelve exceptions expire
-on 2027-01-19. An exception must name the exact affected packages as package
-URLs, carry an `expired_at` date at most 90 days ahead, and state why the
-finding is not exploitable in this image.
+7.0.0-43.43 and 7.0.0-44.44. The other ten kernel findings cover only
+7.0.0-44.44. Those thirteen exceptions and the T3 `cross-spawn` exception
+expire on 2027-01-19. An exception must name the exact affected packages as
+package URLs, carry an `expired_at` date at most 90 days ahead, and state why
+the finding is not exploitable in this image.
 
 `linux-libc-dev` stays installed because the CVMFS package depends on
 `uuid-dev`, which pulls in `libc6-dev` and the kernel UAPI headers. Trivy
@@ -47,6 +47,13 @@ version before adding a time-bounded exception; a rebuild picks up the fixed
 headers once they reach `resolute-security`. The removed exceptions are
 recorded in the
 [2026-11-16 reassessment](../designs/trivy-exception-reassessment-2026-11-16.md).
+
+The `cross-spawn` 7.0.6 exception covers only the copy in the pinned T3 Code
+archive. [Upstream's 7.1.0 security release](https://github.com/moxystudio/node-cross-spawn/releases/tag/v7.1.0)
+states that CVE-2026-137199 affects Windows batch-file execution through
+`cmd.exe`; Neurodesktop installs only T3's Linux archives. Reassess the
+exception when T3 publishes an archive containing a fixed `cross-spawn`, and
+remove it instead of carrying the override into that release.
 
 ## Base image dependencies
 

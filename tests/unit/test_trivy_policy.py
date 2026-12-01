@@ -70,3 +70,15 @@ def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
         assert findings[cve]["purls"] == [
             "pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44"
         ], cve
+
+
+def test_t3_cross_spawn_exception_is_linux_specific_and_version_scoped():
+    """Do not turn the Windows-only T3 finding into a broad npm exception."""
+    findings = {finding["id"]: finding for finding in load_policy()["vulnerabilities"]}
+    finding = findings["CVE-2026-137199"]
+    dockerfile = repo_path("Dockerfile").read_text(encoding="utf-8")
+
+    assert finding["purls"] == ["pkg:npm/cross-spawn@7.0.6"]
+    assert "Windows" in finding["statement"]
+    assert "Linux" in finding["statement"]
+    assert 't3_archive="t3-${T3_CODE_VERSION}-linux-${t3_arch}.tar.gz"' in dockerfile
