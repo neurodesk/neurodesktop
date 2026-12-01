@@ -103,6 +103,13 @@ CATALOG = (
     CatalogEntry("arg:T3_CLOUDFLARED_VERSION", "github:cloudflare/cloudflared", "github-releases",
                  why="Use a security-maintained relay release through T3's executable override; verify both architecture checksums."),
     CatalogEntry("arg:T3_CODE_VERSION", "npm:t3", "npm"),
+    CatalogEntry(
+        "arg:T3_CROSS_SPAWN_VERSION",
+        "npm:cross-spawn",
+        "npm",
+        "<8",
+        "T3 0.1.5 bundles 7.0.6; keep its in-place security replacement on the compatible 7.x line.",
+    ),
     CatalogEntry("arg:TAILSCALE_VERSION", "github:tailscale/tailscale", "github-releases"),
     CatalogEntry("arg:CLAUDE_CODE_VERSION", "npm:@anthropic-ai/claude-code", "npm"),
     CatalogEntry("arg:OPENCODE_VERSION", "github:anomalyco/opencode", "github-releases"),

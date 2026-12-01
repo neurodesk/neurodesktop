@@ -4,7 +4,7 @@ description: Reference for runtime environment variables and Dockerfile build
   arguments supported by Neurodesktop
 parent: index.md
 status: current
-last-reviewed: "2026-11-09"
+last-reviewed: "2026-12-01"
 ---
 
 # Environment Variables
@@ -428,7 +428,12 @@ reviewed; the Dockerfile itself is authoritative.
 - `T3_CODE_VERSION`: the headless T3 Code server release installed from its
   GitHub release archive; defaults to `0.1.5`. Update `T3_CODE_AMD64_SHA256`
   and `T3_CODE_ARM64_SHA256` together with the version, using the release's
-  `SHA256SUMS`. Each archive is self-contained, so the layer compiles nothing
+  `SHA256SUMS`. Each archive is self-contained, so the layer compiles nothing.
+- `T3_CROSS_SPAWN_VERSION`: checksum-verified replacement for the
+  `cross-spawn` 7.0.6 package bundled by T3 0.1.5; defaults to `7.1.0`, the
+  compatible release that fixes CVE-2026-137199. Update
+  `T3_CROSS_SPAWN_SHA512` with the npm package integrity when changing it,
+  and remove the replacement once `T3_CODE_VERSION` supplies 7.1.0 or later
 - `TAILSCALE_VERSION`: static Tailscale CLI and daemon release; defaults to
   `1.104.4`. Update `TAILSCALE_AMD64_SHA256` and `TAILSCALE_ARM64_SHA256`
   together with the version, using the official archive checksums. Installation

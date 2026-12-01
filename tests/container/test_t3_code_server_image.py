@@ -22,6 +22,7 @@ from testlib import load_source_module
 
 
 T3_HOME = Path("/opt/t3-code")
+PATCHED_CROSS_SPAWN_VERSION = "7.1.0"
 
 
 def test_t3_code_runtime_and_native_terminal_support_are_installed():
@@ -65,6 +66,27 @@ def test_t3_code_image_ships_the_release_build_without_per_user_downloads():
     assert os.access("/opt/neurodesktop/t3-provider-bin/codex", os.X_OK)
     assert os.access("/opt/neurodesktop/t3-provider-bin/claude", os.X_OK)
     assert os.access("/opt/neurodesktop/t3-provider-bin/opencode", os.X_OK)
+
+
+def test_t3_code_uses_the_patched_cross_spawn_runtime():
+    """The release archive's vulnerable transitive package must not survive."""
+    package = json.loads(
+        (T3_HOME / "node_modules/cross-spawn/package.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert package["version"] == PATCHED_CROSS_SPAWN_VERSION
+    subprocess.run(
+        [
+            "node",
+            "-e",
+            f"const spawn=require('{T3_HOME}/node_modules/cross-spawn');"
+            "const child=spawn.sync('/bin/sh',['-c','exit 0']);"
+            "process.exit(child.status ?? 1);",
+        ],
+        check=True,
+        timeout=10,
+    )
 
 
 @pytest.mark.parametrize("previous_default", ["fresh", "legacy", "instance"])

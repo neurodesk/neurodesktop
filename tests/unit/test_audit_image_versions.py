@@ -210,3 +210,21 @@ def test_bundled_code_server_security_pins_use_npm_authority(tmp_path):
         assert rows[f"npm:{name}"]["current"] == current
         assert rows[f"npm:{name}"]["latest_upstream"] == latest
         assert rows[f"npm:{name}"]["status"] == "update-available"
+
+
+def test_t3_cross_spawn_security_pin_stays_on_compatible_npm_line(tmp_path):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text('ARG T3_CROSS_SPAWN_VERSION="7.1.0"\n')
+    fixtures = tmp_path / "releases.json"
+    fixtures.write_text(
+        json.dumps({"npm:cross-spawn": ["7.0.6", "7.1.0", "8.0.0"]})
+    )
+
+    completed = run_audit(dockerfile, fixtures)
+
+    assert completed.returncode == 0, completed.stdout
+    row = json.loads(completed.stdout)["dependencies"][0]
+    assert row["key"] == "npm:cross-spawn"
+    assert row["latest_compatible"] == "7.1.0"
+    assert row["latest_upstream"] == "8.0.0"
+    assert row["status"] == "held"

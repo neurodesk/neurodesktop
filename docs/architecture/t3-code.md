@@ -4,7 +4,7 @@ description: T3 Code in JupyterLab, server lifecycle, provider paths, persistent
   state, and desktop connection procedures
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-11-02"
+last-reviewed: "2026-12-01"
 ---
 
 # T3 Code remote access
@@ -424,6 +424,13 @@ Dockerfile downloads the archive for `T3_CODE_VERSION`, verifies it against
 the pinned `T3_CODE_AMD64_SHA256` or `T3_CODE_ARM64_SHA256`, and extracts it
 into `/opt/t3-code`. The layer compiles nothing, runs no install script, and
 fails if the executable has an unresolved shared library.
+
+T3 0.1.5 bundles `cross-spawn` 7.0.6. The image replaces that one transitive
+package with checksum-verified 7.1.0 in the same extraction layer, removing
+the version affected by CVE-2026-137199 without changing the pinned T3 server.
+The build verifies both the bundled version before replacement and the fixed
+runtime version afterward. Remove this replacement when the selected T3
+release ships `cross-spawn` 7.1.0 or later.
 
 Since 0.1.1 the `t3` npm package is only a launcher. It downloads the same
 archive into the caller's `~/.t3/runtime` on first run, which would make each

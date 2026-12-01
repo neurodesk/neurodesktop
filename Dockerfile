@@ -1150,6 +1150,11 @@ RUN set -eu; \
 ARG T3_CODE_VERSION="0.1.5"
 ARG T3_CODE_AMD64_SHA256="21d50dcc9c634221b11b58d6a94350d2c6ee36905737b054b11fa4eba295a98b"
 ARG T3_CODE_ARM64_SHA256="389362e2a349ea62b38d9bc708f4fca2381936cccb2d326b5fc5d074b072aef1"
+# T3 0.1.5 bundles cross-spawn 7.0.6. Replace that package in place because
+# CVE-2026-137199 is fixed in the compatible 7.1.0 line. Keep the package
+# tarball independently verified; the T3 archive checksum does not cover it.
+ARG T3_CROSS_SPAWN_VERSION="7.1.0"
+ARG T3_CROSS_SPAWN_SHA512="fcf1d4215d71fe164ba4937c2a6c95d9a6244fca65978463439f539a1c242fff41e0774eb65050da9a2cea207671f551ce91879371d79516bcb1d558acf8c863"
 RUN --mount=type=bind,source=config/agents/t3-provider-bin,target=/tmp/t3-provider-bin,ro \
     set -eux; \
     node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 24 || (major === 24 && minor < 10)) process.exit(1)'; \
@@ -1166,6 +1171,16 @@ RUN --mount=type=bind,source=config/agents/t3-provider-bin,target=/tmp/t3-provid
     install -d -m 0755 /opt/t3-code /opt/neurodesktop/t3-provider-bin; \
     tar -xzf /tmp/t3-code.tar.gz -C /opt/t3-code --strip-components=1 --no-same-owner; \
     rm /tmp/t3-code.tar.gz; \
+    test "$(node -p 'require("/opt/t3-code/node_modules/cross-spawn/package.json").version')" = "7.0.6"; \
+    curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 \
+        "https://registry.npmjs.org/cross-spawn/-/cross-spawn-${T3_CROSS_SPAWN_VERSION}.tgz" \
+        -o /tmp/cross-spawn.tgz; \
+    printf '%s  %s\n' "${T3_CROSS_SPAWN_SHA512}" /tmp/cross-spawn.tgz | sha512sum -c -; \
+    rm -rf /opt/t3-code/node_modules/cross-spawn; \
+    install -d -m 0755 /opt/t3-code/node_modules/cross-spawn; \
+    tar -xzf /tmp/cross-spawn.tgz -C /opt/t3-code/node_modules/cross-spawn --strip-components=1 --no-same-owner; \
+    rm /tmp/cross-spawn.tgz; \
+    test "$(node -p 'require("/opt/t3-code/node_modules/cross-spawn/package.json").version')" = "${T3_CROSS_SPAWN_VERSION}"; \
     test -x /opt/t3-code/t3; \
     test -f /opt/t3-code/client/index.html; \
     test -f "/opt/t3-code/node_modules/node-pty/prebuilds/linux-${t3_arch}/pty.node"; \
