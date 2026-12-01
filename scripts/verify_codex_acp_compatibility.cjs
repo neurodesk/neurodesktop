@@ -1,21 +1,51 @@
 #!/usr/bin/env node
 
-const [packagePath, codexVersion, semverPath] = process.argv.slice(2);
+const fs = require("node:fs");
+const path = require("node:path");
 
-if (!packagePath || !codexVersion || !semverPath) {
+const args = process.argv.slice(2);
+if (args.length < 3 || args.length > 4 || !args[0] || !args[1] || !args[2]) {
   console.error(
-    "usage: verify_codex_acp_compatibility.cjs PACKAGE_JSON CODEX_VERSION SEMVER_PATH",
+    "usage: verify_codex_acp_compatibility.cjs PACKAGE_JSON CODEX_VERSION SEMVER_PATH [RANGE_EXCEPTION]",
   );
   process.exit(2);
 }
 
+const [packagePath, codexVersion, semverPath, rangeException = ""] = args;
+
 let packageMetadata;
 let semver;
 try {
-  packageMetadata = require(packagePath);
-  semver = require(semverPath);
+  const rawMetadata = fs.readFileSync(path.resolve(packagePath), "utf8");
+  packageMetadata = JSON.parse(rawMetadata);
+  const resolvedSemver =
+    path.isAbsolute(semverPath) || semverPath.startsWith(".")
+      ? path.resolve(semverPath)
+      : semverPath;
+  semver = require(resolvedSemver);
+  if (
+    typeof semver?.valid !== "function" ||
+    typeof semver?.validRange !== "function" ||
+    typeof semver?.satisfies !== "function"
+  ) {
+    throw new Error(`${semverPath} does not export valid, validRange, and satisfies`);
+  }
 } catch (error) {
   console.error(`Unable to read Codex compatibility metadata: ${error.message}`);
+  process.exit(2);
+}
+
+if (
+  !packageMetadata ||
+  typeof packageMetadata !== "object" ||
+  Array.isArray(packageMetadata)
+) {
+  console.error(`Unable to read Codex compatibility metadata: ${packagePath} is not a JSON object`);
+  process.exit(2);
+}
+
+if (!semver.valid(codexVersion)) {
+  console.error(`Invalid Codex CLI version: ${codexVersion}`);
   process.exit(2);
 }
 
@@ -25,16 +55,35 @@ if (typeof supportedRange !== "string") {
   process.exit(1);
 }
 
-if (!semver.valid(codexVersion)) {
-  console.error(`Invalid Codex CLI version: ${codexVersion}`);
-  process.exit(2);
-}
-
-if (!semver.satisfies(codexVersion, supportedRange, { includePrerelease: true })) {
+const trimmedRange = supportedRange.trim();
+const normalizedRange = semver.validRange(trimmedRange);
+if (!trimmedRange || !normalizedRange || normalizedRange === "*") {
   console.error(
-    `Codex CLI ${codexVersion} is outside codex-acp's supported range ${supportedRange}`,
+    `${packagePath} declares an invalid or unbounded @openai/codex range: ${JSON.stringify(supportedRange)}`,
   );
   process.exit(1);
 }
 
-console.log(`Codex CLI ${codexVersion} satisfies codex-acp ${supportedRange}`);
+if (!semver.satisfies(codexVersion, trimmedRange)) {
+  if (rangeException === codexVersion) {
+    console.warn(
+      `WARNING: Allowing Codex CLI ${codexVersion} outside codex-acp's supported range ${trimmedRange} via CODEX_ACP_RANGE_EXCEPTION`,
+    );
+    process.exit(0);
+  }
+  const suffix = rangeException
+    ? ` (CODEX_ACP_RANGE_EXCEPTION=${rangeException} does not match ${codexVersion})`
+    : "";
+  console.error(
+    `Codex CLI ${codexVersion} is outside codex-acp's supported range ${trimmedRange}${suffix}`,
+  );
+  process.exit(1);
+}
+
+if (rangeException) {
+  console.warn(
+    `NOTE: CODEX_ACP_RANGE_EXCEPTION=${rangeException} is unnecessary because Codex CLI ${codexVersion} satisfies ${trimmedRange}`,
+  );
+}
+
+console.log(`Codex CLI ${codexVersion} satisfies codex-acp ${trimmedRange}`);

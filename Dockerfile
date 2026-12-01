@@ -1189,6 +1189,9 @@ RUN --mount=type=bind,source=config/agents/t3-provider-bin,target=/tmp/t3-provid
 # size assertion fails the build if a future adapter release relocates its
 # vendored binary and reintroduces the duplicate.
 ARG CODEX_ACP_VERSION="2.12.1"
+# Set to the exact CODEX_CLI_VERSION only for a deliberate out-of-range
+# pairing validated by the installed ACP and T3 initialization probes.
+ARG CODEX_ACP_RANGE_EXCEPTION=""
 ARG CLAUDE_AGENT_ACP_VERSION="0.99.1"
 RUN --mount=type=bind,source=scripts/verify_codex_acp_compatibility.cjs,target=/tmp/verify_codex_acp_compatibility.cjs,ro \
     npm_config_cache=/tmp/npm-acp-cache retry npm install -g \
@@ -1197,6 +1200,7 @@ RUN --mount=type=bind,source=scripts/verify_codex_acp_compatibility.cjs,target=/
     && node /tmp/verify_codex_acp_compatibility.cjs \
     "$(npm root -g)/@agentclientprotocol/codex-acp/package.json" \
     "${CODEX_CLI_VERSION}" "$(npm root -g)/npm/node_modules/semver" \
+    "${CODEX_ACP_RANGE_EXCEPTION}" \
     && rm -rf /root/.npm /tmp/npm-acp-cache /home/${NB_USER}/.npm \
     "$(npm root -g)"/@agentclientprotocol/*/node_modules/@openai/codex-* \
     "$(npm root -g)"/@agentclientprotocol/*/node_modules/@anthropic-ai/claude-agent-sdk-*-* \

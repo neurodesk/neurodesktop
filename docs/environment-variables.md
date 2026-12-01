@@ -416,8 +416,12 @@ reviewed; the Dockerfile itself is authoritative.
   installed globally; defaults to `0.172.0`. Upgrades must pass the real T3 and
   ACP initialization probes. The build also rejects a CLI outside the pinned
   adapter's declared `@openai/codex` dependency range before removing the
-  adapter's bundled executable.
+  adapter's bundled executable unless `CODEX_ACP_RANGE_EXCEPTION` is set to the
+  exact `CODEX_CLI_VERSION` to record a deliberate, probe-validated exception.
   A user can install a newer release with `codex update`
+- `CODEX_ACP_RANGE_EXCEPTION`: optional build-time override allowing an
+  out-of-range `CODEX_CLI_VERSION` when its value equals `CODEX_CLI_VERSION`
+  exactly; defaults to empty (strict enforcement)
 - `T3_CLOUDFLARED_VERSION`: the relay client release bundled for guided T3 Connect
   linking; defaults to `2026.10.7` and uses T3's supported executable override. Update
   both architecture SHA-256 values in `Dockerfile` whenever this version changes.
