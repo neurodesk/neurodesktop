@@ -41,7 +41,7 @@ def render_node(
         # Older kernels attach DRM minors to the virtio device. Newer
         # kernels can attach them to its transport device.
         for parent in (device, device.parent):
-            for entry in sorted((parent / "drm").glob("renderD[0-9]*")):
+            for entry in sorted((parent / "drm").glob("renderD[0-9]*")):  # codespell:ignore renderd
                 node = devices / entry.name
                 if node.is_char_device():
                     return node
