@@ -1,0 +1,18 @@
+[Unit]
+Description=VirGL bridge for nested Glass applications
+After=neurodesktop-prepare.service
+PartOf=neurodesktop-glass.service
+
+[Service]
+Type=exec
+User=jovyan
+Group=users
+SupplementaryGroups=render
+RuntimeDirectory=neurodesktop-virgl
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ExecCondition=/usr/bin/python3 -I /opt/neurodesktop/glass/virgl.py check
+ExecStart=/usr/bin/python3 -I /opt/neurodesktop/glass/virgl.py serve
+Restart=on-failure
+RestartSec=1s

@@ -1,8 +1,8 @@
 [Unit]
 Description=Neurodesktop native Glass desktop (opt-in)
-After=neurodesktop-prepare.service dbus.service
+After=neurodesktop-prepare.service dbus.service neurodesktop-virgl.service
 Requires=neurodesktop-prepare.service
-Wants=dbus.service
+Wants=dbus.service neurodesktop-virgl.service
 
 [Service]
 Type=simple
