@@ -7,7 +7,7 @@ ARG APPTAINER_VERSION=1.5.5
 ARG APPTAINER_GO_VERSION=1.27.4
 ARG APPTAINER_GRPC_VERSION=1.85.0
 ARG APPTAINER_CRYPTO_VERSION=0.59.0
-ARG CVMFS_VERSION=2.14.1+ubuntu26.04
+ARG CVMFS_VERSION=2.14.2+ubuntu26.04
 ARG CVMFS_RELEASE_VERSION=4.9
 ARG CVMFS_RELEASE_SHA256=88f4bb658c2c85e77aec39181f61dea8ab641b3481a0db2b00f453beabb05395
 ARG NPM_VERSION=12.2.3
@@ -481,7 +481,11 @@ ARG CVMFS_RELEASE_VERSION
 ARG CVMFS_RELEASE_SHA256
 # CVMFS maintainer scripts must not manage services during image construction.
 # Restore systemctl in this same layer; Glass needs the real binary at runtime.
-RUN mv /usr/bin/systemctl /usr/bin/systemctl.build-original \
+RUN . /etc/os-release \
+    && case "${CVMFS_VERSION}" in *"+ubuntu${VERSION_ID}") ;; *) \
+        echo "CVMFS_VERSION (${CVMFS_VERSION}) does not match Ubuntu ${VERSION_ID}." >&2; \
+        exit 1 ;; esac \
+    && mv /usr/bin/systemctl /usr/bin/systemctl.build-original \
     && printf '#!/bin/sh\nexit 0\n' > /usr/bin/systemctl \
     && chmod 0755 /usr/bin/systemctl \
     && retry wget -q "https://cvmrepo.s3.cern.ch/cvmrepo/apt/pool/common/main/cvmfs-release_${CVMFS_RELEASE_VERSION}_all.deb" -O /tmp/cvmfs-release.deb \

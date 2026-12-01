@@ -150,7 +150,8 @@ alias in issue #1312, whose timing is not recorded. Runtime failover settings
 [`config/cvmfs/default.local`](../../config/cvmfs/default.local).
 
 File-bundle prefetching is enabled with `CVMFS_PREFETCH_FILEBUNDLES=yes` in
-`config/cvmfs/default.local`. CVMFS 2.14.1 reads this option at mount time.
+`config/cvmfs/default.local`. The pinned CVMFS client reads this option at
+mount time.
 When a published module opens its bundle trigger, CVMFS prefetches the listed
 startup files asynchronously. Loading the module does not wait for those
 downloads. The feature remains experimental and requires a publisher-defined
