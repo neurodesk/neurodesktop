@@ -119,6 +119,16 @@
       "allowedVersions": "/^11\\./"
     },
     {
+      "description": "Hold: CVMFS client packages must match the Ubuntu 26.04 (resolute) base image.",
+      "matchDatasources": [
+        "deb"
+      ],
+      "matchDepNames": [
+        "cvmfs"
+      ],
+      "allowedVersions": "/\\+ubuntu26\\.04$/"
+    },
+    {
       "description": "Hold: Jupyter AI 3.2 requires jupyter-collaboration below 5.",
       "matchDepNames": [
         "jupyterlab/jupyter-collaboration"
@@ -518,7 +528,7 @@
       "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
     },
     {
-      "description": "CVMFS client packages, looked up in CERN's noble-prod apt index (the only versions apt can install).",
+      "description": "CVMFS client packages, looked up in CERN's resolute-prod apt index (the only versions apt can install).",
       "customType": "regex",
       "managerFilePatterns": [
         "/^Dockerfile$/"
@@ -528,7 +538,7 @@
       ],
       "depNameTemplate": "cvmfs",
       "datasourceTemplate": "deb",
-      "registryUrlTemplate": "https://cvmrepo.s3.cern.ch/cvmrepo/apt?suite=noble-prod&components=main&binaryArch=amd64",
+      "registryUrlTemplate": "https://cvmrepo.s3.cern.ch/cvmrepo/apt?suite=resolute-prod&components=main&binaryArch=amd64",
       "versioningTemplate": "deb"
     },
     {
@@ -542,7 +552,7 @@
       ],
       "depNameTemplate": "cvmfs-release",
       "datasourceTemplate": "deb",
-      "registryUrlTemplate": "https://cvmrepo.s3.cern.ch/cvmrepo/apt?suite=noble-prod&components=main&binaryArch=amd64",
+      "registryUrlTemplate": "https://cvmrepo.s3.cern.ch/cvmrepo/apt?suite=resolute-prod&components=main&binaryArch=amd64",
       "versioningTemplate": "deb"
     },
     {
