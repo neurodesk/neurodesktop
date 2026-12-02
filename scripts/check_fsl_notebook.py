@@ -204,8 +204,11 @@ def science_notebook():
         'with urllib.request.urlopen("https://fsl.fmrib.ox.ac.uk/fslcourse/downloads/preCourse.tar.gz", timeout=120) as response, archive.open("wb") as target:\n'
         '    shutil.copyfileobj(response, target)\n'
         'subprocess.run(["tar", "-xzf", str(archive), "-C", str(work)], check=True, timeout=120)\n'
-        'image = work / "fsl_course_data/intro/structural.nii.gz"\n'
-        'assert image.is_file(), "course structural image missing"',
+        'course_intro = work / "fsl_course_data/intro"\n'
+        'image = next((path for path in ('
+        'course_intro / "sub-001_T1w.nii.gz", course_intro / "structural.nii.gz") '
+        'if path.is_file()), None)\n'
+        'assert image is not None, "course structural image missing"',
         'brain = work / "structural_brain.nii.gz"\n'
         'mask = work / "structural_brain_mask.nii.gz"\n'
         'subprocess.run(["bet", str(image), str(brain), "-m", "-s"], check=True, timeout=900)',

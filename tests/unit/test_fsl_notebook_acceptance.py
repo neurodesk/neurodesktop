@@ -1,9 +1,14 @@
+import io
 import json
 import os
+import runpy
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
+import urllib.request
 
 import pytest
 import requests
@@ -11,6 +16,28 @@ import requests
 from testlib import repo_path
 
 CLI = repo_path('scripts/check_fsl_notebook.py')
+SCIENCE_NOTEBOOK = runpy.run_path(str(CLI))['science_notebook']
+
+
+@pytest.mark.parametrize('image_name', ['sub-001_T1w.nii.gz', 'structural.nii.gz'])
+def test_default_notebook_accepts_supported_fsl_course_archive_layouts(
+        tmp_path, monkeypatch, image_name):
+    """Use the current course filename without breaking the preceding archive."""
+    payload = b'course image placeholder'
+    archive_bytes = io.BytesIO()
+    with tarfile.open(fileobj=archive_bytes, mode='w:gz') as archive:
+        info = tarfile.TarInfo(f'fsl_course_data/intro/{image_name}')
+        info.size = len(payload)
+        archive.addfile(info, io.BytesIO(payload))
+    archive_bytes.seek(0)
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    monkeypatch.setattr(
+        urllib.request, 'urlopen', lambda *args, **kwargs: archive_bytes)
+
+    namespace = {}
+    exec(SCIENCE_NOTEBOOK()['cells'][1]['source'], namespace)
+
+    assert namespace['image'].read_bytes() == payload
 
 @pytest.fixture(scope='module', params=['modern', 'legacy'])
 def server(tmp_path_factory, request):
