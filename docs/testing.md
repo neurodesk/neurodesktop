@@ -730,11 +730,12 @@ the remote providers. Then rerun `neurodesk t3 --check`.
 
 The T3 browser acceptance test reserves distinct loopback ports for Jupyter,
 T3, and Firefox together. It releases the Jupyter/T3 pair immediately before
-starting Jupyter, which owns T3 startup, and starts Firefox only after T3 is
-ready. This prevents the test's own port selections from colliding, while an
-unrelated process could still take a port during handoff. A parked T3 service
-fails immediately with the selected ports and the test Jupyter log, with its
-synthetic authentication token redacted.
+starting Jupyter with `NEURODESKTOP_T3_CODE_STARTUP_MODE=lazy`, verifies that
+read-only status/connect probes and unauthenticated or non-XSRF start attempts
+leave T3 `stopped`, and then opens **scigent.ai** from the JupyterLab launcher
+to trigger cold startup on demand. A parked or unready T3 service fails with the
+selected ports and the test Jupyter log, with its synthetic authentication token
+redacted.
 
 The web unit tests require `jupyter-server-proxy` and Node.js. CI installs the
 local T3 extension to supply the proxy dependency. They cover the URL-prefix

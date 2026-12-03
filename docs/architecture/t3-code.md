@@ -4,19 +4,25 @@ description: T3 Code in JupyterLab, server lifecycle, provider paths, persistent
   state, and desktop connection procedures
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-11-02"
+last-reviewed: "2026-12-03"
 ---
 
 # T3 Code remote access
 
 Part of [Architecture](../architecture.md). The image includes a pinned T3 Code
-server. A Jupyter Server extension starts it automatically as the notebook user.
+server. A Jupyter Server extension owns it as the notebook user and starts it on
+demand by default (keeping idle containers ~350 MiB lighter) unless eager startup
+is requested or required for remote desktop access.
 
 ## Open inside JupyterLab
 
-Choose **scigent.ai** in the JupyterLab launcher's **Neurodesk** section. It opens the installed web
-application in a main-panel tab. Reopening the launcher focuses the existing
-tab. Closing the tab leaves the Jupyter-owned T3 process running.
+Choose **scigent.ai** in the JupyterLab launcher's **Neurodesk** section. It opens
+a main-panel tab immediately, starts the supervised T3 process on demand if it is
+idle (`POST /neurodesk-t3-start`), waits for readiness, pairs a browser session,
+and loads the installed web application. Reopening the launcher focuses the
+existing tab and, if the container restarted underneath a surviving tab, restarts
+the sidecar and reloads the frame. Closing the tab leaves the Jupyter-owned T3
+process running for the lifetime of the container (there is no idle shutdown).
 
 Ordinary clicks on absolute workspace file links in T3 chat open the file in
 JupyterLab with its configured default document handler. Directories open in
@@ -42,10 +48,10 @@ starting. The supervisor requires an HTTP response from T3's local environment
 endpoint before reporting readiness; a listening TCP port alone does not mean
 startup has finished.
 
-If every start attempt fails, the launcher offers **Retry SciGent**. It restarts
-only the T3 process group with a fresh retry budget. Jupyter kernels, terminals
-and open notebooks keep running. Retry has no effect while T3 is starting or
-ready, so it cannot interrupt an active chat. See
+If every start attempt fails, the **scigent.ai** tab displays **Retry SciGent**
+inline. It restarts only the T3 process group with a fresh retry budget. Jupyter
+kernels, terminals and open notebooks keep running. Retry has no effect while T3
+is starting or ready, so it cannot interrupt an active chat. See
 [Lifecycle and state](#lifecycle-and-state) for the retry budget.
 
 The server extension authenticates `/neurodesk-t3/` and proxies HTTP and
@@ -121,9 +127,11 @@ services; see [Tailscale firewall requirements](https://tailscale.com/docs/refer
 Your desktop must also be connected to the tailnet and allowed to reach this
 device by its access policy.
 
-T3 starts automatically with Jupyter. Its default host, `127.0.0.1`, works
-for this setup. In a JupyterLab terminal,
-run the guided setup as the notebook user:
+T3 starts on demand by default. Its default host, `127.0.0.1`, works for this
+setup: open **scigent.ai** in the JupyterLab launcher before running the wizard
+(or while the wizard is waiting), or set `NEURODESKTOP_T3_CODE_STARTUP_MODE=eager`
+in the Jupyter server's launch environment for unattended restarts. In a
+JupyterLab terminal, run the guided setup as the notebook user:
 
 ```bash
 neurodesk t3
@@ -287,7 +295,9 @@ recipient of the CLI access token; the subsequent public endpoint probe sends
 no credentials. The adapter replaces the embedded cloud sign-in button because
 T3's production Clerk application rejects self-hosted Jupyter origins.
 
-For deployments without the launcher, the terminal fallback remains:
+For deployments without the launcher, set `NEURODESKTOP_T3_CODE_STARTUP_MODE=eager`
+in the Jupyter server environment so T3 is already running, then use the terminal
+fallback:
 
 ```bash
 t3 connect link --headless
@@ -304,15 +314,34 @@ that login node. It does not enter the Neurodesktop allocation.
 
 [`neurodesk_t3_code`](../../extensions/t3-code-server/neurodesk_t3_code/)
 is a Jupyter `ExtensionApp`. It owns one T3 process group and stops it when
-Jupyter stops. Each start attempt has
+Jupyter stops. By default (`NEURODESKTOP_T3_CODE_STARTUP_MODE=lazy`), the
+sidecar stays `stopped` until a user opens **scigent.ai** (`POST /neurodesk-t3-start`)
+or starts T3 Connect setup (`POST /neurodesk-t3/_connect` with `link`/`retry`).
+It starts automatically on Jupyter Server boot when any of the following holds:
+
+- `NEURODESKTOP_T3_CODE_STARTUP_MODE=eager` is set.
+- `NEURODESKTOP_T3_CODE_HOST` is not a loopback address (for example `0.0.0.0`
+  in published Docker port mode).
+- A persisted T3 Connect link exists under `~/.t3/userdata/secrets`
+  (`cloud-cli-desired-link.bin` from `t3 connect link`, or a complete,
+  non-revoked native tunnel registration; a retained OAuth token left behind by
+  `t3 connect unlink` does not trigger autostart).
+
+Read-only probes (`GET /neurodesk-t3-status`, `GET /neurodesk-t3/_connect`) and
+proxy requests (`/neurodesk-t3/...`) never start an idle sidecar. Once started,
+T3 stays running until Jupyter stops; there is no idle shutdown.
+
+Each start attempt has
 `NEURODESKTOP_T3_CODE_STARTUP_TIMEOUT` seconds, 120 by default, to answer HTTP
 before the supervisor stops that attempt. It makes up to five attempts, waiting
 1, 2, 4 and 8 seconds between them, then parks the sidecar and leaves Jupyter
 available. A port conflict or an unexpected supervisor error parks the sidecar
 at once, so **Retry SciGent** can recover it after the cause is repaired. Readiness waiters,
 including the T3 Connect restore, wait for the final outcome of the whole retry
-budget rather than one attempt. `POST /neurodesk-t3-retry` starts a parked
-sidecar again; it requires Jupyter authentication and XSRF protection.
+budget rather than one attempt. `POST /neurodesk-t3-start` starts an idle
+sidecar without touching active or parked ones; `POST /neurodesk-t3-retry`
+starts a parked sidecar again. Both require Jupyter authentication and XSRF
+protection.
 
 The extension runs T3 only as the notebook user. It refuses uid 0 and a home
 directory owned by another uid. T3 stores its database, connection identity,

@@ -363,3 +363,38 @@ def test_t3_connect_uses_image_relay_instead_of_cached_download(tmp_path):
     assert relay["source"] == "override"
     assert relay["executablePath"] == "/usr/local/bin/cloudflared"
     assert relay["status"] == "available"
+
+
+def test_t3_connect_desired_link_marker_matches_installed_cli(tmp_path):
+    """Pin supervisor.has_saved_connect_link() to the installed T3 CLI's `desired` flag."""
+    from neurodesk_t3_code import supervisor
+    from types import SimpleNamespace
+
+    base = tmp_path / ".t3"
+    policy = SimpleNamespace(home=tmp_path, base_dir=base, host="127.0.0.1", port=3773,
+                             provider_bin=Path("/opt/neurodesktop/t3-provider-bin"))
+    environment = supervisor.server_environment(policy, os.environ)
+
+    def cli_desired():
+        result = subprocess.run(
+            ["t3", "connect", "status", "--json", "--base-dir", str(base)],
+            env=environment, capture_output=True, text=True, check=True, timeout=30,
+        )
+        return json.loads(result.stdout)["desired"]
+
+    assert cli_desired() is False
+    assert supervisor.has_saved_connect_link(base) is False
+
+    secrets_dir = base / "userdata/secrets"
+    secrets_dir.mkdir(parents=True, exist_ok=True)
+    # Retained OAuth token after Disconnect must not trigger desired or autostart.
+    (secrets_dir / "cloud-cli-oauth-token.bin").write_text(json.dumps({
+        "accessToken": "unused", "expiresAtEpochMs": 0
+    }))
+    assert cli_desired() is False
+    assert supervisor.has_saved_connect_link(base) is False
+
+    desired_file = secrets_dir / supervisor.CLOUD_CLI_DESIRED_LINK_FILE
+    desired_file.write_bytes(b"managed")
+    assert cli_desired() is True
+    assert supervisor.has_saved_connect_link(base) is True

@@ -9,18 +9,25 @@ import os
 from jupyter_server.extension.application import ExtensionApp
 
 from .connect import ConnectManager, T3ConnectHandler
-from .web import T3ProxyHandler, T3RetryHandler, T3SessionHandler, T3StatusHandler
+from .web import (
+    T3ProxyHandler,
+    T3RetryHandler,
+    T3SessionHandler,
+    T3StartHandler,
+    T3StatusHandler,
+)
 
 from .supervisor import (
     ConfigError,
     ServiceState,
     T3Supervisor,
     policy_from_environment,
+    should_autostart,
 )
 
 
 class NeurodeskT3CodeApp(ExtensionApp):
-    """Start the sidecar automatically after Jupyter's event loop is running."""
+    """Own the T3 Code sidecar lifecycle inside Jupyter Server."""
 
     name = "neurodesk_t3_code"
     load_other_extensions = True
@@ -35,11 +42,25 @@ class NeurodeskT3CodeApp(ExtensionApp):
         self.handlers.extend(
             [
                 (r"/neurodesk-t3-status", T3StatusHandler, {"t3_app": self}),
+                (r"/neurodesk-t3-start", T3StartHandler, {"t3_app": self}),
                 (r"/neurodesk-t3-retry", T3RetryHandler, {"t3_app": self}),
                 (r"/neurodesk-t3/_session", T3SessionHandler, {"t3_app": self}),
                 (r"/neurodesk-t3/_connect", T3ConnectHandler, {"t3_app": self}),
                 (r"/neurodesk-t3/(.*)", T3ProxyHandler, {"t3_app": self}),
             ]
+        )
+
+    def _launch_sidecar(self) -> None:
+        supervisor, connect = self._supervisor, self._connect
+        if supervisor is None or connect is None:
+            return
+        supervisor.start()
+        # A previous watcher may already be woken by a park; it must not
+        # report on this new start.
+        if self._readiness_task is not None:
+            self._readiness_task.cancel()
+        self._readiness_task = asyncio.create_task(
+            self._report_readiness(supervisor, connect)
         )
 
     async def _start_jupyter_server_extension(self, _serverapp: object) -> None:
@@ -50,30 +71,33 @@ class NeurodeskT3CodeApp(ExtensionApp):
             return
 
         supervisor = T3Supervisor(policy, logger=self.log)
-        supervisor.start()
-        connect = ConnectManager(supervisor)
+        connect = ConnectManager(supervisor, ensure_started=self.ensure_started)
         self._supervisor = supervisor
         self._connect = connect
-        self._readiness_task = asyncio.create_task(
-            self._report_readiness(supervisor, connect)
-        )
+        autostart, reason = should_autostart(policy)
+        if autostart:
+            self.log.info("Starting T3 Code sidecar automatically (%s).", reason)
+            self._launch_sidecar()
+        else:
+            self.log.info(
+                "T3 Code sidecar left idle (%s); it will start on demand.", reason
+            )
+
+    def ensure_started(self) -> None:
+        """Start an idle sidecar on demand without disturbing active or parked ones."""
+
+        supervisor = self._supervisor
+        if supervisor is None or supervisor.has_started:
+            return
+        self._launch_sidecar()
 
     def retry(self) -> None:
         """Start a parked sidecar again without touching Jupyter's own processes."""
 
-        supervisor, connect = self._supervisor, self._connect
-        if supervisor is None or connect is None:
+        supervisor = self._supervisor
+        if supervisor is None or supervisor.state is not ServiceState.PARKED:
             return
-        if supervisor.state is not ServiceState.PARKED:
-            return
-        supervisor.start()
-        # A previous watcher may already be woken by the park; it must not
-        # report on this new start.
-        if self._readiness_task is not None:
-            self._readiness_task.cancel()
-        self._readiness_task = asyncio.create_task(
-            self._report_readiness(supervisor, connect)
-        )
+        self._launch_sidecar()
 
     async def _report_readiness(
         self, supervisor: T3Supervisor, connect: ConnectManager

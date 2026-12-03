@@ -122,7 +122,7 @@ The startup sequence follows this order (per
 - RDP and VNC: desktop access through Guacamole, started on demand by the
   selected launcher entry
 - SSH: optional SSH server proxy
-- T3 Code: automatically started coding-agent web app in JupyterLab and desktop-accessible server on port 3773
+- T3 Code: on-demand coding-agent web app in JupyterLab and desktop-accessible server on port 3773 (starts automatically for published non-loopback hosts, saved T3 Connect links, or `NEURODESKTOP_T3_CODE_STARTUP_MODE=eager`)
 - Slurm: integrated single-node scheduler (or host-cluster mode); see
   [`config/slurm/README.md`](../config/slurm/README.md)
 

@@ -440,3 +440,127 @@ def test_relay_credentials_never_use_public_dns_fallback(manager, monkeypatch):
     with pytest.raises(socket.gaierror):
         run(manager._json(connect.RELAY + '/v1/environments', token='private'))
     fallback.assert_not_awaited()
+
+
+def test_cold_link_starts_sidecar_and_serializes_with_restore(tmp_path):
+    from neurodesk_t3_code.supervisor import ServiceState
+
+    async def scenario():
+        ready = asyncio.Event()
+        started = []
+
+        class ColdService:
+            def __init__(self):
+                self.policy = SimpleNamespace(base_dir=tmp_path)
+                self.state = ServiceState.STOPPED
+                self.has_started = False
+                self.close = AsyncMock()
+
+            def start(self):
+                self.has_started = True
+                self.state = ServiceState.STARTING
+                started.append('start')
+
+            async def wait_ready(self):
+                await ready.wait()
+                if self.state is not ServiceState.READY:
+                    raise RuntimeError(f'T3 Code did not start: {self.state.value}')
+
+        service = ColdService()
+        mgr = ConnectManager(service, ensure_started=service.start)
+        mgr.saved_status = AsyncMock(return_value={
+            'relayClient': {'status': 'available'},
+            'desired': True,
+            'authenticated': True,
+            'linked': True,
+        })
+        mgr._process = AsyncMock(return_value=b'')
+        mgr._wait_reachable = AsyncMock()
+
+        await mgr.action('link')
+        link_task = mgr.task
+        await asyncio.sleep(0)
+        assert started == ['start']
+        assert service.state is ServiceState.STARTING
+        mgr.saved_status.assert_not_awaited()
+
+        # Simulate _report_readiness calling restore() once T3 becomes READY:
+        # restore() must not replace or conflict with the active link task.
+        service.state = ServiceState.READY
+        ready.set()
+        await mgr.restore()
+        assert mgr.task is link_task
+        await link_task
+        mgr.saved_status.assert_awaited()
+        mgr._wait_reachable.assert_awaited_once()
+
+    run(scenario())
+
+
+def test_cold_link_fails_fast_when_sidecar_is_parked_and_disconnect_stays_cold(tmp_path):
+    from neurodesk_t3_code.supervisor import ServiceState
+
+    async def scenario():
+        started = []
+        service = SimpleNamespace(
+            policy=SimpleNamespace(base_dir=tmp_path),
+            state=ServiceState.PARKED,
+            has_started=True,
+            close=AsyncMock(),
+            start=lambda: started.append('start'),
+            wait_ready=AsyncMock(),
+        )
+        mgr = ConnectManager(service, ensure_started=lambda: started.append('ensure'))
+        mgr.saved_status = AsyncMock(return_value={'desired': False, 'linked': False})
+        mgr._process = AsyncMock(return_value=b'')
+
+        await mgr.action('link')
+        await mgr.task
+        assert mgr.state == 'error'
+        assert 'Retry SciGent' in mgr.message
+        assert started == []
+        mgr._process.assert_not_awaited()
+
+        # Disconnect works even when the sidecar is stopped, without starting it.
+        service.state = ServiceState.STOPPED
+        service.has_started = False
+        await mgr.action('disconnect')
+        await mgr.task
+        assert mgr.state == 'idle'
+        assert started == []
+
+    run(scenario())
+
+
+def test_cold_link_cancellation_while_starting(tmp_path):
+    from neurodesk_t3_code.supervisor import ServiceState
+
+    async def scenario():
+        wait_started = asyncio.Event()
+        never_ready = asyncio.Event()
+        service = SimpleNamespace(
+            policy=SimpleNamespace(base_dir=tmp_path),
+            state=ServiceState.STOPPED,
+            has_started=False,
+            close=AsyncMock(),
+        )
+
+        def ensure():
+            service.has_started = True
+            service.state = ServiceState.STARTING
+
+        async def wait_ready():
+            wait_started.set()
+            await never_ready.wait()
+
+        service.wait_ready = wait_ready
+        mgr = ConnectManager(service, ensure_started=ensure)
+        mgr.saved_status = AsyncMock(return_value={'desired': False, 'linked': False})
+
+        await mgr.action('link')
+        await wait_started.wait()
+        await mgr.action('cancel')
+        assert mgr.state == 'idle'
+        assert mgr.task is None
+
+    run(scenario())

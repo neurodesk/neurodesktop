@@ -61,6 +61,99 @@ def test_automatic_policy_is_user_owned_and_has_safe_defaults(tmp_path, retired_
     assert policy.base_dir == tmp_path / ".t3"
     assert policy.workdir == tmp_path
     assert policy.startup_timeout == 120
+    assert policy.startup_mode == "lazy"
+
+
+@pytest.mark.parametrize("raw,expected", [("lazy", "lazy"), ("eager", "eager"), (" EAGER ", "eager")])
+def test_startup_mode_is_configurable(tmp_path, raw, expected):
+    supervisor = _supervisor_module()
+    policy = supervisor.policy_from_environment(
+        {**_policy_environment(tmp_path), "NEURODESKTOP_T3_CODE_STARTUP_MODE": raw},
+        euid=os.geteuid(),
+    )
+    assert policy.startup_mode == expected
+
+
+@pytest.mark.parametrize("raw", ["", "auto", "always", "never", "1"])
+def test_unusable_startup_mode_is_rejected(tmp_path, raw):
+    supervisor = _supervisor_module()
+    with pytest.raises(supervisor.ConfigError, match="STARTUP_MODE"):
+        supervisor.policy_from_environment(
+            {**_policy_environment(tmp_path), "NEURODESKTOP_T3_CODE_STARTUP_MODE": raw},
+            euid=os.geteuid(),
+        )
+
+
+@pytest.mark.parametrize(
+    "host,expected",
+    [
+        ("127.0.0.1", True),
+        ("127.0.0.2", True),
+        ("::1", True),
+        ("localhost", True),
+        ("LOCALHOST", True),
+        ("0.0.0.0", False),
+        ("::", False),
+        ("10.0.0.1", False),
+    ],
+)
+def test_loopback_host_detection(host, expected):
+    supervisor = _supervisor_module()
+    assert supervisor.is_loopback_host(host) is expected
+
+
+def test_saved_connect_link_detection_distinguishes_linked_and_unlinked_homes(tmp_path):
+    supervisor = _supervisor_module()
+    base_dir = tmp_path / ".t3"
+    secrets = base_dir / "userdata/secrets"
+
+    assert not supervisor.has_saved_connect_link(base_dir)
+
+    # Unlink retains the OAuth token while removing desired-link; must stay lazy.
+    secrets.mkdir(parents=True)
+    (secrets / "cloud-cli-oauth-token.bin").write_bytes(b"token")
+    assert not supervisor.has_saved_connect_link(base_dir)
+
+    # Panel/CLI desired link marker triggers autostart.
+    desired = secrets / "cloud-cli-desired-link.bin"
+    desired.write_bytes(b"managed")
+    assert supervisor.has_saved_connect_link(base_dir)
+    desired.unlink()
+    assert not supervisor.has_saved_connect_link(base_dir)
+
+    # Native provisioned link requires all four files and no revocation marker.
+    native = (
+        "cloud-endpoint-runtime-config.bin",
+        "cloud-relay-url.bin",
+        "cloud-linked-user-id.bin",
+        "cloud-relay-environment-credential.bin",
+    )
+    for name in native[:-1]:
+        (secrets / name).write_bytes(b"1")
+    assert not supervisor.has_saved_connect_link(base_dir)
+    (secrets / native[-1]).write_bytes(b"1")
+    assert supervisor.has_saved_connect_link(base_dir)
+
+    revoked = secrets / "cloud-link-revoked.bin"
+    revoked.write_bytes(b"1")
+    assert not supervisor.has_saved_connect_link(base_dir)
+    revoked.unlink()
+    assert supervisor.has_saved_connect_link(base_dir)
+
+
+def test_saved_connect_link_fails_open_on_unreadable_secrets_dir(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses chmod 000 permission checks")
+    supervisor = _supervisor_module()
+    base_dir = tmp_path / ".t3"
+    secrets = base_dir / "userdata/secrets"
+    secrets.mkdir(parents=True)
+    (secrets / "cloud-cli-desired-link.bin").write_bytes(b"managed")
+    secrets.chmod(0o000)
+    try:
+        assert supervisor.has_saved_connect_link(base_dir) is True
+    finally:
+        secrets.chmod(0o700)
 
 
 @pytest.mark.parametrize("raw,expected", [("45", 45), ("2.5", 2.5), ("3600", 3600)])

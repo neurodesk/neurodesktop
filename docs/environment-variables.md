@@ -247,8 +247,15 @@ for RDP initialization and VS Code isolation.
 
 ### T3 Code server
 
-T3 starts automatically with Jupyter as the notebook user.
+T3 runs as the notebook user under a Jupyter Server extension. By default it
+starts on demand when opened in JupyterLab or linked via T3 Connect, and starts
+automatically on boot when `NEURODESKTOP_T3_CODE_STARTUP_MODE=eager`, when
+bound to a non-loopback host (such as `0.0.0.0` in published Docker mode), or
+when a saved T3 Connect link exists.
 
+- `NEURODESKTOP_T3_CODE_STARTUP_MODE`: `lazy` (default) or `eager`. Use `eager`
+  in the Jupyter server environment when unattended Tailscale, SSH-forwarded, or
+  launcher-less access needs T3 running immediately after container start
 - `NEURODESKTOP_T3_CODE_HOST`: interface passed to T3; defaults to
   `127.0.0.1`. Use `0.0.0.0` inside Docker when publishing container port
   `3773`; the launcher maps it to host loopback port `3774`

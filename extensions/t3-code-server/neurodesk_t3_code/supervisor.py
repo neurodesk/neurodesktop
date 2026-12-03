@@ -11,6 +11,7 @@ import asyncio
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
+import ipaddress
 import json
 import tempfile
 import logging
@@ -27,6 +28,16 @@ DEFAULT_PROVIDER_BIN = Path("/opt/neurodesktop/t3-provider-bin")
 DEFAULT_PORT = 3773
 DEFAULT_STARTUP_TIMEOUT = 120.0
 MAX_STARTUP_TIMEOUT = 3600.0
+DEFAULT_STARTUP_MODE = "lazy"
+STARTUP_MODES = frozenset({"lazy", "eager"})
+CLOUD_CLI_DESIRED_LINK_FILE = "cloud-cli-desired-link.bin"
+CLOUD_NATIVE_LINK_FILES = (
+    "cloud-endpoint-runtime-config.bin",
+    "cloud-relay-url.bin",
+    "cloud-linked-user-id.bin",
+    "cloud-relay-environment-credential.bin",
+)
+CLOUD_LINK_REVOKED_FILE = "cloud-link-revoked.bin"
 
 
 def relay_tunnel_limit(output: bytes) -> int | None:
@@ -52,6 +63,7 @@ class Policy:
     executable: Path
     provider_bin: Path
     startup_timeout: float
+    startup_mode: str = DEFAULT_STARTUP_MODE
 
     @property
     def readiness_host(self) -> str:
@@ -137,6 +149,13 @@ def policy_from_environment(
         raise ConfigError(
             "NEURODESKTOP_T3_CODE_STARTUP_TIMEOUT must be between 0 and 3600 seconds"
         )
+    startup_mode = (
+        environ.get("NEURODESKTOP_T3_CODE_STARTUP_MODE", DEFAULT_STARTUP_MODE)
+        .strip()
+        .lower()
+    )
+    if startup_mode not in STARTUP_MODES:
+        raise ConfigError("NEURODESKTOP_T3_CODE_STARTUP_MODE must be 'lazy' or 'eager'")
     return Policy(
         home=home,
         base_dir=base_dir.resolve(),
@@ -146,7 +165,67 @@ def policy_from_environment(
         executable=executable.resolve(),
         provider_bin=provider_bin,
         startup_timeout=startup_timeout,
+        startup_mode=startup_mode,
     )
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True when ``host`` refers to a local loopback interface."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _path_exists_fail_open(path: Path) -> bool:
+    """Return True if ``path`` exists or cannot be inspected due to an OS error.
+
+    Uses ``os.stat`` directly because Python 3.14+ ``Path.exists()`` swallows
+    ``PermissionError`` and returns ``False`` instead of raising.
+    """
+    try:
+        os.stat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        # Fail open on unreadable state so a linked desktop is never stranded.
+        return True
+
+
+def has_saved_connect_link(base_dir: Path) -> bool:
+    """Return True when persisted T3 Connect state warrants eager startup."""
+    secrets_dir = base_dir / "userdata" / "secrets"
+    if _path_exists_fail_open(secrets_dir / CLOUD_CLI_DESIRED_LINK_FILE):
+        return True
+    try:
+        os.stat(secrets_dir / CLOUD_LINK_REVOKED_FILE)
+        return False
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return True
+    try:
+        for name in CLOUD_NATIVE_LINK_FILES:
+            os.stat(secrets_dir / name)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+def should_autostart(policy: Policy) -> tuple[bool, str]:
+    """Return ``(autostart, reason)`` for Jupyter Server boot."""
+    if policy.startup_mode == "eager":
+        return True, "NEURODESKTOP_T3_CODE_STARTUP_MODE=eager"
+    if not is_loopback_host(policy.host):
+        return True, f"non-loopback host {policy.host}"
+    if has_saved_connect_link(policy.base_dir):
+        return True, "saved T3 Connect link"
+    return False, "lazy startup"
 
 
 def server_command(policy: Policy) -> list[str]:
@@ -363,12 +442,17 @@ class T3Supervisor:
         self.log = logger or logging.getLogger(__name__)
         self.restart_limit = restart_limit
         self.state = ServiceState.STOPPED
+        self._has_started = False
         self.pid: int | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._task: asyncio.Task[None] | None = None
         self._ready = asyncio.Event()
         self.connect_tunnel_limit: int | None = None
         self._output_reader: asyncio.Task[None] | None = None
+
+    @property
+    def has_started(self) -> bool:
+        return self._has_started
 
     async def _read_output(self, stream: asyncio.StreamReader) -> None:
         # Drain continuously so a noisy child cannot block. Raw output is never
@@ -396,6 +480,7 @@ class T3Supervisor:
 
         if self._task is not None and not self._task.done():
             return
+        self._has_started = True
         self._ready.clear()
         self.state = ServiceState.STARTING
         self._task = asyncio.create_task(self.run(), name="neurodesk-t3-code")

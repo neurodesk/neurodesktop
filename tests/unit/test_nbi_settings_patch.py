@@ -72,6 +72,22 @@ OLLAMA_FIXTURE = (
     '            log.warning(f"Failed to update supported Ollama models: {e}")\n'
 )
 
+CLAUDE_FIXTURE = (
+    "class ClaudeCodeClient:\n"
+    "    def __init__(self, host, client_options):\n"
+    "        self._host = host\n"
+    "        self._client_options = client_options\n"
+    "        self._resume_session_id = None\n"
+    "        # Connect on a background thread so JupyterLab's startup path isn't\n"
+    "        # blocked by the synchronous SDK handshake (#163). Callers that need\n"
+    "        # to wait for readiness (e.g. _ensure_connected from a chat request)\n"
+    "        # still call connect() directly and get the blocking behavior.\n"
+    "        self.connect_in_background()\n"
+    "\n"
+    "    def connect_in_background(self):\n"
+    "        self.connected_count = getattr(self, 'connected_count', 0) + 1\n"
+)
+
 
 def test_settings_patch_rewrites_settings_command():
     patcher = load_patcher_module()
@@ -290,21 +306,87 @@ def test_main_fails_when_ollama_provider_missing(tmp_path):
     assert patcher.main(["--ollama", str(tmp_path / "missing.py")]) == 1
 
 
-def test_main_without_args_patches_both_targets(tmp_path, monkeypatch):
+def test_claude_patch_gates_background_connect():
+    patcher = load_patcher_module()
+
+    patched, changed = patcher.patch_claude_module_text(CLAUDE_FIXTURE)
+
+    assert changed
+    assert patcher.CLAUDE_MARKER in patched
+    assert patcher.CLAUDE_ANCHOR not in patched
+    compile(patched, "claude.py", "exec")
+
+
+def test_claude_patch_is_idempotent():
+    patcher = load_patcher_module()
+
+    patched, _ = patcher.patch_claude_module_text(CLAUDE_FIXTURE)
+    repatched, changed = patcher.patch_claude_module_text(patched)
+
+    assert not changed
+    assert repatched == patched
+
+
+def test_claude_patch_refuses_when_anchor_missing():
+    patcher = load_patcher_module()
+
+    with pytest.raises(ValueError, match="anchor no longer matches"):
+        patcher.patch_claude_module_text("class ClaudeCodeClient:\n    pass\n")
+
+
+@pytest.mark.parametrize("claude_settings,expected_connects", [
+    ({}, 0),
+    ({"enabled": False}, 0),
+    ({"enabled": True}, 1),
+])
+def test_claude_patch_skips_startup_connect_when_disabled(claude_settings, expected_connects):
+    from types import SimpleNamespace
+
+    patcher = load_patcher_module()
+    patched, _ = patcher.patch_claude_module_text(CLAUDE_FIXTURE)
+    namespace = {}
+    exec(patched, namespace)
+    host = SimpleNamespace(nbi_config=SimpleNamespace(claude_settings=claude_settings))
+    client = namespace["ClaudeCodeClient"](host, None)
+    assert getattr(client, "connected_count", 0) == expected_connects
+
+
+def test_main_patches_claude_module(tmp_path):
+    patcher = load_patcher_module()
+
+    claude_mod = tmp_path / "claude.py"
+    claude_mod.write_text(CLAUDE_FIXTURE, encoding="utf-8")
+
+    assert patcher.main(["--claude", str(claude_mod)]) == 0
+    assert patcher.CLAUDE_MARKER in claude_mod.read_text(encoding="utf-8")
+    assert patcher.main(["--claude", str(claude_mod)]) == 0
+
+
+def test_main_fails_when_claude_module_missing(tmp_path):
+    patcher = load_patcher_module()
+
+    assert patcher.main(["--claude", str(tmp_path / "missing.py")]) == 1
+
+
+def test_main_without_args_patches_all_targets(tmp_path, monkeypatch):
     """The Dockerfile invokes patch_nbi.py with no arguments; that run must
-    cover the labextension bundle and the Ollama provider."""
+    cover the labextension bundle, the Ollama provider, and the Claude client."""
     patcher = load_patcher_module()
 
     bundle = tmp_path / "chunk.js"
     bundle.write_text(BUNDLE_FIXTURE, encoding="utf-8")
     provider = tmp_path / "ollama_llm_provider.py"
     provider.write_text(OLLAMA_FIXTURE, encoding="utf-8")
+    claude_mod = tmp_path / "claude.py"
+    claude_mod.write_text(CLAUDE_FIXTURE, encoding="utf-8")
     monkeypatch.setattr(patcher, "DEFAULT_BUNDLE_GLOB", str(tmp_path / "*.js"))
     monkeypatch.setattr(patcher, "DEFAULT_OLLAMA_PROVIDER_GLOB", str(provider))
+    monkeypatch.setattr(patcher, "DEFAULT_CLAUDE_MODULE_GLOB", str(claude_mod))
 
     assert patcher.main([]) == 0
     assert patcher.SETTINGS_MARKER in bundle.read_text(encoding="utf-8")
     assert patcher.OLLAMA_MARKER in provider.read_text(encoding="utf-8")
+    assert patcher.CLAUDE_MARKER in claude_mod.read_text(encoding="utf-8")
 
 
 def test_dockerfile_patches_the_compatible_published_nbi_frontend():

@@ -15,6 +15,12 @@ from testlib import repo_path
 sys.path.insert(0, str(repo_path("extensions/t3-code-server")))
 
 
+def serverext_state():
+    from neurodesk_t3_code.supervisor import ServiceState
+
+    return ServiceState
+
+
 class FakeSupervisor:
     def __init__(self, policy, *, logger):
         self.policy = policy
@@ -22,10 +28,16 @@ class FakeSupervisor:
         self.events = []
         self.ready = asyncio.Event()
         self.failure = None
-        self.state = serverext_state().STARTING
+        self.state = serverext_state().STOPPED
+        self._has_started = False
+
+    @property
+    def has_started(self):
+        return self._has_started
 
     def start(self):
         self.events.append("start")
+        self._has_started = True
         self.ready.clear()
         self.state = serverext_state().STARTING
 
@@ -38,17 +50,13 @@ class FakeSupervisor:
 
     async def close(self):
         self.events.append("close")
-
-
-def serverext_state():
-    from neurodesk_t3_code.supervisor import ServiceState
-
-    return ServiceState
+        self.state = serverext_state().STOPPED
 
 
 class FakeConnect:
-    def __init__(self, supervisor):
+    def __init__(self, supervisor, *, ensure_started=None):
         self.supervisor = supervisor
+        self.ensure_started = ensure_started
         self.events = []
 
     async def restore(self):
@@ -59,23 +67,28 @@ class FakeConnect:
 
 
 @pytest.fixture
-def lifecycle(monkeypatch):
+def lifecycle(monkeypatch, tmp_path):
     from neurodesk_t3_code import serverext
 
     created = {}
+    policy = SimpleNamespace(
+        host="127.0.0.1",
+        base_dir=tmp_path / ".t3",
+        startup_mode="lazy",
+    )
 
-    def supervisor_factory(policy, *, logger):
-        created["supervisor"] = FakeSupervisor(policy, logger=logger)
+    def supervisor_factory(pol, *, logger):
+        created["supervisor"] = FakeSupervisor(pol, logger=logger)
         return created["supervisor"]
 
-    def connect_factory(supervisor):
-        created["connect"] = FakeConnect(supervisor)
+    def connect_factory(supervisor, *, ensure_started=None):
+        created["connect"] = FakeConnect(supervisor, ensure_started=ensure_started)
         return created["connect"]
 
-    monkeypatch.setattr(serverext, "policy_from_environment", lambda environ: "policy")
+    monkeypatch.setattr(serverext, "policy_from_environment", lambda environ: policy)
     monkeypatch.setattr(serverext, "T3Supervisor", supervisor_factory)
     monkeypatch.setattr(serverext, "ConnectManager", connect_factory)
-    return serverext, created
+    return serverext, created, policy
 
 
 async def _settle():
@@ -83,20 +96,50 @@ async def _settle():
         await asyncio.sleep(0)
 
 
-def test_connect_restores_after_readiness_and_shutdown_closes_both(lifecycle):
-    serverext, created = lifecycle
+def _start_response(app):
+    from neurodesk_t3_code.web import T3StartHandler
+
+    sent = {}
+    handler = SimpleNamespace(
+        t3_app=app, set_header=lambda *args: None, finish=sent.update
+    )
+    T3StartHandler.post.__wrapped__(handler)
+    return sent
+
+
+def _retry_response(app):
+    from neurodesk_t3_code.web import T3RetryHandler
+
+    sent = {}
+    handler = SimpleNamespace(
+        t3_app=app, set_header=lambda *args: None, finish=sent.update
+    )
+    T3RetryHandler.post.__wrapped__(handler)
+    return sent
+
+
+def test_lazy_startup_leaves_sidecar_stopped_until_started(lifecycle):
+    serverext, created, policy = lifecycle
+    ServiceState = serverext_state()
 
     async def scenario():
         app = serverext.NeurodeskT3CodeApp()
         await app._start_jupyter_server_extension(object())
         supervisor, connect = created["supervisor"], created["connect"]
-        assert supervisor.policy == "policy"
+        assert supervisor.policy is policy
         assert connect.supervisor is supervisor
-        assert supervisor.events == ["start"]
-        await _settle()
-        assert connect.events == []
+        assert connect.ensure_started == app.ensure_started
+        assert supervisor.state is ServiceState.STOPPED
+        assert supervisor.events == []
+        assert app._readiness_task is None
 
-        supervisor.state = serverext_state().READY
+        # Start on demand; repeated starts are idempotent.
+        assert _start_response(app) == {"state": "starting"}
+        assert _start_response(app) == {"state": "starting"}
+        assert supervisor.events == ["start"]
+        assert app._readiness_task is not None
+
+        supervisor.state = ServiceState.READY
         supervisor.ready.set()
         await app._readiness_task
         assert connect.events == ["restore"]
@@ -111,8 +154,95 @@ def test_connect_restores_after_readiness_and_shutdown_closes_both(lifecycle):
     asyncio.run(scenario())
 
 
+def test_lazy_shutdown_without_starting_closes_cleanly(lifecycle):
+    serverext, created, _policy = lifecycle
+
+    async def scenario():
+        app = serverext.NeurodeskT3CodeApp()
+        await app._start_jupyter_server_extension(object())
+        await app.stop_extension()
+        assert created["supervisor"].events == ["close"]
+        assert created["connect"].events == ["close"]
+
+    asyncio.run(scenario())
+
+
+def test_ensure_started_never_restarts_parked_or_restarting_sidecar(lifecycle):
+    serverext, created, _policy = lifecycle
+    ServiceState = serverext_state()
+
+    async def scenario():
+        app = serverext.NeurodeskT3CodeApp()
+        await app._start_jupyter_server_extension(object())
+        supervisor = created["supervisor"]
+
+        assert _start_response(app) == {"state": "starting"}
+        assert supervisor.events == ["start"]
+
+        # Simulate ConnectManager._restart() calling close() so state briefly
+        # becomes STOPPED; ensure_started() must not spawn a second task.
+        supervisor.state = ServiceState.STOPPED
+        assert _start_response(app) == {"state": "stopped"}
+        assert supervisor.events == ["start"]
+
+        # A parked sidecar must only be restarted by explicit Retry, not Start.
+        supervisor.state = ServiceState.PARKED
+        supervisor.failure = RuntimeError("T3 Code did not start: parked")
+        supervisor.ready.set()
+        await app._readiness_task
+        assert _start_response(app) == {"state": "parked"}
+        assert supervisor.events == ["start"]
+
+        await app.stop_extension()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "setup_mode",
+    ["eager_flag", "non_loopback", "desired_link", "native_link"],
+)
+def test_eager_triggers_autostart_on_boot(lifecycle, setup_mode):
+    serverext, created, policy = lifecycle
+    if setup_mode == "eager_flag":
+        policy.startup_mode = "eager"
+    elif setup_mode == "non_loopback":
+        policy.host = "0.0.0.0"
+    elif setup_mode == "desired_link":
+        marker = policy.base_dir / "userdata/secrets/cloud-cli-desired-link.bin"
+        marker.parent.mkdir(parents=True)
+        marker.write_bytes(b"managed")
+    elif setup_mode == "native_link":
+        secrets = policy.base_dir / "userdata/secrets"
+        secrets.mkdir(parents=True)
+        for name in (
+            "cloud-endpoint-runtime-config.bin",
+            "cloud-relay-url.bin",
+            "cloud-linked-user-id.bin",
+            "cloud-relay-environment-credential.bin",
+        ):
+            (secrets / name).write_bytes(b"1")
+
+    async def scenario():
+        app = serverext.NeurodeskT3CodeApp()
+        await app._start_jupyter_server_extension(object())
+        supervisor, connect = created["supervisor"], created["connect"]
+        assert supervisor.events == ["start"]
+        await _settle()
+        assert connect.events == []
+
+        supervisor.state = serverext_state().READY
+        supervisor.ready.set()
+        await app._readiness_task
+        assert connect.events == ["restore"]
+        await app.stop_extension()
+
+    asyncio.run(scenario())
+
+
 def test_shutdown_before_readiness_cancels_restore(lifecycle):
-    serverext, created = lifecycle
+    serverext, created, policy = lifecycle
+    policy.startup_mode = "eager"
 
     async def scenario():
         app = serverext.NeurodeskT3CodeApp()
@@ -128,7 +258,8 @@ def test_shutdown_before_readiness_cancels_restore(lifecycle):
 
 
 def test_failed_startup_is_reported_without_restoring_connect(lifecycle, caplog):
-    serverext, created = lifecycle
+    serverext, created, policy = lifecycle
+    policy.startup_mode = "eager"
 
     async def scenario():
         app = serverext.NeurodeskT3CodeApp()
@@ -145,7 +276,7 @@ def test_failed_startup_is_reported_without_restoring_connect(lifecycle, caplog)
 
 
 def test_unsafe_configuration_starts_nothing(lifecycle, monkeypatch, caplog):
-    serverext, created = lifecycle
+    serverext, created, _policy = lifecycle
 
     def reject(environ):
         raise serverext.ConfigError("HOME must be owned by uid 1000")
@@ -165,19 +296,9 @@ def test_unsafe_configuration_starts_nothing(lifecycle, monkeypatch, caplog):
     assert "was not started: HOME must be owned by uid 1000" in caplog.text
 
 
-def _retry_response(app):
-    from neurodesk_t3_code.web import T3RetryHandler
-
-    sent = {}
-    handler = SimpleNamespace(
-        t3_app=app, set_header=lambda *args: None, finish=sent.update
-    )
-    T3RetryHandler.post.__wrapped__(handler)
-    return sent
-
-
 def test_retry_restarts_only_a_parked_sidecar_and_restores_connect(lifecycle):
-    serverext, created = lifecycle
+    serverext, created, policy = lifecycle
+    policy.startup_mode = "eager"
     ServiceState = serverext_state()
 
     async def scenario():
@@ -212,37 +333,48 @@ def test_retry_restarts_only_a_parked_sidecar_and_restores_connect(lifecycle):
     asyncio.run(scenario())
 
 
-def test_retry_is_unavailable_without_a_configured_sidecar(lifecycle):
+def test_start_and_retry_are_unavailable_without_a_configured_sidecar(lifecycle):
     from tornado.web import HTTPError
 
-    serverext, _created = lifecycle
+    serverext, _created, _policy = lifecycle
     app = serverext.NeurodeskT3CodeApp()
-    with pytest.raises(HTTPError) as error:
+    with pytest.raises(HTTPError) as start_err:
+        _start_response(app)
+    assert start_err.value.status_code == 503
+    with pytest.raises(HTTPError) as retry_err:
         _retry_response(app)
-    assert error.value.status_code == 503
+    assert retry_err.value.status_code == 503
 
 
-def test_retry_requires_jupyter_authentication():
-    from neurodesk_t3_code.web import T3RetryHandler
+def test_start_and_retry_require_jupyter_authentication():
+    from neurodesk_t3_code.web import T3RetryHandler, T3StartHandler
     from tornado.web import HTTPError
 
     calls = []
     handler = SimpleNamespace(
         current_user=None,
         request=SimpleNamespace(method="POST"),
-        t3_app=SimpleNamespace(_supervisor=object(), retry=lambda: calls.append("retry")),
+        t3_app=SimpleNamespace(
+            _supervisor=object(),
+            ensure_started=lambda: calls.append("start"),
+            retry=lambda: calls.append("retry"),
+        ),
         set_header=lambda *args: None,
         finish=lambda *args: None,
     )
-    with pytest.raises(HTTPError) as error:
+    with pytest.raises(HTTPError) as start_err:
+        T3StartHandler.post(handler)
+    assert start_err.value.status_code == 403
+    with pytest.raises(HTTPError) as retry_err:
         T3RetryHandler.post(handler)
-    assert error.value.status_code == 403
+    assert retry_err.value.status_code == 403
     assert calls == []
 
 
 def test_retry_racing_the_previous_watcher_still_restores_connect(lifecycle, caplog):
     """The parked watcher may be woken but not yet resumed when Retry starts T3."""
-    serverext, created = lifecycle
+    serverext, created, policy = lifecycle
+    policy.startup_mode = "eager"
     ServiceState = serverext_state()
 
     async def scenario():
