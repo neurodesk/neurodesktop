@@ -52,9 +52,14 @@ def test_resolved_kernel_header_exceptions_are_not_reintroduced():
 
 
 def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
-    """Enforce the observed package version while each exception exists."""
+    """Keep the current scan findings limited to the observed header packages."""
     findings = {finding["id"]: finding for finding in load_policy()["vulnerabilities"]}
-    incident_cves = {
+    version_43_and_44 = {
+        "CVE-2026-99287",
+        "CVE-2026-99306",
+        "CVE-2026-99310",
+    }
+    version_44 = {
         "CVE-2026-99343",
         "CVE-2026-99344",
         "CVE-2026-99355",
@@ -64,9 +69,30 @@ def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
         "CVE-2026-99460",
         "CVE-2026-99540",
         "CVE-2026-99590",
+        "CVE-2026-99676",
+        "CVE-2026-100026",
+        "CVE-2026-100100",
+        "CVE-2026-138814",
+        "CVE-2026-138816",
+        "CVE-2026-139096",
+        "CVE-2026-139103",
+        "CVE-2026-139112",
+        "CVE-2026-139113",
+        "CVE-2026-139115",
+        "CVE-2026-139150",
+        "CVE-2026-139159",
+        "CVE-2026-139316",
+        "CVE-2026-139565",
+        "CVE-2026-139590",
     }
 
-    for cve in sorted(incident_cves & findings.keys()):
+    assert version_43_and_44 | version_44 <= findings.keys()
+    for cve in sorted(version_43_and_44):
+        assert findings[cve]["purls"] == [
+            "pkg:deb/ubuntu/linux-libc-dev@7.0.0-43.43",
+            "pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44",
+        ], cve
+    for cve in sorted(version_44):
         assert findings[cve]["purls"] == [
             "pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44"
         ], cve
