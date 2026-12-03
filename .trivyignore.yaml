@@ -7,9 +7,8 @@
 # The kernel CVEs below are reported against linux-libc-dev, the UAPI header
 # package that CVMFS pulls in through uuid-dev. On 2026-11-19, and again on
 # 2026-11-21 after Ubuntu published headers 7.0.0-44.44, the Ubuntu CVE tracker
-# listed the first three as "needed" for linux in Ubuntu 26.04. Scans on
-# 2026-11-24, 2026-11-25 and 2026-11-26 reported the remaining findings against
-# 7.0.0-44.44.
+# listed the first three as "needed" for linux in Ubuntu 26.04. Scans through
+# 2026-12-03 reported the remaining findings against 7.0.0-44.44.
 # Remove each entry once a rebuild installs fixed headers. Every exception
 # applies only to the listed package versions.
 vulnerabilities:
@@ -119,3 +118,115 @@ vulnerabilities:
       Denial of service from socket reference-count memory ordering in the
       kernel. linux-libc-dev only installs kernel headers; containers run the
       host kernel, so the image ships none of the affected networking code.
+  - id: CVE-2026-100026
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Stack buffer overflow in kernel Netfilter reject handling.
+      linux-libc-dev only installs kernel headers; containers run the host
+      kernel, so the image ships none of the affected Netfilter code.
+  - id: CVE-2026-100100
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Authentication bypass in the kernel NVMe target. linux-libc-dev only
+      installs kernel headers; containers run the host kernel, so the image
+      ships none of the affected target code.
+  - id: CVE-2026-138814
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Mutual-authentication bypass in the kernel NVMe client.
+      linux-libc-dev only installs kernel headers; containers run the host
+      kernel, so the image ships none of the affected client code.
+  - id: CVE-2026-138816
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Memory corruption in the kernel NVMe/RDMA client. linux-libc-dev only
+      installs kernel headers; containers run the host kernel, so the image
+      ships none of the affected client code.
+  - id: CVE-2026-139096
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Use-after-free in kernel dual-stack TCP listener error handling.
+      linux-libc-dev only installs kernel headers; containers run the host
+      kernel, so the image ships none of the affected networking code.
+  - id: CVE-2026-139103
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Buffer leak and stale DMA address in the kernel bnxt network driver.
+      linux-libc-dev only installs kernel headers; containers run the host
+      kernel, so the image ships none of the affected driver code.
+  - id: CVE-2026-139112
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Race condition in the kernel RNBD server. linux-libc-dev only installs
+      kernel headers; containers run the host kernel, so the image ships none
+      of the affected server code.
+  - id: CVE-2026-139113
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Use-after-free in the kernel RNBD server. linux-libc-dev only installs
+      kernel headers; containers run the host kernel, so the image ships none
+      of the affected server code.
+  - id: CVE-2026-139115
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Double free in the kernel RNBD server. linux-libc-dev only installs
+      kernel headers; containers run the host kernel, so the image ships none
+      of the affected server code.
+  - id: CVE-2026-139150
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Double reference release in the kernel NVMe/RDMA target.
+      linux-libc-dev only installs kernel headers; containers run the host
+      kernel, so the image ships none of the affected target code.
+  - id: CVE-2026-139159
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Double free in the kernel NVMe target subsystem. linux-libc-dev only
+      installs kernel headers; containers run the host kernel, so the image
+      ships none of the affected target code.
+  - id: CVE-2026-139316
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Invalid IPv6 routing-header handling in kernel BPF. linux-libc-dev only
+      installs kernel headers; containers run the host kernel, so the image
+      ships none of the affected BPF code.
+  - id: CVE-2026-139565
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Out-of-bounds memory access in the kernel ice network driver.
+      linux-libc-dev only installs kernel headers; containers run the host
+      kernel, so the image ships none of the affected driver code.
+  - id: CVE-2026-139590
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Race condition during concurrent kernel iSCSI target connection
+      teardown. linux-libc-dev only installs kernel headers; containers run
+      the host kernel, so the image ships none of the affected target code.

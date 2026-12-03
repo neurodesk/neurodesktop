@@ -5,7 +5,7 @@ description: Image build steps with non-obvious behavior — the Notebook
   stage, and user permissions
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-11-25"
+last-reviewed: "2026-12-03"
 ---
 
 # Build-Time Behaviors
@@ -31,9 +31,9 @@ than downloading it through `get.trivy.dev`.
 
 The shared [Trivy policy](../../.trivyignore.yaml) records individual scan
 exceptions. The first three kernel CVE exceptions cover `linux-libc-dev`
-7.0.0-43.43 and 7.0.0-44.44. The exceptions for the nine findings from the
-November 24 and 25 scans cover only 7.0.0-44.44. All twelve exceptions expire
-on 2027-01-19. An exception must name the exact affected packages as package
+7.0.0-43.43 and 7.0.0-44.44. The remaining 24 findings observed through the
+December 3 scan cover only 7.0.0-44.44. All 27 exceptions expire on
+2027-01-19. An exception must name the exact affected packages as package
 URLs, carry an `expired_at` date at most 90 days ahead, and state why the
 finding is not exploitable in this image.
 
