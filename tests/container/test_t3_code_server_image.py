@@ -389,7 +389,9 @@ def test_t3_connect_desired_link_marker_matches_installed_cli(tmp_path):
     secrets_dir.mkdir(parents=True, exist_ok=True)
     # Retained OAuth token after Disconnect must not trigger desired or autostart.
     (secrets_dir / "cloud-cli-oauth-token.bin").write_text(json.dumps({
-        "accessToken": "unused", "expiresAtEpochMs": 0
+        "accessToken": "unused",
+        "refreshToken": "unused",
+        "expiresAtEpochMs": 0,
     }))
     assert cli_desired() is False
     assert supervisor.has_saved_connect_link(base) is False
