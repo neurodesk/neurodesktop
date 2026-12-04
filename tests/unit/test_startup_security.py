@@ -4,6 +4,7 @@ import os
 import pwd
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 from xml.etree import ElementTree
 
@@ -185,7 +186,7 @@ def test_guacamole_repairs_reused_credential_permissions(tmp_path):
         "guacamole/guacamole.properties",
     ],
 )
-@pytest.mark.parametrize("kind", ["symlink", "dangling", "directory"])
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "directory", "hardlink"])
 def test_guacamole_rejects_unsafe_credential_and_state_files(tmp_path, relative_path, kind):
     path = init_secrets_script(tmp_path)
     home = tmp_path / "home"
@@ -198,6 +199,10 @@ def test_guacamole_rejects_unsafe_credential_and_state_files(tmp_path, relative_
         candidate.symlink_to(target)
     elif kind == "dangling":
         candidate.symlink_to(target)
+    elif kind == "hardlink":
+        target.write_text("a" * 24)
+        target.chmod(0o644)
+        os.link(target, candidate)
     else:
         candidate.mkdir()
     env = {
@@ -213,7 +218,7 @@ def test_guacamole_rejects_unsafe_credential_and_state_files(tmp_path, relative_
 
     assert result.returncode != 0
     assert "Refusing unsafe Guacamole credential file" in result.stderr
-    if kind == "symlink":
+    if kind in {"symlink", "hardlink"}:
         assert target.read_text() == "a" * 24
         assert target.stat().st_mode & 0o777 == 0o644
     elif kind == "dangling":
@@ -222,21 +227,23 @@ def test_guacamole_rejects_unsafe_credential_and_state_files(tmp_path, relative_
         assert not (home / "guacamole/user-mapping.xml").exists()
 
 
-@pytest.mark.parametrize("state_dir", [".neurodesk/secrets", "guacamole"])
+@pytest.mark.parametrize("state_dir", [".neurodesk", ".neurodesk/secrets", "guacamole", "guacamole/"])
 def test_guacamole_rejects_linked_state_directories(tmp_path, state_dir):
     path = init_secrets_script(tmp_path)
     home = tmp_path / "home"
     outside = tmp_path / "outside"
     outside.mkdir()
     outside.chmod(0o755)
-    link = home / state_dir
+    clean_rel = state_dir.rstrip("/")
+    link = home / clean_rel
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(outside, target_is_directory=True)
+    guacamole_home = str(home / "guacamole") + ("/" if state_dir.endswith("/") else "")
     env = {
         **os.environ,
         "HOME": str(home),
         "NB_USER": pwd.getpwuid(os.getuid()).pw_name,
-        "GUACAMOLE_HOME": str(home / "guacamole"),
+        "GUACAMOLE_HOME": guacamole_home,
     }
 
     result = subprocess.run(
@@ -245,6 +252,39 @@ def test_guacamole_rejects_linked_state_directories(tmp_path, state_dir):
 
     assert result.returncode != 0
     assert outside.stat().st_mode & 0o777 == 0o755
+    assert not (outside / "user-mapping.xml").exists()
+
+
+def test_failed_mapping_render_preserves_existing_rotated_mapping(tmp_path):
+    path = init_secrets_script(tmp_path)
+    home = tmp_path / "home"
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "NB_USER": "alice&bob|carol\\d",
+        "GUACAMOLE_HOME": str(home / "guacamole"),
+    }
+    subprocess.run(["bash", str(path)], env=env, capture_output=True, check=True)
+    mapping = home / "guacamole/user-mapping.xml"
+    initial_mapping = mapping.read_text()
+    tree = ElementTree.fromstring(initial_mapping)
+    assert tree.find("authorize").get("username") == "alice&bob|carol\\d"
+    assert tree.find("authorize").get("password") != "password"
+
+    failing_bin = tmp_path / "failing-bin"
+    failing_bin.mkdir()
+    fake_python = failing_bin / "python3"
+    fake_python.write_text("#!/bin/sh\nexit 1\n")
+    fake_python.chmod(0o755)
+    failed = subprocess.run(
+        ["bash", str(path)],
+        env={**env, "PATH": f"{failing_bin}:{env['PATH']}"},
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode != 0
+    assert mapping.read_text() == initial_mapping
+    assert not list((home / "guacamole").glob(".user-mapping.*"))
 
 
 def test_sourcing_init_secrets_preserves_caller_umask(tmp_path):
@@ -300,16 +340,46 @@ def test_jupyter_proxy_reads_regular_guacamole_credentials_and_rejects_unsafe_pa
     (symlink_secrets / "guacamole_web_password").symlink_to(outside)
     assert _load_jupyter_guac_basic_header(symlink_home, monkeypatch) == default_header
 
-    fifo_home = tmp_path / "fifo"
-    fifo_secrets = fifo_home / ".neurodesk/secrets"
-    fifo_secrets.mkdir(parents=True)
-    os.mkfifo(fifo_secrets / "guacamole_web_password")
-    assert _load_jupyter_guac_basic_header(fifo_home, monkeypatch) == default_header
+    hardlink_home = tmp_path / "hardlink"
+    hardlink_secrets = hardlink_home / ".neurodesk/secrets"
+    hardlink_secrets.mkdir(parents=True)
+    os.link(outside, hardlink_secrets / "guacamole_web_password")
+    assert _load_jupyter_guac_basic_header(hardlink_home, monkeypatch) == default_header
 
     linked_dir_home = tmp_path / "linked-dir"
     (linked_dir_home / ".neurodesk").mkdir(parents=True)
     (linked_dir_home / ".neurodesk/secrets").symlink_to(secrets, target_is_directory=True)
     assert _load_jupyter_guac_basic_header(linked_dir_home, monkeypatch) == default_header
+
+    linked_parent_home = tmp_path / "linked-parent"
+    linked_parent_home.mkdir()
+    (linked_parent_home / ".neurodesk").symlink_to(regular_home / ".neurodesk", target_is_directory=True)
+    assert _load_jupyter_guac_basic_header(linked_parent_home, monkeypatch) == default_header
+
+    fifo_home = tmp_path / "fifo"
+    fifo_secrets = fifo_home / ".neurodesk/secrets"
+    fifo_secrets.mkdir(parents=True)
+    os.mkfifo(fifo_secrets / "guacamole_web_password")
+    template_path = resolve_source(
+        "/opt/neurodesktop/jupyter_notebook_config.py.template",
+        "config/jupyter/jupyter_notebook_config.py.template",
+    )
+    fifo_result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; from traitlets.config import Config; "
+            "c = Config(); "
+            f"exec(compile(Path({str(template_path)!r}).read_text(), 'cfg', 'exec'), {{'c': c}}); "
+            "print(c.ServerProxy.servers['neurodesktop']['request_headers_override']['Authorization'])",
+        ],
+        env={**os.environ, "HOME": str(fifo_home)},
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    assert fifo_result.stdout.strip().splitlines()[-1] == default_header
 
 
 def test_package_policy_removes_both_legacy_full_sudo_rules(security):

@@ -99,65 +99,57 @@ find_free_tcp_port() {
     return 1
 }
 
-# XML-escape a value so we can stamp arbitrary secrets into user-mapping.xml.
-xml_escape() {
-    local raw="$1"
-    raw="${raw//&/&amp;}"
-    raw="${raw//</&lt;}"
-    raw="${raw//>/&gt;}"
-    raw="${raw//\"/&quot;}"
-    printf '%s' "${raw}"
-}
-
 # Rewrite a <param name="KEY">VALUE</param> inside the <connection> whose
-# <protocol> matches. Fails non-zero if the target was not found.
+# <protocol> matches. Fails non-zero if the target was not found. Values are
+# passed via environment variables rather than argv so secrets do not appear in
+# process listings, and the updated mapping is published atomically via a
+# private sibling file inside GUACAMOLE_HOME.
 update_mapping_param() {
     local protocol="$1"
     local key="$2"
     local value="$3"
-    local tmp_mapping
-    local value_escaped
 
-    if [ ! -f "${GUACAMOLE_MAPPING_FILE}" ]; then
-        echo "[ERROR] Guacamole mapping file not found at ${GUACAMOLE_MAPPING_FILE}" >&2
+    if [ -L "${GUACAMOLE_MAPPING_FILE}" ] || [ ! -f "${GUACAMOLE_MAPPING_FILE}" ]; then
+        echo "[ERROR] Guacamole mapping file not found or unsafe at ${GUACAMOLE_MAPPING_FILE}" >&2
         return 1
     fi
 
-    value_escaped="$(xml_escape "${value}")"
+    if ! _GUAC_PROTOCOL="${protocol}" _GUAC_KEY="${key}" _GUAC_VALUE="${value}" \
+        python3 - "${GUACAMOLE_MAPPING_FILE}" <<'PY'
+import os
+from pathlib import Path
+import sys
+import tempfile
+from xml.etree import ElementTree
 
-    tmp_mapping="$(mktemp /tmp/guacamole-user-mapping.XXXXXX)" || {
-        echo "[ERROR] Failed to create temporary mapping file." >&2
-        return 1
-    }
-
-    awk -v key="${key}" -v value="${value_escaped}" -v proto="${protocol}" '
-        BEGIN { in_connection=0; is_match=0; updated=0 }
-        {
-            line=$0
-            if ($0 ~ /<connection[[:space:]>]/) {
-                in_connection=1
-                is_match=0
-            }
-            if (in_connection && $0 ~ ("<protocol>[[:space:]]*" proto "[[:space:]]*</protocol>")) {
-                is_match=1
-            }
-            if (in_connection && is_match && $0 ~ ("<param name=\"" key "\">[^<]*</param>") && !updated) {
-                sub(("<param name=\"" key "\">[^<]*</param>"), ("<param name=\"" key "\">" value "</param>"), line)
-                updated=1
-            }
-            print line
-            if ($0 ~ /<\/connection>/) {
-                in_connection=0
-                is_match=0
-                updated=0
-            }
-        }
-    ' "${GUACAMOLE_MAPPING_FILE}" > "${tmp_mapping}"
-
-    cat "${tmp_mapping}" > "${GUACAMOLE_MAPPING_FILE}"
-    rm -f "${tmp_mapping}"
-
-    if ! grep -q "<param name=\"${key}\">${value_escaped}</param>" "${GUACAMOLE_MAPPING_FILE}"; then
+mapping = Path(sys.argv[1])
+protocol = os.environ["_GUAC_PROTOCOL"]
+key = os.environ["_GUAC_KEY"]
+value = os.environ["_GUAC_VALUE"]
+tree = ElementTree.parse(mapping)
+updated = 0
+for connection in tree.getroot().findall(".//connection"):
+    if (connection.findtext("protocol") or "").strip() != protocol:
+        continue
+    for param in connection.findall("param"):
+        if param.get("name") == key:
+            param.text = value
+            updated += 1
+            break
+if updated == 0:
+    sys.exit(1)
+fd, tmp_name = tempfile.mkstemp(prefix=".user-mapping.", dir=mapping.parent)
+tmp_path = Path(tmp_name)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        tree.write(handle, encoding="unicode")
+    os.replace(tmp_path, mapping)
+except BaseException:
+    tmp_path.unlink(missing_ok=True)
+    raise
+PY
+    then
         echo "[ERROR] Failed to stamp ${protocol}/${key} into ${GUACAMOLE_MAPPING_FILE}" >&2
         return 1
     fi
@@ -193,6 +185,16 @@ fi
 # property-substitution via -Dport.http=... has proven unreliable across builds.
 # The configurator also forces the connector onto loopback and refuses unexpected
 # connector layouts rather than exposing Guacamole on a shared host network.
+# Keep CATALINA_BASE and its logs owner-only so Tomcat access logs cannot expose
+# session query parameters to other users on shared hosts.
+while [ "${CATALINA_BASE_PER_USER}" != "/" ] && [ "${CATALINA_BASE_PER_USER%/}" != "${CATALINA_BASE_PER_USER}" ]; do
+    CATALINA_BASE_PER_USER="${CATALINA_BASE_PER_USER%/}"
+done
+if [ -L "${CATALINA_BASE_PER_USER}" ]; then
+    echo "[ERROR] Refusing linked Tomcat state directory: ${CATALINA_BASE_PER_USER}" >&2
+    exit 1
+fi
+umask 077
 mkdir -p \
     "${CATALINA_BASE_PER_USER}/conf" \
     "${CATALINA_BASE_PER_USER}/logs" \
@@ -200,6 +202,10 @@ mkdir -p \
     "${CATALINA_BASE_PER_USER}/work" \
     "${CATALINA_BASE_PER_USER}/webapps" \
     2>/dev/null
+if ! chmod 700 "${CATALINA_BASE_PER_USER}" "${CATALINA_BASE_PER_USER}/logs"; then
+    echo "[ERROR] Failed to make Tomcat state directories owner-only: ${CATALINA_BASE_PER_USER}" >&2
+    exit 1
+fi
 
 cp -rfT /usr/local/tomcat/conf "${CATALINA_BASE_PER_USER}/conf" 2>/dev/null || \
     cp -rf /usr/local/tomcat/conf/. "${CATALINA_BASE_PER_USER}/conf/" 2>/dev/null || true
@@ -281,11 +287,20 @@ if [ "${_start_vnc}" -eq 1 ]; then
     # / error code 769) because the garbage hash does not match the plaintext
     # stamped into user-mapping.xml. Just try -f with real input and check the
     # output size.
-    _vnc_passwd_tmp="${HOME}/.vnc/passwd.tmp.$$"
+    if [ -L "${HOME}/.vnc" ] || ! chmod 700 "${HOME}/.vnc"; then
+        echo "[ERROR] Refusing unsafe VNC directory: ${HOME}/.vnc" >&2
+        exit 1
+    fi
     umask 077
-    if /usr/bin/printf '%s\n' "${NEURODESKTOP_VNC_PASSWORD}" | vncpasswd -f > "${_vnc_passwd_tmp}" 2>/dev/null \
-        && [ -s "${_vnc_passwd_tmp}" ]; then
-        mv -f "${_vnc_passwd_tmp}" "${HOME}/.vnc/passwd"
+    _vnc_passwd_tmp="$(mktemp "${HOME}/.vnc/.passwd.tmp.XXXXXX")" || {
+        echo "[ERROR] Failed to create temporary VNC password file." >&2
+        exit 1
+    }
+    if printf '%s\n' "${NEURODESKTOP_VNC_PASSWORD}" | vncpasswd -f > "${_vnc_passwd_tmp}" 2>/dev/null \
+        && [ -s "${_vnc_passwd_tmp}" ] \
+        && chmod 600 "${_vnc_passwd_tmp}" \
+        && mv -f "${_vnc_passwd_tmp}" "${HOME}/.vnc/passwd"; then
+        :
     else
         rm -f "${_vnc_passwd_tmp}" 2>/dev/null || true
         echo "[ERROR] vncpasswd -f failed; Xvnc will reject Guacamole connections." >&2
@@ -293,7 +308,6 @@ if [ "${_start_vnc}" -eq 1 ]; then
         echo "[ERROR] cannot be fed via a pipe, so we refuse to fall back to it here." >&2
         exit 1
     fi
-    chmod 600 "${HOME}/.vnc/passwd" 2>/dev/null || true
     unset _vnc_passwd_tmp
 
     if [ ! -f "${HOME}/.vnc/xstartup" ]; then
