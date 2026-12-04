@@ -22,7 +22,7 @@ from tornado.netutil import OverrideResolver, Resolver
 from tornado.simple_httpclient import SimpleAsyncHTTPClient
 from jupyter_server.base.handlers import APIHandler
 
-from .supervisor import server_environment
+from .supervisor import ServiceState, server_environment
 
 RELAY = 'https://relay.t3.codes'
 DEVICE_PAGE = 'https://accounts.t3.codes/device'
@@ -87,8 +87,9 @@ async def fetch_tunnel_with_public_dns(url):
 
 
 class ConnectManager:
-    def __init__(self, service):
+    def __init__(self, service, *, ensure_started=None):
         self.service = service
+        self._ensure_started = ensure_started
         self.state = 'idle'
         self.message = 'Use T3 here without linking, or connect it to your desktop app.'
         self.code = None
@@ -292,7 +293,31 @@ class ConnectManager:
             connections_url=CONNECTIONS_PAGE,
         )
 
+    async def _ensure_service_ready(self):
+        state = getattr(self.service, 'state', None)
+        if state is ServiceState.PARKED:
+            raise ConnectError(
+                'SciGent is not running. Reopen scigent.ai and choose Retry SciGent, then retry T3 Connect.'
+            )
+        if not getattr(self.service, 'has_started', True):
+            self.set_state('starting', 'Starting SciGent…')
+            if self._ensure_started is not None:
+                self._ensure_started()
+            else:
+                self.service.start()
+        if getattr(self.service, 'state', None) in {
+            ServiceState.STOPPED, ServiceState.STARTING, ServiceState.BACKING_OFF
+        }:
+            self.set_state('starting', 'Waiting for SciGent to start…')
+            try:
+                await self.service.wait_ready()
+            except (TimeoutError, RuntimeError):
+                raise ConnectError(
+                    'SciGent did not start. Reopen scigent.ai and choose Retry SciGent, then retry T3 Connect.'
+                ) from None
+
     async def _link(self):
+        await self._ensure_service_ready()
         saved = await self.saved_status()
         if saved.get('relayClient', {}).get('status') != 'available':
             raise ConnectError('The relay client is missing from this image. Ask your administrator to update Neurodesktop.')

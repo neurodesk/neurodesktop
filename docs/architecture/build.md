@@ -299,14 +299,25 @@ bundled labextension so opening the settings panel first re-fetches
 capabilities (the backend reloads the config file from disk to answer) and
 rebuilds the panel from that fresh state.
 
-The same patcher also fixes the server-side Ollama provider: `ollama list`
-reports an empty `details.family` for models imported from safetensors/mlx,
-so upstream's `f"{family}.context_length"` lookup raises and the provider
-logs an ERROR and drops the model from the chat model list. The patch falls
-back to the model info's sole `*.context_length` key; a model without any
-such key is still skipped as before.
+The same patcher also fixes two server-side issues:
 
-Both patches are anchored on the exact upstream code and fail the image
+- **Ollama provider**: `ollama list` reports an empty `details.family` for
+  models imported from safetensors/mlx, so upstream's
+  `f"{family}.context_length"` lookup raises and the provider logs an ERROR and
+  drops the model from the chat model list. The patch falls back to the model
+  info's sole `*.context_length` key; a model without any such key is still
+  skipped as before.
+- **Claude Code client lazy connect**: `AIServiceManager.initialize()`
+  unconditionally constructs `ClaudeCodeChatParticipant` on Jupyter Server
+  startup, and `ClaudeCodeClient.__init__()` calls `connect_in_background()`
+  even when Claude Code mode is disabled, spawning an idle ~165 MiB `claude`
+  CLI subprocess in every container. The patch gates that startup handshake on
+  `self._host.nbi_config.claude_settings.get('enabled', False)` (matching
+  `update_client()`), so disabled containers never spawn `claude` while enabled
+  users keep background warmup and on-demand connect via `update_client()` /
+  `_ensure_connected()`.
+
+All three patches are anchored on the exact upstream code and fail the image
 build when a `notebook_intelligence` upgrade changes it, so the workarounds
 cannot silently regress; re-verify and update (or drop) them when bumping
 the pin.

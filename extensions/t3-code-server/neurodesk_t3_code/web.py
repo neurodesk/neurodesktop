@@ -176,6 +176,21 @@ class T3StatusHandler(APIHandler):
         })
 
 
+class T3StartHandler(APIHandler):
+    """Start an idle T3 sidecar on demand; leaves active or parked sidecars alone."""
+
+    def initialize(self, t3_app):
+        self.t3_app = t3_app
+
+    @web.authenticated
+    def post(self):
+        self.set_header("Cache-Control", "no-store")
+        if self.t3_app._supervisor is None:
+            raise web.HTTPError(503, reason="T3 Code is not configured.")
+        self.t3_app.ensure_started()
+        self.finish({"state": self.t3_app._supervisor.state.value})
+
+
 class T3RetryHandler(APIHandler):
     """Restart only a parked T3 process group; kernels and terminals are untouched."""
 
