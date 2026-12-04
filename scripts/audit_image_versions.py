@@ -58,6 +58,13 @@ CATALOG = (
     CatalogEntry("arg:SHELL_QUOTE_VERSION", "npm:shell-quote", "npm"),
     CatalogEntry("arg:PROXY_ADDR_VERSION", "npm:proxy-addr", "npm"),
     CatalogEntry(
+        "arg:CROSS_SPAWN_VERSION",
+        "npm:cross-spawn",
+        "npm",
+        "<8",
+        "code-server's bundled cross-env requires cross-spawn ^7.0.6 (CommonJS 7.x line).",
+    ),
+    CatalogEntry(
         "arg:SLURM_ENV_VERSION", "manual:slurm-env", "manual",
         why="Must match Ubuntu's installed Slurm and the reviewed env.c source; source and runtime guards reject unreviewed upgrades.",
     ),

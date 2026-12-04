@@ -4,7 +4,7 @@ description: Reference for runtime environment variables and Dockerfile build
   arguments supported by Neurodesktop
 parent: index.md
 status: current
-last-reviewed: "2026-11-09"
+last-reviewed: "2026-12-04"
 ---
 
 # Environment Variables
@@ -476,6 +476,8 @@ reviewed; the Dockerfile itself is authoritative.
   defaults to `1.12.0`
 - `PROXY_ADDR_VERSION`: proxy-addr release for code-server's npm dependency
   tree; defaults to `2.0.8`
+- `CROSS_SPAWN_VERSION`: cross-spawn 7.x release for code-server's npm
+  dependency tree; defaults to `7.1.2`
 - `NEUROCOMMAND_REF`: neurocommand git ref cloned during the build; CI passes
   a resolved `main` SHA so neurocommand changes invalidate the install layer
 - `NODE_TAR_VERSION`: patched `node-tar` version applied to every bundled

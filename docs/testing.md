@@ -4,7 +4,7 @@ description: Two-tier test suite, per-area focused test commands, container
   build/run modes, and the negative-test convention
 parent: index.md
 status: current
-last-reviewed: "2026-11-16"
+last-reviewed: "2026-12-04"
 ---
 
 # Testing
@@ -458,7 +458,7 @@ and remaining acceptance gaps.
 `tests/unit/test_code_server_dependency_security.py` checks the builder's
 security version floors, installed paths, version assertions, and package
 cleanup. `tests/unit/test_audit_image_versions.py` checks npm release reporting
-for both build arguments without network access.
+for the code-server dependency build arguments without network access.
 
 `tests/container/test_code_server_dependency_security.py` loads the installed
 packages through Node.js. The shell-quote cases require a `TypeError` for
@@ -466,7 +466,8 @@ LF, CR, U+2028, and U+2029 after a comment, and execute safe quoted arguments
 through `/bin/sh` to check literal preservation. The proxy-addr cases reject
 trust bypass through a malformed IPv4-mapped IPv6 CIDR. Ordinary IPv4 and
 correctly mapped CIDRs must still resolve forwarded clients only through
-trusted proxies.
+trusted proxies. The cross-spawn case verifies the patched 7.x release at
+`/opt/code-server/node_modules/cross-spawn` and runs a command through it.
 
 ## Pull request image acceptance
 
@@ -529,9 +530,11 @@ second attempt still fails the build job and prevents promotion.
 
 `pytest tests/unit/test_trivy_policy.py` checks the packaging contract for
 image-scan exceptions. Every exception must name exact package URLs, expire
-within 90 days, and carry a statement; the kernel-header exceptions that Ubuntu
-has since fixed must not return. The image scans apply the policy through
-Trivy's shared ignore file. The [build reference](architecture/build.md#publication)
+within 90 days, and carry a statement; every remaining `linux-libc-dev`
+exception must stay pinned to the observed `7.0.0-44.44` header version (with
+the initial three also listing `7.0.0-43.43`), and the kernel-header exceptions
+that Ubuntu has since fixed must not return. The image scans apply the policy
+through Trivy's shared ignore file. The [build reference](architecture/build.md#publication)
 records why the headers remain installed and how exceptions are bounded.
 
 `pytest tests/unit/test_conda_rattler_security.py` protects the temporary

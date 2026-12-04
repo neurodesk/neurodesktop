@@ -121,6 +121,7 @@ ARG GUACAMOLE_VERSION="1.6.0"
 ARG CODE_SERVER_VERSION="4.144.0"
 ARG SHELL_QUOTE_VERSION="1.12.0"
 ARG PROXY_ADDR_VERSION="2.0.8"
+ARG CROSS_SPAWN_VERSION="7.1.2"
 
 COPY --chmod=0755 scripts/apt_install_retry.sh /usr/local/bin/apt-install-retry
 
@@ -206,6 +207,8 @@ RUN set -eux; \
     npm update --no-audit --no-fund tar; \
     npm install --save-exact --ignore-scripts --no-audit --no-fund "proxy-addr@${PROXY_ADDR_VERSION}"; \
     test "$(node -p 'require("/opt/code-server/node_modules/proxy-addr/package.json").version')" = "${PROXY_ADDR_VERSION}"; \
+    npm install --save-exact --ignore-scripts --no-audit --no-fund "cross-spawn@${CROSS_SPAWN_VERSION}"; \
+    test "$(node -p 'require("/opt/code-server/node_modules/cross-spawn/package.json").version')" = "${CROSS_SPAWN_VERSION}"; \
     # Keep VS Code's nested shell-quote copy on the current audited release.
     shell_quote_tar="$(npm pack --silent "shell-quote@${SHELL_QUOTE_VERSION}")"; \
     shell_quote_dir="/opt/code-server/lib/vscode/node_modules/shell-quote"; \
