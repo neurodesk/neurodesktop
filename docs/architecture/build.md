@@ -344,8 +344,10 @@ delimiters to match JupyterLab's default `allowNamedProperties=false`
 sanitizer) and lifted frontmatter H1 titles for Table of Contents navigation
 (`jupyterlab/jupyterlab#18489`), and route `#fragment` clicks (including
 notebook-scoped `¶` permalinks) across cells in JupyterLab 4.6's windowed
-notebooks (`contentVisibility` and `full`). Exact single-match anchors and a
-guard refusing an existing upstream `src/frontmatter.ts` fail the image build
+notebooks (`contentVisibility` and `full`), continuing alignment while a newly
+mounted cell expands the windowed list's estimated scroll extent. Exact
+single-match anchors and a guard refusing an existing upstream
+`src/frontmatter.ts` fail the image build
 if a newer upstream MyST release changes the patched code or introduces the
 PR #301 helper file, signalling that the patch should be retired or reassessed.
 RISE also retains
