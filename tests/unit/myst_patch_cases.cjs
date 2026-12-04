@@ -103,6 +103,7 @@ const dom = new JSDOM(
             <a id="link-realign" href="#8.-Shifting-Section">Realign</a>
             <a id="link-wheel" href="#9.-Wheel-Cancel">Wheel</a>
             <a id="link-reject" href="#10.-Rejected-Scroll">Reject</a>
+            <a id="link-transient-bottom" href="#11.-Transient-Bottom">Transient bottom</a>
             <a id="link-download" href="#1.-Overview-of-ProtoQC" download>Download</a>
             <a id="link-empty" href="#">Empty</a>
             <a id="link-external" href="https://example.org/#1.-Overview-of-ProtoQC">External</a>
@@ -308,6 +309,29 @@ rejectHeading.scrollIntoView = opts => scrolledElements.push({ panel: 'nb-a', id
 rejectCellNode.appendChild(rejectHeading);
 outerA.appendChild(rejectCellNode);
 
+// Cell 9: the first target scroll is clamped at a stale virtual-list bottom.
+// A retry after layout catches up can align the heading.
+const transientBottomCellNode = dom.window.document.createElement('div');
+transientBottomCellNode.className = 'jp-Cell';
+const transientBottomHeading = dom.window.document.createElement('h2');
+transientBottomHeading.id = 'id-11-transient-bottom';
+transientBottomHeading.setAttribute('data-jupyter-id', '11.-Transient-Bottom');
+let transientBottomScrolls = 0;
+let transientBottomAligned = false;
+transientBottomHeading.getBoundingClientRect = () => ({
+  top: transientBottomAligned ? 106 : 350,
+  height: 24,
+});
+transientBottomHeading.scrollIntoView = opts => {
+  transientBottomScrolls += 1;
+  scrolledElements.push({ panel: 'nb-a', id: transientBottomHeading.id, opts });
+  if (transientBottomScrolls >= 2) {
+    transientBottomAligned = true;
+  }
+};
+transientBottomCellNode.appendChild(transientBottomHeading);
+outerA.appendChild(transientBottomCellNode);
+
 const cellsA = [
   { node: nbA.querySelector('[data-cell="0"]'), model: { type: 'markdown', sharedModel: { getSource: () => '## TOC' } } },
   { node: nbA.querySelector('[data-cell="1"]'), model: { type: 'markdown', sharedModel: { getSource: () => '## 1. Overview of ProtoQC' } } },
@@ -338,6 +362,10 @@ const cellsA = [
   {
     node: rejectCellNode,
     model: { type: 'markdown', sharedModel: { getSource: () => '## 10. Rejected Scroll' } },
+  },
+  {
+    node: transientBottomCellNode,
+    model: { type: 'markdown', sharedModel: { getSource: () => '## 11. Transient Bottom' } },
   },
 ];
 
@@ -478,6 +506,16 @@ function fireClick(root, selector, eventInit = {}) {
     beforeCancelledReject,
     'rejected scrollToItem after user scroll must not continue scrolling'
   );
+
+  // A freshly mounted full-windowing cell can temporarily report the list's
+  // bottom while its real height is still settling. Do not treat that stale
+  // boundary as proof that the nested heading cannot be aligned.
+  outerA.scrollTop = outerA.scrollHeight - outerA.clientHeight;
+  fireClick(mystRootA, '#link-transient-bottom');
+  await drainAnimationFrames();
+  assert.equal(transientBottomAligned, true, 'transient list bottom must be retried');
+  assert.ok(transientBottomScrolls >= 2);
+  outerA.scrollTop = 400;
 
   // Overlapping click supersedes earlier navigation's re-alignment
   const beforeOverlap = scrolledElements.length;
