@@ -62,7 +62,7 @@ CATALOG = (
         "npm:cross-spawn",
         "npm",
         "<8",
-        "code-server's bundled cross-env stays on the CommonJS cross-spawn 7.x line.",
+        "code-server's bundled cross-env requires cross-spawn ^7.0.6 (CommonJS 7.x line).",
     ),
     CatalogEntry(
         "arg:SLURM_ENV_VERSION", "manual:slurm-env", "manual",

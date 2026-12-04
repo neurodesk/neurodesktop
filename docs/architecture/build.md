@@ -103,7 +103,7 @@ into the runtime image.
 
 The [version audit](../../scripts/audit_image_versions.py) reads these pins
 from the Dockerfile and checks releases against npm (holding `cross-spawn` on
-the CommonJS 7.x line for `cross-env`). The
+the `^7.0.6` CommonJS line required by `cross-env`). The
 [installed-package tests](../testing.md#bundled-code-server-security-regressions)
 exercise quoting, proxy trust, and command spawning at the shipped paths.
 

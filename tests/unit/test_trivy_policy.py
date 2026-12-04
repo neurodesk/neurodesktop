@@ -51,6 +51,13 @@ def test_resolved_kernel_header_exceptions_are_not_reintroduced():
     assert not excepted & resolved
 
 
+def _purl_package_name(purl: str) -> str:
+    body = purl.split(":", maxsplit=1)[1] if ":" in purl else purl
+    body = body.lstrip("/").split("?", maxsplit=1)[0].split("#", maxsplit=1)[0]
+    name_part = body.rsplit("@", maxsplit=1)[0]
+    return name_part.rsplit("/", maxsplit=1)[-1]
+
+
 def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
     """Keep every remaining linux-libc-dev exception pinned to observed versions."""
     initial_two_version_cves = {
@@ -58,10 +65,9 @@ def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
         "CVE-2026-99306",
         "CVE-2026-99310",
     }
-    observed_header_prefix = "pkg:deb/ubuntu/linux-libc-dev@"
     for finding in load_policy()["vulnerabilities"]:
         purls = finding["purls"]
-        if not any(purl.startswith(observed_header_prefix) for purl in purls):
+        if not any(_purl_package_name(purl) == "linux-libc-dev" for purl in purls):
             continue
         if finding["id"] in initial_two_version_cves:
             assert purls == [

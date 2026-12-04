@@ -75,7 +75,7 @@ assert.equal(major, 7);
 assert.ok(minor > 1 || (minor === 1 && patch >= 2), `unexpected cross-spawn version: ${pkg.version}`);
 const spawn = require(process.argv[1]);
 const result = spawn.sync('/bin/sh', ['-c', 'printf ok'], {encoding: 'utf8'});
-assert.equal(result.error, undefined);
+assert.ifError(result.error);
 assert.equal(result.status, 0);
 assert.equal(result.stdout, 'ok');
 process.stdout.write(pkg.version);

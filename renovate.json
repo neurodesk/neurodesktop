@@ -186,7 +186,7 @@
       "ignoreUnstable": false
     },
     {
-      "description": "Hold: code-server's bundled cross-env stays on the CommonJS cross-spawn 7.x line.",
+      "description": "Hold: code-server's bundled cross-env requires cross-spawn ^7.0.6 (CommonJS 7.x line).",
       "matchDepNames": [
         "cross-spawn"
       ],
