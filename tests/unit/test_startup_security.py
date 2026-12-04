@@ -127,6 +127,8 @@ def test_guacamole_uses_only_provisioned_os_credential(tmp_path, provisioned):
     for _ in range(2):
         subprocess.run(["bash", str(path)], env=env, capture_output=True, check=True)
         tree = ElementTree.parse(home / "guacamole/user-mapping.xml")
+        vnc_connections = [node for node in tree.findall(".//connection") if node.findtext("protocol") == "vnc"]
+        assert vnc_connections == []
         connections = [node for node in tree.findall(".//connection") if node.findtext("protocol") == "rdp"]
         if provisioned:
             params = {node.get("name"): node.text for node in connections[0].findall("param")}

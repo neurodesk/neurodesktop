@@ -214,6 +214,7 @@ _neurodesk_init_secrets() {
     local rdp_credentials
     rdp_credentials="/run/neurodesktop/rdp/$(id -u)"
     if ! _NEURODESK_WEB_USER="${web_user}" _NEURODESK_WEB_PASS="${web_password}" \
+        _NEURODESK_DESKTOP_BACKEND="${DESKTOP_BACKEND}" \
         python3 - "${tmp_mapping}" "${rdp_credentials}" <<'PY'
 import os
 from pathlib import Path
@@ -225,6 +226,7 @@ mapping = Path(sys.argv[1])
 credentials = Path(sys.argv[2])
 web_user = os.environ["_NEURODESK_WEB_USER"]
 web_pass = os.environ["_NEURODESK_WEB_PASS"]
+desktop_backend = os.environ.get("_NEURODESK_DESKTOP_BACKEND", "both")
 tree = ElementTree.parse(mapping)
 try:
     username = (credentials / "username").read_text()
@@ -240,7 +242,11 @@ for authorize in authorizes:
     authorize.set("username", web_user)
     authorize.set("password", web_pass)
     for connection in list(authorize):
-        if connection.findtext("protocol") != "rdp":
+        protocol = (connection.findtext("protocol") or "").strip()
+        if protocol == "vnc" and desktop_backend == "rdp":
+            authorize.remove(connection)
+            continue
+        if protocol != "rdp":
             continue
         if password is None:
             authorize.remove(connection)

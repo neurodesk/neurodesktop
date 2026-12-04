@@ -564,8 +564,10 @@ if [ "${_start_vnc}" -eq 1 ]; then
     xset -display ":${DISPLAY_NUM}" s off || true
 else
     echo "[INFO] NEURODESKTOP_DESKTOP_BACKEND=${NEURODESKTOP_DESKTOP_BACKEND}: skipping VNC backend."
-    remove_mapping_connection "vnc" || \
-        echo "[WARN] Could not remove VNC connection from ${GUACAMOLE_MAPPING_FILE}."
+    if ! remove_mapping_connection "vnc"; then
+        echo "[ERROR] Refusing to start Guacamole with an unconfigured VNC entry in ${GUACAMOLE_MAPPING_FILE}." >&2
+        exit 1
+    fi
     unset NEURODESKTOP_VNC_PORT VNC_PORT DISPLAY_NUM
 fi
 
