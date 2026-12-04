@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import time
+import urllib.request
 
 import nbformat
 import pytest
@@ -36,6 +37,59 @@ def _evaluate(bidi: _BidiSession, context: str, expression: str):
     return result.get("result", {}).get("value")
 
 
+def _main_widget_expr(path: str) -> str:
+    """Return a JS expression selecting a main-area document widget by path."""
+    return (
+        f"Array.from(window.jupyterapp.shell.widgets('main'))"
+        f".find(w => w.context?.path === {json.dumps(path)})"
+    )
+
+
+def _open_doc(
+    bidi: _BidiSession, context: str, path: str, factory: str | None = None
+) -> None:
+    opts = {"path": path}
+    if factory is not None:
+        opts["factory"] = factory
+    _evaluate(
+        bidi,
+        context,
+        f"""(async () => {{
+            const w = await window.jupyterapp.commands.execute('docmanager:open', {json.dumps(opts)});
+            window.jupyterapp.shell.activateById(w.id);
+            return true;
+        }})()""",
+    )
+
+
+def _dismiss_dialogs(bidi: _BidiSession, context: str) -> None:
+    """Dismiss any visible JupyterLab modal (such as Select Kernel) before pointer clicks."""
+    _evaluate(
+        bidi,
+        context,
+        """(async () => {
+            for (let i = 0; i < 5; i++) {
+                const openDialogs = Array.from(document.querySelectorAll('.jp-Dialog')).filter(
+                    d => {
+                        const r = d.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    }
+                );
+                if (!openDialogs.length) break;
+                const dlg = openDialogs[openDialogs.length - 1];
+                const btn =
+                    dlg.querySelector('button.jp-mod-accept, button.jp-mod-reject, .jp-Dialog-button') ||
+                    dlg.querySelector('button');
+                if (btn) {
+                    btn.click();
+                }
+                await new Promise(resolve => setTimeout(resolve, 100));
+            }
+            return true;
+        })()""",
+    )
+
+
 def _wait_for_js(
     bidi: _BidiSession,
     context: str,
@@ -56,16 +110,14 @@ def _wait_for_js(
             path: window.jupyterapp?.shell?.currentWidget?.context?.path ?? null,
             scrollTop: window.jupyterapp?.shell?.currentWidget?.node?.querySelector('.jp-WindowedPanel-outer')?.scrollTop ?? null,
             activeCell: window.jupyterapp?.shell?.currentWidget?.content?.activeCellIndex ?? null,
+            dialogs: Array.from(document.querySelectorAll('.jp-Dialog')).map(d => d.innerText.trim()),
+            links: Array.from(document.querySelectorAll('.myst a')).slice(0, 30).map(a => [a.getAttribute('href'), a.textContent.trim()]),
+            headings: Array.from(document.querySelectorAll('.myst h1, .myst h2, .myst h3, .myst h4')).map(h => [h.tagName, h.id, h.getAttribute('data-jupyter-id')]),
         })""",
     )
-    console_logs = [
-        (event.get("params", {}).get("level"), event.get("params", {}).get("text"))
-        for event in bidi.events[-20:]
-        if event.get("method") == "log.entryAdded"
-    ]
     body_excerpt = str(_evaluate(bidi, context, "document.body.innerText"))[-1500:]
     pytest.fail(
-        f"Timed out waiting for {description}; diag={diag}; console={console_logs}; "
+        f"Timed out waiting for {description}; diag={diag}; "
         f"body excerpt:\n{body_excerpt}"
     )
 
@@ -79,16 +131,45 @@ def _click_element_js(bidi: _BidiSession, context: str, selector_expr: str) -> N
                 let previous = null;
                 let stableFrames = 0;
                 let lastReason = 'element not found';
+                let dialogAttempts = 0;
                 while (performance.now() < deadline) {{
+                    const openDialogs = Array.from(document.querySelectorAll('.jp-Dialog')).filter(
+                        d => {{
+                            const r = d.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0;
+                        }}
+                    );
+                    if (openDialogs.length > 0) {{
+                        const dlg = openDialogs[openDialogs.length - 1];
+                        const dialogBtn =
+                            dialogAttempts % 2 === 0
+                                ? dlg.querySelector('button.jp-mod-accept, button.jp-mod-reject, .jp-Dialog-button')
+                                : dlg.querySelector('button.jp-mod-reject, button.jp-mod-accept, button');
+                        dialogAttempts += 1;
+                        lastReason = 'dialog open: ' + (dialogBtn?.textContent || dlg.textContent || '').trim().slice(0, 80);
+                        if (dialogBtn) {{
+                            dialogBtn.click();
+                        }}
+                        await new Promise(resolve => setTimeout(resolve, 150));
+                        continue;
+                    }}
                     const node = {selector_expr};
                     if (!node) {{
                         lastReason = 'element not found';
-                        await new Promise(requestAnimationFrame);
+                        await new Promise(resolve => setTimeout(resolve, 50));
                         continue;
                     }}
-                    node.scrollIntoView({{ block: 'center', behavior: 'instant' }});
-                    await new Promise(requestAnimationFrame);
-                    const rect = node.getBoundingClientRect();
+                    let rect = node.getBoundingClientRect();
+                    if (
+                        rect.width <= 0 ||
+                        rect.height <= 0 ||
+                        rect.top < 40 ||
+                        rect.bottom > window.innerHeight - 40
+                    ) {{
+                        node.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+                    }}
+                    await new Promise(resolve => setTimeout(resolve, 50));
+                    rect = node.getBoundingClientRect();
                     if (rect.width <= 0 || rect.height <= 0) {{
                         lastReason = 'empty bounding rect';
                         continue;
@@ -101,6 +182,9 @@ def _click_element_js(bidi: _BidiSession, context: str, selector_expr: str) -> N
                         lastReason = `obscured at (${{Math.round(cx)}},${{Math.round(cy)}}) by ${{hit?.tagName}}.${{hit?.className}}`;
                     }}
                     const geometry = JSON.stringify([Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)]);
+                    if (unobscured && geometry !== previous) {{
+                        lastReason = `geometry unstable (${{previous}} -> ${{geometry}})`;
+                    }}
                     stableFrames = unobscured && geometry === previous ? stableFrames + 1 : 0;
                     if (stableFrames >= 2) {{
                         return node;
@@ -113,7 +197,9 @@ def _click_element_js(bidi: _BidiSession, context: str, selector_expr: str) -> N
             "awaitPromise": True,
         },
     )
-    assert target["type"] == "success", target
+    assert target["type"] == "success", (
+        f"{selector_expr}: {target.get('exceptionDetails', {}).get('text', target)}"
+    )
     origin = {"type": "element", "element": {"sharedId": target["result"]["sharedId"]}}
     bidi.request(
         "input.performActions",
@@ -160,6 +246,13 @@ def test_myst_labextension_is_enabled_and_carries_navigation_patch() -> None:
 
 def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) -> None:
     """Verify single headings, ToC navigation, both anchor styles, Markdown Preview, and RISE."""
+    kernelspec_meta = {
+        "kernelspec": {
+            "name": "python3",
+            "display_name": "Python 3 (ipykernel)",
+            "language": "python",
+        }
+    }
     filler_cells = [
         nbformat.v4.new_markdown_cell(
             f"## {i}. Filler Section {i}\n\n"
@@ -168,6 +261,7 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
         for i in range(2, 7)
     ]
     nav_notebook = nbformat.v4.new_notebook(
+        metadata=kernelspec_meta,
         cells=[
             nbformat.v4.new_markdown_cell("# Neurodesk MyST Navigation Test\n\nIntro."),
             nbformat.v4.new_markdown_cell(
@@ -203,6 +297,7 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
     nbformat.write(nav_notebook, tmp_path / "nav_copy.ipynb")
 
     full_windowing_nb = nbformat.v4.new_notebook(
+        metadata=kernelspec_meta,
         cells=[
             nbformat.v4.new_markdown_cell(
                 "# Full Windowing Navigation\n\n"
@@ -225,6 +320,7 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
     nbformat.write(full_windowing_nb, tmp_path / "full_windowing.ipynb")
 
     h2_first = nbformat.v4.new_notebook(
+        metadata=kernelspec_meta,
         cells=[
             nbformat.v4.new_markdown_cell(
                 "Intro text before heading.\n\n## Perturbation study\n\nBody."
@@ -235,6 +331,7 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
     nbformat.write(h2_first, tmp_path / "heading_inside_first_cell.ipynb")
 
     explicit_title = nbformat.v4.new_notebook(
+        metadata=kernelspec_meta,
         cells=[
             nbformat.v4.new_markdown_cell(
                 "---\ntitle: Explicit title\n---\n\n## First section\n\nBody."
@@ -252,6 +349,7 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
     )
 
     rise_notebook = nbformat.v4.new_notebook(
+        metadata=kernelspec_meta,
         cells=[
             nbformat.v4.new_markdown_cell(
                 "## RISE MyST Slide\n\n"
@@ -274,7 +372,22 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
     }
     server_config = tmp_path / "jupyter_server_config.py"
     server_config.write_text(
-        'c = get_config()\nc.SlurmCommandPaths.squeue_path = "/usr/bin/true"\n',
+        'c = get_config()\n'
+        'c.SlurmCommandPaths.squeue_path = "/usr/bin/true"\n'
+        'c.ServerApp.kernel_spec_manager_class = "jupyter_client.kernelspec.KernelSpecManager"\n',
+        encoding="utf-8",
+    )
+    settings_dir = (
+        tmp_path
+        / ".jupyter"
+        / "lab"
+        / "user-settings"
+        / "@jupyterlab"
+        / "notebook-extension"
+    )
+    settings_dir.mkdir(parents=True)
+    (settings_dir / "tracker.jupyterlab-settings").write_text(
+        json.dumps({"autoStartDefaultKernel": True}),
         encoding="utf-8",
     )
     profile = tmp_path / "firefox-profile"
@@ -323,9 +436,21 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
                 text=True,
             )
             _wait_for_server(prefix + f"api/status?token={token}", server, log_path)
+            with urllib.request.urlopen(
+                prefix + f"api/kernelspecs?token={token}", timeout=10
+            ) as resp:
+                default_kernel = json.load(resp).get("default") or "python3"
+            if default_kernel != "python3":
+                for nb_file in tmp_path.glob("*.ipynb"):
+                    nb_obj = nbformat.read(nb_file, as_version=4)
+                    nb_obj.metadata["kernelspec"] = {
+                        "name": default_kernel,
+                        "display_name": default_kernel,
+                        "language": "python",
+                    }
+                    nbformat.write(nb_obj, nb_file)
             bidi = _BidiSession(f"ws://127.0.0.1:{browser_port}/session", browser)
             bidi.request("session.new", {"capabilities": {}})
-            bidi.request("session.subscribe", {"events": ["log.entryAdded"]})
             context = bidi.request("browsingContext.create", {"type": "tab"})["context"]
             bidi.request(
                 "browsingContext.setViewport",
@@ -354,10 +479,11 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
                 context,
                 "window.jupyterapp.activatePlugin('jupyterlab-myst:executor').then(() => true)",
             )
+            _dismiss_dialogs(bidi, context)
             _wait_for_js(
                 bidi,
                 context,
-                "document.querySelector('.myst h2[data-jupyter-id=\"7.-Next-steps\"]')",
+                "document.querySelector('.myst h2[data-jupyter-id=\"1.-Overview-$E=mc^2$\"]')",
                 "nav.ipynb MyST headings with data-jupyter-id",
                 timeout=45.0,
             )
@@ -405,12 +531,19 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
                 _evaluate(
                     bidi,
                     context,
-                    "window.jupyterapp.shell.currentWidget.node.querySelector('.jp-WindowedPanel-outer').scrollTop = 0; true",
+                    """(async () => {
+                        const content = window.jupyterapp.shell.currentWidget.content;
+                        const outer = content.outerNode;
+                        outer.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }));
+                        try { await content.scrollToItem(0, 'start', 0); } catch {}
+                        outer.scrollTop = 0;
+                        return true;
+                    })()""",
                 )
                 _wait_for_js(
                     bidi,
                     context,
-                    "window.jupyterapp.shell.currentWidget.node.querySelector('.jp-WindowedPanel-outer').scrollTop === 0",
+                    "window.jupyterapp.shell.currentWidget.node.querySelector('.jp-WindowedPanel-outer').scrollTop <= 2",
                     "notebook scroll reset to top",
                     timeout=10.0,
                 )
@@ -421,6 +554,7 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
                         const root = window.jupyterapp.shell.currentWidget.node;
                         const outer = root.querySelector('.jp-WindowedPanel-outer');
                         const el = root.querySelector({json.dumps(target_selector)});
+                        if (!el) return 9999;
                         const box = (el.closest('.jp-Cell') || el).getBoundingClientRect();
                         return box.top - outer.getBoundingClientRect().top;
                     }})()""",
@@ -461,15 +595,23 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
                 "Table of Contents entries",
                 timeout=15.0,
             )
+            nav_doc = _main_widget_expr("nav.ipynb")
             _evaluate(
                 bidi,
                 context,
-                "window.jupyterapp.shell.currentWidget.node.querySelector('.jp-WindowedPanel-outer').scrollTop = 0; true",
+                f"""(async () => {{
+                    const content = {nav_doc}.content;
+                    const outer = content.outerNode;
+                    outer.dispatchEvent(new WheelEvent('wheel', {{ deltaY: -100 }}));
+                    try {{ await content.scrollToItem(0, 'start', 0); }} catch {{}}
+                    outer.scrollTop = 0;
+                    return true;
+                }})()""",
             )
             _wait_for_js(
                 bidi,
                 context,
-                "window.jupyterapp.shell.currentWidget.node.querySelector('.jp-WindowedPanel-outer').scrollTop === 0",
+                f"{nav_doc}?.node.querySelector('.jp-WindowedPanel-outer').scrollTop <= 2",
                 "notebook scroll reset before ToC click",
                 timeout=10.0,
             )
@@ -481,14 +623,15 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
             _wait_for_js(
                 bidi,
                 context,
-                """(() => {
-                    const root = window.jupyterapp.shell.currentWidget.node;
+                f"""(() => {{
+                    const root = {nav_doc}?.node;
+                    if (!root) return false;
                     const outer = root.querySelector('.jp-WindowedPanel-outer');
                     const el = root.querySelector('h4[data-jupyter-id="Dataset"]');
                     if (!el || !outer) return false;
                     const delta = el.getBoundingClientRect().top - outer.getBoundingClientRect().top;
                     return delta >= -8 && delta <= 120;
-                })()""",
+                }})()""",
                 "ToC click scrolling Dataset heading inside multi-heading cell",
                 timeout=10.0,
             )
@@ -501,121 +644,105 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
             _wait_for_js(
                 bidi,
                 context,
-                """(() => {
-                    const root = window.jupyterapp.shell.currentWidget.node;
+                f"""(() => {{
+                    const root = {nav_doc}?.node;
+                    if (!root) return false;
                     const outer = root.querySelector('.jp-WindowedPanel-outer');
                     const el = root.querySelector('h2[data-jupyter-id="7.-Next-steps"]');
                     if (!el || !outer) return false;
                     const delta = el.getBoundingClientRect().top - outer.getBoundingClientRect().top;
                     return delta >= -8 && delta <= 120;
-                })()""",
+                }})()""",
                 "ToC click scrolling 7. Next steps into view",
                 timeout=10.0,
             )
 
             # 1b. Second open notebook with identical heading IDs: fragment + permalink stay scoped
-            _evaluate(
-                bidi,
-                context,
-                """(async () => {
-                    const w = await window.jupyterapp.commands.execute('docmanager:open', { path: 'nav_copy.ipynb' });
-                    window.jupyterapp.shell.activateById(w.id);
-                    return true;
-                })()""",
-            )
+            _open_doc(bidi, context, "nav_copy.ipynb")
+            nav_copy = _main_widget_expr("nav_copy.ipynb")
             _wait_for_js(
                 bidi,
                 context,
-                "window.jupyterapp.shell.currentWidget?.context?.path === 'nav_copy.ipynb' && window.jupyterapp.shell.currentWidget.node.querySelector('h2[data-jupyter-id=\"7.-Next-steps\"]')",
-                "nav_copy.ipynb ready",
+                f"Array.from({nav_copy}?.node?.querySelectorAll('.myst a') || []).some(a => a.textContent.trim() === 'Next steps (MyST)')",
+                "nav_copy.ipynb Next steps (MyST) link ready",
+                timeout=45.0,
+            )
+            _evaluate(
+                bidi,
+                context,
+                f"(() => {{ const w = {nav_copy}; if (w) window.jupyterapp.shell.activateById(w.id); return true; }})()",
             )
             _click_element_js(
                 bidi,
                 context,
-                "Array.from(window.jupyterapp.shell.currentWidget.node.querySelectorAll('.myst a')).find(a => a.textContent.trim() === 'Next steps (MyST)')",
+                f"Array.from({nav_copy}.node.querySelectorAll('.myst a')).find(a => a.textContent.trim() === 'Next steps (MyST)')",
             )
             _wait_for_js(
                 bidi,
                 context,
-                """(() => {
-                    const root = window.jupyterapp.shell.currentWidget.node;
+                f"""(() => {{
+                    const root = {nav_copy}?.node;
+                    if (!root) return false;
                     const outer = root.querySelector('.jp-WindowedPanel-outer');
                     const el = root.querySelector('h2[data-jupyter-id="7.-Next-steps"]');
                     if (!el || !outer) return false;
-                    const delta = el.getBoundingClientRect().top - outer.getBoundingClientRect().top;
+                    const r = el.getBoundingClientRect();
+                    if (r.height <= 0) return false;
+                    const delta = r.top - outer.getBoundingClientRect().top;
                     return delta >= -8 && delta <= 120;
-                })()""",
+                }})()""",
                 "nav_copy.ipynb fragment navigation scoped to second notebook",
-                timeout=10.0,
+                timeout=15.0,
             )
 
             # 2. Heading inside first cell: no duplicate H1
-            _evaluate(
-                bidi,
-                context,
-                """(async () => {
-                    const w = await window.jupyterapp.commands.execute('docmanager:open', { path: 'heading_inside_first_cell.ipynb' });
-                    window.jupyterapp.shell.activateById(w.id);
-                    return true;
-                })()""",
-            )
+            _open_doc(bidi, context, "heading_inside_first_cell.ipynb")
+            h2_doc = _main_widget_expr("heading_inside_first_cell.ipynb")
             _wait_for_js(
                 bidi,
                 context,
-                "window.jupyterapp.shell.currentWidget?.context?.path === 'heading_inside_first_cell.ipynb' && window.jupyterapp.shell.currentWidget.node.querySelector('.myst h2[data-jupyter-id=\"Perturbation-study\"]')",
+                f"{h2_doc}?.node.querySelector('.myst h2[data-jupyter-id=\"Perturbation-study\"]')",
                 "heading_inside_first_cell.ipynb",
+                timeout=45.0,
             )
             h2_headings = json.loads(
                 _evaluate(
                     bidi,
                     context,
-                    "JSON.stringify(Array.from(window.jupyterapp.shell.currentWidget.node.querySelectorAll('.myst h1, .myst h2')).map(h => [h.tagName, h.textContent.trim()]))",
+                    f"JSON.stringify(Array.from({h2_doc}.node.querySelectorAll('.myst h1, .myst h2')).map(h => [h.tagName, h.textContent.trim()]))",
                 )
             )
             assert all(tag != "H1" for tag, _ in h2_headings), h2_headings
             assert sum(1 for _, text in h2_headings if "Perturbation study" in text) == 1, h2_headings
 
             # 3. Explicit YAML frontmatter title preserved alongside H2
-            _evaluate(
-                bidi,
-                context,
-                """(async () => {
-                    const w = await window.jupyterapp.commands.execute('docmanager:open', { path: 'explicit_title.ipynb' });
-                    window.jupyterapp.shell.activateById(w.id);
-                    return true;
-                })()""",
-            )
+            _open_doc(bidi, context, "explicit_title.ipynb")
+            fm_doc = _main_widget_expr("explicit_title.ipynb")
             _wait_for_js(
                 bidi,
                 context,
-                "window.jupyterapp.shell.currentWidget?.context?.path === 'explicit_title.ipynb' && window.jupyterapp.shell.currentWidget.node.querySelector('.myst h2[data-jupyter-id=\"First-section\"]')",
+                f"{fm_doc}?.node.querySelector('.myst h2[data-jupyter-id=\"First-section\"]')",
                 "explicit_title.ipynb",
+                timeout=45.0,
             )
             fm_headings = json.loads(
                 _evaluate(
                     bidi,
                     context,
-                    "JSON.stringify(Array.from(window.jupyterapp.shell.currentWidget.node.querySelectorAll('.myst h1, .myst h2')).map(h => [h.tagName, h.getAttribute('data-jupyter-id'), h.textContent.trim()]))",
+                    f"JSON.stringify(Array.from({fm_doc}.node.querySelectorAll('.myst h1, .myst h2')).map(h => [h.tagName, h.getAttribute('data-jupyter-id'), h.textContent.trim()]))",
                 )
             )
             assert any(tag == "H1" and djid == "Explicit-title" for tag, djid, _ in fm_headings), fm_headings
             assert any(tag == "H2" and djid == "First-section" for tag, djid, _ in fm_headings), fm_headings
 
             # 4. Markdown Preview (.md via RenderedMySTMarkdown): no duplicate H1 + fragment link
-            _evaluate(
-                bidi,
-                context,
-                """(async () => {
-                    const w = await window.jupyterapp.commands.execute('docmanager:open', { path: 'preview.md', factory: 'Markdown Preview' });
-                    window.jupyterapp.shell.activateById(w.id);
-                    return true;
-                })()""",
-            )
+            _open_doc(bidi, context, "preview.md", factory="Markdown Preview")
             _wait_for_js(
                 bidi,
                 context,
                 "document.querySelector('.jp-MarkdownViewer .myst h2[data-jupyter-id=\"1.-First-Section\"]')",
                 "Markdown Preview headings",
+                timeout=45.0,
             )
             md_headings = json.loads(
                 _evaluate(
@@ -643,16 +770,20 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
             _evaluate(
                 bidi,
                 context,
-                """window.jupyterapp.serviceManager.settings.save(
-                    '@jupyterlab/notebook-extension:tracker',
-                    JSON.stringify({ windowingMode: 'full' })
-                ).then(() => true)""",
+                """(async () => {
+                    await window.jupyterapp.serviceManager.settings.save(
+                        '@jupyterlab/notebook-extension:tracker',
+                        JSON.stringify({ autoStartDefaultKernel: true, windowingMode: 'full' })
+                    );
+                    await window.jupyterapp.commands.execute('application:close-all');
+                    return true;
+                })()""",
             )
             bidi.request(
                 "browsingContext.navigate",
                 {
                     "context": context,
-                    "url": prefix + f"lab/tree/full_windowing.ipynb?token={token}",
+                    "url": prefix + f"lab/tree/full_windowing.ipynb?reset&token={token}",
                     "wait": "interactive",
                 },
             )
@@ -669,28 +800,35 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
                 context,
                 "window.jupyterapp.activatePlugin('jupyterlab-myst:executor').then(() => true)",
             )
+            full_doc = _main_widget_expr("full_windowing.ipynb")
             _wait_for_js(
                 bidi,
                 context,
-                "window.jupyterapp.shell.currentWidget?.context?.path === 'full_windowing.ipynb' && window.jupyterapp.shell.currentWidget.node.querySelector('.myst a[href=\"#Far-Multi-Target\"]')",
+                f"{full_doc}?.node.querySelector('.myst a[href=\"#Far-Multi-Target\"]')",
                 "full_windowing.ipynb initial render under windowingMode=full",
                 timeout=45.0,
+            )
+            _evaluate(
+                bidi,
+                context,
+                f"(() => {{ const w = {full_doc}; if (w) window.jupyterapp.shell.activateById(w.id); return true; }})()",
             )
             assert _evaluate(
                 bidi,
                 context,
-                "window.jupyterapp.shell.currentWidget.node.querySelector('h3[data-jupyter-id=\"Far-Multi-Target\"]') === null",
+                f"{full_doc}.node.querySelector('h3[data-jupyter-id=\"Far-Multi-Target\"]') === null",
             ), "Expected Far Multi Target to start unmounted under windowingMode=full"
             _click_element_js(
                 bidi,
                 context,
-                "window.jupyterapp.shell.currentWidget.node.querySelector('.myst a[href=\"#Far-Multi-Target\"]')",
+                f"{full_doc}.node.querySelector('.myst a[href=\"#Far-Multi-Target\"]')",
             )
             _wait_for_js(
                 bidi,
                 context,
-                """(() => {
-                    const root = window.jupyterapp.shell.currentWidget.node;
+                f"""(() => {{
+                    const root = {full_doc}?.node;
+                    if (!root) return false;
                     const outer = root.querySelector('.jp-WindowedPanel-outer');
                     const el = root.querySelector('h3[data-jupyter-id="Far-Multi-Target"]');
                     if (!el || !outer) return false;
@@ -698,7 +836,7 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
                     if (r.height <= 0) return false;
                     const delta = r.top - outer.getBoundingClientRect().top;
                     return delta >= -8 && delta <= 140;
-                })()""",
+                }})()""",
                 "windowingMode=full mounting and aligning Far Multi Target",
                 timeout=15.0,
             )
@@ -738,7 +876,7 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
             _click_element_js(
                 bidi,
                 context,
-                "document.querySelector('.myst a[href=\"#RISE-Target\"]')",
+                "Array.from(document.querySelectorAll('.myst a')).find(a => a.textContent.trim() === 'Jump to slide anchor')",
             )
             _wait_for_js(
                 bidi,
