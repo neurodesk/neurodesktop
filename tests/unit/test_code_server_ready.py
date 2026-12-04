@@ -147,6 +147,20 @@ def test_launcher_leaves_a_socket_it_did_not_publish(launch):
         assert endpoint.is_socket()
 
 
+def test_launcher_leaves_a_target_created_before_it_publishes(launch):
+    start, endpoint, state = launch
+    process = start()
+    wait_until(lambda: (state / "requests").exists())
+
+    # Another launch may publish while this one is still waiting for its own
+    # routes. With no publication identity, cleanup must not claim the target.
+    with socket.socket(socket.AF_UNIX) as successor:
+        successor.bind(str(endpoint))
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=10) == 128 + signal.SIGTERM
+        assert endpoint.is_socket()
+
+
 def test_orphan_from_a_timed_out_launch_keeps_off_the_next_socket(launch):
     start, endpoint, state = launch
     first_state, second_state = state / "first", state / "second"
@@ -197,6 +211,32 @@ def test_launcher_requires_exactly_one_socket_argument():
                     ["code-server", "--socket", "a", "--socket", "b"]):
         with pytest.raises(ValueError):
             module.staging_command(command)
+
+
+def test_socket_publication_cleans_up_only_its_owned_target(tmp_path):
+    module = load_source_module("code_server_ready", "/opt/neurodesktop/code_server_ready.py",
+                                "config/jupyter/code_server_ready.py")
+    target = tmp_path / "socket"
+    command = ["code-server", "--socket", str(target)]
+    publication = module.staging_command(command)
+
+    publication.prepare()
+    publication.staging.write_text("owned")
+    publication.publish()
+    assert target.read_text() == "owned"
+    publication.cleanup()
+    assert not target.exists()
+
+    publication = module.staging_command(command)
+    publication.staging.write_text("owned")
+    publication.publish()
+    successor = tmp_path / "successor"
+    successor.write_text("replacement")
+    os.replace(successor, target)
+    publication.cleanup()
+
+    assert target.read_text() == "replacement"
+    assert not publication.staging.exists()
 
 
 def test_launcher_is_installed_executable():
