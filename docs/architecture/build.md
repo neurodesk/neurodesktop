@@ -5,7 +5,7 @@ description: Image build steps with non-obvious behavior — the Notebook
   stage, and user permissions
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-11-25"
+last-reviewed: "2026-12-04"
 ---
 
 # Build-Time Behaviors
@@ -31,11 +31,11 @@ than downloading it through `get.trivy.dev`.
 
 The shared [Trivy policy](../../.trivyignore.yaml) records individual scan
 exceptions. The first three kernel CVE exceptions cover `linux-libc-dev`
-7.0.0-43.43 and 7.0.0-44.44. The exceptions for the nine findings from the
-November 24 and 25 scans cover only 7.0.0-44.44. All twelve exceptions expire
-on 2027-01-19. An exception must name the exact affected packages as package
-URLs, carry an `expired_at` date at most 90 days ahead, and state why the
-finding is not exploitable in this image.
+7.0.0-43.43 and 7.0.0-44.44; subsequent unfixed kernel-header findings cover
+only 7.0.0-44.44. All current kernel-header exceptions expire on 2027-01-19.
+An exception must name the exact affected packages as package URLs, carry an
+`expired_at` date at most 90 days ahead, and state why the finding is not
+exploitable in this image.
 
 `linux-libc-dev` stays installed because the CVMFS package depends on
 `uuid-dev`, which pulls in `libc6-dev` and the kernel UAPI headers. Trivy
@@ -96,14 +96,16 @@ CVMFS uses the release packages built for Ubuntu 26.04.
 The builder replaces VS Code's nested `shell-quote` package at
 `/opt/code-server/lib/vscode/node_modules/shell-quote` with the
 `SHELL_QUOTE_VERSION` release. The package has no runtime dependencies.
-It also installs `PROXY_ADDR_VERSION` into code-server's npm dependency tree,
-updating the manifest and shrinkwrap together. Both installed versions are
-checked before code-server is copied into the runtime image.
+It also installs `PROXY_ADDR_VERSION` and `CROSS_SPAWN_VERSION` into
+code-server's npm dependency tree, updating the manifest and shrinkwrap
+together. All three installed versions are checked before code-server is copied
+into the runtime image.
 
-The [version audit](../../scripts/audit_image_versions.py) reads both pins
-from the Dockerfile and checks releases against npm. The
+The [version audit](../../scripts/audit_image_versions.py) reads these pins
+from the Dockerfile and checks releases against npm (holding `cross-spawn` on
+the `^7.0.6` CommonJS line required by `cross-env`). The
 [installed-package tests](../testing.md#bundled-code-server-security-regressions)
-exercise quoting and proxy trust behavior at the shipped paths.
+exercise quoting, proxy trust, and command spawning at the shipped paths.
 
 ## Layer Ordering and Cache
 
