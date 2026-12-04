@@ -827,8 +827,12 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
                 bidi,
                 context,
                 f"""(() => {{
-                    const root = {full_doc}?.node;
+                    const w = {full_doc};
+                    const root = w?.node;
                     if (!root) return false;
+                    const c = w.content;
+                    if (c?.widgets?.some(cell => cell.isPlaceholder?.())) return false;
+                    if (c?.viewportNode?.dataset?.isScrolling === 'true') return false;
                     const outer = root.querySelector('.jp-WindowedPanel-outer');
                     const el = root.querySelector('h3[data-jupyter-id="Far-Multi-Target"]');
                     if (!el || !outer) return false;
