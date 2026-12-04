@@ -65,6 +65,7 @@ function loadTsModule(filePath, modules, win) {
     'window',
     'document',
     'Element',
+    'HTMLElement',
     'HTMLAnchorElement',
     'CSS',
     'requestAnimationFrame',
@@ -78,6 +79,7 @@ function loadTsModule(filePath, modules, win) {
     win,
     win.document,
     win.Element,
+    win.HTMLElement,
     win.HTMLAnchorElement,
     win.CSS,
     requestAnimationFrameStub
@@ -277,8 +279,8 @@ realignHeading.setAttribute('data-jupyter-id', '8.-Shifting-Section');
 let realignReads = 0;
 realignHeading.getBoundingClientRect = () => {
   realignReads += 1;
-  // First 2 reads report off-target position (content-visibility expanding), then settle at 106.
-  return { top: realignReads <= 2 ? 320 : 106 };
+  // First 3 reads report off-target position (content-visibility expanding), then settle at 106.
+  return { top: realignReads <= 3 ? 320 : 106, height: 24 };
 };
 realignHeading.scrollIntoView = opts => scrolledElements.push({ panel: 'nb-a', id: realignHeading.id, opts });
 realignCellNode.appendChild(realignHeading);
@@ -352,7 +354,9 @@ const fakePanelA = {
         throw new Error('Superseded scrollToItem');
       }
       if (index === 3 && !offscreenCellNode.contains(offscreenHeading)) {
-        // Delay React heading mount across 3 animation frames
+        // Simulate windowingMode="full": source cell 0 unmounts while scrolling
+        // away, and target cell 3 mounts its heading 3 animation frames later.
+        cellsA[0].node.remove();
         pendingMountFrames = 3;
         outerA.appendChild(offscreenCellNode);
       }
@@ -431,6 +435,8 @@ function fireClick(root, selector, eventInit = {}) {
   await drainAnimationFrames();
   assert.deepEqual(scrollToItemCalls.at(-1), { panel: 'nb-a', index: 3, align: 'start', margin: 0 });
   assert.equal(scrolledElements.at(-1).id, 'id-7-next-steps');
+  // Re-attach cell 0 for subsequent link clicks
+  outerA.insertBefore(cellsA[0].node, outerA.firstChild);
 
   // Explicit (custom-target)= in cell 5 wins over earlier approximate ## Custom target in cell 4
   fireClick(mystRootA, '#link-priority');
@@ -454,11 +460,24 @@ function fireClick(root, selector, eventInit = {}) {
   const wheelScrolls = scrolledElements.slice(beforeWheel).filter(e => e.id === 'id-9-wheel-cancel');
   assert.equal(wheelScrolls.length, 1, 'wheel event should stop further re-alignment');
 
-  // Rejected scrollToItem aborts without calling scrollIntoView
-  const beforeReject = scrolledElements.length;
+  // Transient WindowedList scrollToItem rejection (e.g. colliding with active-cell
+  // focus scroll) still falls back to scrolling the target when not cancelled,
+  // whereas a rejection accompanied by user scroll aborts without scrolling.
+  const beforeTransientReject = scrolledElements.length;
   fireClick(mystRootA, '#link-reject');
   await drainAnimationFrames();
-  assert.equal(scrolledElements.length, beforeReject, 'rejected scrollToItem must not continue scrolling');
+  assert.equal(scrolledElements.at(-1).id, 'id-10-rejected-scroll');
+  assert.ok(scrolledElements.length > beforeTransientReject);
+
+  const beforeCancelledReject = scrolledElements.length;
+  fireClick(mystRootA, '#link-reject');
+  outerA.dispatchEvent(new dom.window.Event('wheel'));
+  await drainAnimationFrames();
+  assert.equal(
+    scrolledElements.length,
+    beforeCancelledReject,
+    'rejected scrollToItem after user scroll must not continue scrolling'
+  );
 
   // Overlapping click supersedes earlier navigation's re-alignment
   const beforeOverlap = scrolledElements.length;

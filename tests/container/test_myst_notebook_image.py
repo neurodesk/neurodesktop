@@ -48,8 +48,26 @@ def _wait_for_js(
         if _evaluate(bidi, context, f"Boolean({expression})"):
             return
         time.sleep(0.2)
+    diag = _evaluate(
+        bidi,
+        context,
+        """JSON.stringify({
+            url: location.href,
+            path: window.jupyterapp?.shell?.currentWidget?.context?.path ?? null,
+            scrollTop: window.jupyterapp?.shell?.currentWidget?.node?.querySelector('.jp-WindowedPanel-outer')?.scrollTop ?? null,
+            activeCell: window.jupyterapp?.shell?.currentWidget?.content?.activeCellIndex ?? null,
+        })""",
+    )
+    console_logs = [
+        (event.get("params", {}).get("level"), event.get("params", {}).get("text"))
+        for event in bidi.events[-20:]
+        if event.get("method") == "log.entryAdded"
+    ]
     body_excerpt = str(_evaluate(bidi, context, "document.body.innerText"))[-1500:]
-    pytest.fail(f"Timed out waiting for {description}; body excerpt:\n{body_excerpt}")
+    pytest.fail(
+        f"Timed out waiting for {description}; diag={diag}; console={console_logs}; "
+        f"body excerpt:\n{body_excerpt}"
+    )
 
 
 def _click_element_js(bidi: _BidiSession, context: str, selector_expr: str) -> None:
@@ -57,11 +75,39 @@ def _click_element_js(bidi: _BidiSession, context: str, selector_expr: str) -> N
         "script.evaluate",
         {
             "expression": f"""(async () => {{
-                const node = {selector_expr};
-                if (!node) throw new Error('Target element not found');
-                node.scrollIntoView({{ block: 'center', behavior: 'instant' }});
-                await new Promise(requestAnimationFrame);
-                return node;
+                const deadline = performance.now() + 15000;
+                let previous = null;
+                let stableFrames = 0;
+                let lastReason = 'element not found';
+                while (performance.now() < deadline) {{
+                    const node = {selector_expr};
+                    if (!node) {{
+                        lastReason = 'element not found';
+                        await new Promise(requestAnimationFrame);
+                        continue;
+                    }}
+                    node.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+                    await new Promise(requestAnimationFrame);
+                    const rect = node.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) {{
+                        lastReason = 'empty bounding rect';
+                        continue;
+                    }}
+                    const cx = rect.left + rect.width / 2;
+                    const cy = rect.top + rect.height / 2;
+                    const hit = document.elementFromPoint(cx, cy);
+                    const unobscured = Boolean(hit && (node.contains(hit) || hit.contains(node)));
+                    if (!unobscured) {{
+                        lastReason = `obscured at (${{Math.round(cx)}},${{Math.round(cy)}}) by ${{hit?.tagName}}.${{hit?.className}}`;
+                    }}
+                    const geometry = JSON.stringify([Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)]);
+                    stableFrames = unobscured && geometry === previous ? stableFrames + 1 : 0;
+                    if (stableFrames >= 2) {{
+                        return node;
+                    }}
+                    previous = geometry;
+                }}
+                throw new Error('Target element did not become stable and unobscured: ' + lastReason);
             }})()""",
             "target": {"context": context},
             "awaitPromise": True,
@@ -279,6 +325,7 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
             _wait_for_server(prefix + f"api/status?token={token}", server, log_path)
             bidi = _BidiSession(f"ws://127.0.0.1:{browser_port}/session", browser)
             bidi.request("session.new", {"capabilities": {}})
+            bidi.request("session.subscribe", {"events": ["log.entryAdded"]})
             context = bidi.request("browsingContext.create", {"type": "tab"})["context"]
             bidi.request(
                 "browsingContext.setViewport",
@@ -297,7 +344,20 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
             _wait_for_js(
                 bidi,
                 context,
-                "window.jupyterapp?.started && document.querySelector('.myst h2[data-jupyter-id=\"7.-Next-steps\"]')",
+                "Boolean(window.jupyterapp?.started)",
+                "JupyterLab application object",
+                timeout=45.0,
+            )
+            _evaluate(bidi, context, "window.jupyterapp.started.then(() => true)")
+            _evaluate(
+                bidi,
+                context,
+                "window.jupyterapp.activatePlugin('jupyterlab-myst:executor').then(() => true)",
+            )
+            _wait_for_js(
+                bidi,
+                context,
+                "document.querySelector('.myst h2[data-jupyter-id=\"7.-Next-steps\"]')",
                 "nav.ipynb MyST headings with data-jupyter-id",
                 timeout=45.0,
             )
@@ -599,7 +659,20 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
             _wait_for_js(
                 bidi,
                 context,
-                "window.jupyterapp?.started && window.jupyterapp.shell.currentWidget?.context?.path === 'full_windowing.ipynb' && window.jupyterapp.shell.currentWidget.node.querySelector('.myst a[href=\"#Far-Multi-Target\"]')",
+                "Boolean(window.jupyterapp?.started)",
+                "JupyterLab application object after windowingMode=full reload",
+                timeout=45.0,
+            )
+            _evaluate(bidi, context, "window.jupyterapp.started.then(() => true)")
+            _evaluate(
+                bidi,
+                context,
+                "window.jupyterapp.activatePlugin('jupyterlab-myst:executor').then(() => true)",
+            )
+            _wait_for_js(
+                bidi,
+                context,
+                "window.jupyterapp.shell.currentWidget?.context?.path === 'full_windowing.ipynb' && window.jupyterapp.shell.currentWidget.node.querySelector('.myst a[href=\"#Far-Multi-Target\"]')",
                 "full_windowing.ipynb initial render under windowingMode=full",
                 timeout=45.0,
             )

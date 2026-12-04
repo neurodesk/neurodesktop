@@ -442,6 +442,19 @@ function scrollTargetIntoView(
   scrollContainer: HTMLElement | null
 ): void {{
   openEnclosingDetails(el);
+  // In Firefox, descendants of an off-screen `content-visibility: auto` cell
+  // have an empty rect and ignore `scrollIntoView` until the cell itself enters
+  // the viewport.
+  if (el.getBoundingClientRect().height === 0) {{
+    const cellNode = el.closest('.jp-Cell');
+    if (cellNode instanceof HTMLElement) {{
+      try {{
+        cellNode.scrollIntoView({{ block: 'start', behavior: 'auto' }});
+      }} catch {{
+        cellNode.scrollIntoView(true);
+      }}
+    }}
+  }}
   try {{
     el.scrollIntoView({{ block: 'start', behavior: 'auto' }});
   }} catch {{
@@ -534,7 +547,7 @@ export async function navigateToFragment(
       generation !== navigationGeneration ||
       userInteracted ||
       Boolean((panel as any).isDisposed) ||
-      !anchor.isConnected;
+      !panel.node.isConnected;
 
     try {{
       const candidateCells = await findCandidateCellsForFragment(
@@ -552,8 +565,12 @@ export async function navigateToFragment(
         try {{
           await panel.content.scrollToItem(currentIndex, 'start', 0);
         }} catch {{
-          // Superseded or aborted programmatic scroll; stop instead of fighting.
-          return false;
+          // WindowedList rejects when JupyterLab's own focus/active-cell scroll
+          // collides with our click; abort only if this navigation was actually
+          // cancelled by a newer click, user scroll, or panel disposal.
+          if (isCancelled()) {{
+            return false;
+          }}
         }}
         if (isCancelled()) {{
           return false;
