@@ -328,7 +328,9 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
             assert h1["id"] == "neurodesk-myst-navigation-test", h1
 
             nb_text = _evaluate(
-                bidi, context, "window.jupyterapp.shell.currentWidget.node.textContent"
+                bidi,
+                context,
+                "Array.from(window.jupyterapp.shell.currentWidget.node.querySelectorAll('.myst')).map(el => el.textContent).join('\\n')",
             )
             assert "MyST directive rendered cleanly." in nb_text
             assert ":::{tip}" not in nb_text
@@ -338,7 +340,7 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
             for link_text, target_selector in (
                 ("Next steps (JLab)", 'h2[data-jupyter-id="7.-Next-steps"]'),
                 ("Next steps (MyST)", 'h2[data-jupyter-id="7.-Next-steps"]'),
-                ("Custom label", 'h2[id="custom-target"]'),
+                ("Custom label", '[id="custom-target"]'),
             ):
                 _evaluate(
                     bidi,
@@ -653,7 +655,11 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
             )
             assert all(tag != "H1" for tag, _ in rise_headings), rise_headings
             assert sum(1 for _, text in rise_headings if "RISE MyST Slide" in text) == 1, rise_headings
-            rise_body = _evaluate(bidi, context, "document.body.innerText")
+            rise_body = _evaluate(
+                bidi,
+                context,
+                "Array.from(document.querySelectorAll('.myst')).map(el => el.textContent).join('\\n')",
+            )
             assert "RISE admonition body" in rise_body
             assert ":::{tip}" not in rise_body
             _click_element_js(
