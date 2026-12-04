@@ -111,6 +111,12 @@ fi
 export APPTAINERENV_SUBJECTS_DIR=${HOME}/freesurfer-subjects-dir
 export MPLCONFIGDIR=${HOME}/.config/matplotlib-mpldir
 export NBI_TOUR_CONFIG_PATH="${NBI_TOUR_CONFIG_PATH:-/opt/jovyan_defaults/.jupyter/nbi/tour_config.json}"
+# Disable Notebook Intelligence's disk-change polling watcher by default.
+# With jupyter-collaboration active, server-side saves advance the on-disk
+# timestamp without updating each tab's contentsModel.last_modified, causing
+# repeated reload toasts during notebook execution. Preserve explicit overrides
+# such as user-choice or force-on.
+export NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY="${NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY:-force-off}"
 
 # A deployment can prepend a directory that the base image already put on PATH
 # (Apptainer and some Jupyter launchers both do this). Keep the first occurrence
