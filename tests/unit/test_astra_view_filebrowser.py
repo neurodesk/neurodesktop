@@ -91,6 +91,13 @@ def test_extension_point_and_config_enable_the_serverext_module(serverext):
     }
 
 
+def test_extension_uses_the_current_jupyter_server_loader(serverext):
+    from jupyter_server.extension.utils import get_loader
+
+    assert get_loader(serverext) is serverext._load_jupyter_server_extension
+    assert not hasattr(serverext, "load_jupyter_server_extension")
+
+
 def test_the_config_ships_in_the_wheel_and_sdist():
     pyproject = (VIEWER / "pyproject.toml").read_text(encoding="utf-8")
 

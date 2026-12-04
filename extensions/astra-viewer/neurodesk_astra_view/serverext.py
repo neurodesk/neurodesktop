@@ -112,7 +112,3 @@ def _load_jupyter_server_extension(server_app) -> None:
             ),
         ],
     )
-
-
-# Classic notebook-server style alias, kept for tooling that still looks it up.
-load_jupyter_server_extension = _load_jupyter_server_extension
