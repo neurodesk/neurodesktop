@@ -1447,6 +1447,11 @@ ENV LMOD_PACKAGE_PATH=/opt/neurodesktop/lmod
 # jupyter_server_mcp embeds FastMCP, whose startup banner (an ASCII box with a
 # hosting ad) would otherwise land in the Jupyter server log on every boot.
 ENV FASTMCP_SHOW_SERVER_BANNER=0
+# Notebook Intelligence's 3-second disk-change watcher reloads open tabs
+# whenever disk mtime advances past contentsModel.last_modified. Under
+# jupyter-collaboration, server-side saves update the file on disk without
+# refreshing that client timestamp, triggering reload toasts while cells run.
+ENV NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY=force-off
 
 # Create defaults directory structure and copy default home files.
 # Mount individual files, not their directories: a whole-directory mount keys

@@ -210,6 +210,10 @@ def test_clicking_workspace_links_opens_rendered_documents(tmp_path, base):
             assert capabilities["tour_overrides"] == json.loads(
                 Path("/opt/jovyan_defaults/.jupyter/nbi/tour_config.json").read_text()
             ), "Browser server must use the image's disabled first-run tour"
+            assert capabilities["feature_policies"]["refresh_open_files_on_disk_change"] == {
+                "enabled": False,
+                "locked": True,
+            }, "Browser server must disable NBI's disk-change reload watcher under collaboration"
             bidi = _BidiSession(f"ws://127.0.0.1:{browser_port}/session", browser)
             bidi.request("session.new", {"capabilities": {}})
             context = bidi.request("browsingContext.create", {"type": "tab"})["context"]
