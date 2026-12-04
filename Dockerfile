@@ -939,13 +939,18 @@ RUN --mount=type=bind,source=config/agents/patch_nbi.py,target=/tmp/patch_nbi.py
 # MyST 2.7.0 uses pnpm. Its published metadata requests @jupyter/ydoc 3.x,
 # while JupyterLab 4.6 provides 4.x, so compile against an exact current YDoc
 # and retain that exact version in both the manifest and lockfile.
+# patch_jupyterlab_myst.py backports upstream PR #301 (preventing duplicate H1
+# frontmatter headings) and restores JupyterLab 4.6 heading IDs and fragment
+# navigation until an upstream release >2.7.0 includes them.
 ARG MYST_PNPM_VERSION="11.28.10"
 ARG MYST_YDOC_VERSION="4.2.0"
-RUN MYST_VERSION="$(/opt/conda/bin/pip show jupyterlab_myst | awk '/^Version:/ {print $2}')" \
+RUN --mount=type=bind,source=config/jupyter/patch_jupyterlab_myst.py,target=/tmp/patch_jupyterlab_myst.py,ro \
+    MYST_VERSION="$(/opt/conda/bin/pip show jupyterlab_myst | awk '/^Version:/ {print $2}')" \
     && RISE_VERSION="$(/opt/conda/bin/pip show jupyterlab_rise | awk '/^Version:/ {print $2}')" \
     && MYST_PACKAGE_DIR="$(/opt/conda/bin/python -c 'import jupyterlab_myst, os; print(os.path.dirname(jupyterlab_myst.__file__))')" \
     && retry git clone --depth 1 --branch "v${MYST_VERSION}" https://github.com/jupyter-book/jupyterlab-myst.git /tmp/myst \
     && retry git clone --depth 1 --branch "v${RISE_VERSION}" https://github.com/jupyterlab-contrib/rise.git /tmp/rise \
+    && /opt/conda/bin/python /tmp/patch_jupyterlab_myst.py /tmp/myst \
     && cd /tmp/myst \
     && CI=true COREPACK_HOME=/tmp/myst-corepack corepack pnpm@${MYST_PNPM_VERSION} install --frozen-lockfile --store-dir /tmp/myst-pnpm-store \
     && CI=true COREPACK_HOME=/tmp/myst-corepack corepack pnpm@${MYST_PNPM_VERSION} add --save-exact "@jupyter/ydoc@${MYST_YDOC_VERSION}" --store-dir /tmp/myst-pnpm-store \

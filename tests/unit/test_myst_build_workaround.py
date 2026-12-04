@@ -44,6 +44,22 @@ def test_myst_build_install_runs_before_labextension_build(dockerfile: str) -> N
     assert dockerfile.find(install_marker) < dockerfile.find(build_marker)
 
 
+def test_myst_build_applies_anchored_heading_and_navigation_patch(
+    dockerfile: str,
+) -> None:
+    """The source rebuild must apply patch_jupyterlab_myst.py before compiling."""
+    mount_marker = (
+        "--mount=type=bind,source=config/jupyter/patch_jupyterlab_myst.py,"
+        "target=/tmp/patch_jupyterlab_myst.py,ro"
+    )
+    clone_marker = 'git clone --depth 1 --branch "v${MYST_VERSION}"'
+    patch_marker = "/opt/conda/bin/python /tmp/patch_jupyterlab_myst.py /tmp/myst"
+    compile_marker = "pnpm@${MYST_PNPM_VERSION} run build:lib"
+    assert mount_marker in dockerfile
+    assert dockerfile.find(clone_marker) < dockerfile.find(patch_marker)
+    assert dockerfile.find(patch_marker) < dockerfile.find(compile_marker)
+
+
 def test_myst_build_updates_ydoc_for_jupyterlab_46(dockerfile: str) -> None:
     """MyST 2.7's ydoc 3 dependency must be rebuilt for JupyterLab's ydoc 4."""
     assert 'ARG MYST_YDOC_VERSION="4.2.0"' in dockerfile

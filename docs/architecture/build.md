@@ -335,7 +335,20 @@ MyST is rebuilt against RISE's JupyterLab application so its markdown viewer is
 available in presentation mode. MyST 2.7.0's published shared-package metadata
 requests Jupyter YDoc 3.x, while the base image's JupyterLab 4.6 uses YDoc 4.x;
 the source build pins that exact YDoc 4 release in both the package manifest and
-the generated lockfile. RISE also retains
+the generated lockfile. Before compiling TypeScript, the build runs the anchored
+`config/jupyter/patch_jupyterlab_myst.py` script (mounted read-only so it does
+not enter the image) to backport upstream heading deduplication
+(`getDisplayFrontmatter` from `jupyter-book/jupyterlab-myst#301`), emit
+JupyterLab's `data-jupyter-id` on MyST headings (preserving `$...$` math
+delimiters to match JupyterLab's default `allowNamedProperties=false`
+sanitizer) and lifted frontmatter H1 titles for Table of Contents navigation
+(`jupyterlab/jupyterlab#18489`), and route `#fragment` clicks (including
+notebook-scoped `¶` permalinks) across cells in JupyterLab 4.6's windowed
+notebooks (`contentVisibility` and `full`). Exact single-match anchors and a
+guard refusing an existing upstream `src/frontmatter.ts` fail the image build
+if a newer upstream MyST release changes the patched code or introduces the
+PR #301 helper file, signalling that the patch should be retired or reassessed.
+RISE also retains
 a Python dependency on the legacy `jupyterlab-mathjax3` package. Its JupyterLab
 3-only frontend is not exposed in the final application; JupyterLab 4.6 and
 RISE's standalone application both provide the current built-in MathJax
