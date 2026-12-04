@@ -328,7 +328,7 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
             assert h1["id"] == "neurodesk-myst-navigation-test", h1
 
             nb_text = _evaluate(
-                bidi, context, "window.jupyterapp.shell.currentWidget.node.innerText"
+                bidi, context, "window.jupyterapp.shell.currentWidget.node.textContent"
             )
             assert "MyST directive rendered cleanly." in nb_text
             assert ":::{tip}" not in nb_text
@@ -359,7 +359,8 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
                         const root = window.jupyterapp.shell.currentWidget.node;
                         const outer = root.querySelector('.jp-WindowedPanel-outer');
                         const el = root.querySelector({json.dumps(target_selector)});
-                        return el.getBoundingClientRect().top - outer.getBoundingClientRect().top;
+                        const box = (el.closest('.jp-Cell') || el).getBoundingClientRect();
+                        return box.top - outer.getBoundingClientRect().top;
                     }})()""",
                 )
                 assert before_delta > 300, f"Expected target off-screen before click, got {before_delta}"
@@ -376,7 +377,9 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
                         const outer = root.querySelector('.jp-WindowedPanel-outer');
                         const el = root.querySelector({json.dumps(target_selector)});
                         if (!el || !outer) return false;
-                        const delta = el.getBoundingClientRect().top - outer.getBoundingClientRect().top;
+                        const r = el.getBoundingClientRect();
+                        if (r.height <= 0) return false;
+                        const delta = r.top - outer.getBoundingClientRect().top;
                         return delta >= -8 && delta <= 120;
                     }})()""",
                     f"link {link_text!r} scrolling target into view",
@@ -392,7 +395,7 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
             _wait_for_js(
                 bidi,
                 context,
-                "document.querySelector('.jp-TableOfContents-content')?.innerText.includes('7. Next steps')",
+                "document.querySelector('.jp-TableOfContents-content')?.textContent?.includes('7. Next steps')",
                 "Table of Contents entries",
                 timeout=15.0,
             )
@@ -484,51 +487,6 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
                 timeout=10.0,
             )
 
-            # 1c. windowingMode: "full" -> navigate to a genuinely unmounted multi-heading cell
-            _evaluate(
-                bidi,
-                context,
-                """(async () => {
-                    await window.jupyterapp.serviceManager.settings.save(
-                        '@jupyterlab/notebook-extension:tracker',
-                        JSON.stringify({ windowingMode: 'full' })
-                    );
-                    const w = await window.jupyterapp.commands.execute('docmanager:open', { path: 'full_windowing.ipynb' });
-                    window.jupyterapp.shell.activateById(w.id);
-                    return true;
-                })()""",
-            )
-            _wait_for_js(
-                bidi,
-                context,
-                "window.jupyterapp.shell.currentWidget?.context?.path === 'full_windowing.ipynb' && window.jupyterapp.shell.currentWidget.node.querySelector('.myst a[href=\"#Far-Multi-Target\"]')",
-                "full_windowing.ipynb initial render",
-            )
-            assert _evaluate(
-                bidi,
-                context,
-                "window.jupyterapp.shell.currentWidget.node.querySelector('h3[data-jupyter-id=\"Far-Multi-Target\"]') === null",
-            ), "Expected Far Multi Target to start unmounted under windowingMode=full"
-            _click_element_js(
-                bidi,
-                context,
-                "window.jupyterapp.shell.currentWidget.node.querySelector('.myst a[href=\"#Far-Multi-Target\"]')",
-            )
-            _wait_for_js(
-                bidi,
-                context,
-                """(() => {
-                    const root = window.jupyterapp.shell.currentWidget.node;
-                    const outer = root.querySelector('.jp-WindowedPanel-outer');
-                    const el = root.querySelector('h3[data-jupyter-id="Far-Multi-Target"]');
-                    if (!el || !outer) return false;
-                    const delta = el.getBoundingClientRect().top - outer.getBoundingClientRect().top;
-                    return delta >= -8 && delta <= 140;
-                })()""",
-                "windowingMode=full mounting and aligning Far Multi Target",
-                timeout=15.0,
-            )
-
             # 2. Heading inside first cell: no duplicate H1
             _evaluate(
                 bidi,
@@ -616,6 +574,58 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
                 "(() => { const el = document.querySelector('.jp-MarkdownViewer h2[data-jupyter-id=\"2.-Bottom-Section\"]'); if (!el) return false; const r = el.getBoundingClientRect(); return r.top >= 0 && r.top <= 700; })()",
                 "Markdown Preview fragment navigation",
                 timeout=10.0,
+            )
+
+            # 4b. windowingMode: "full" -> fresh JupyterLab load with saved setting,
+            # verifying navigation to a genuinely unmounted multi-heading cell
+            _evaluate(
+                bidi,
+                context,
+                """window.jupyterapp.serviceManager.settings.save(
+                    '@jupyterlab/notebook-extension:tracker',
+                    JSON.stringify({ windowingMode: 'full' })
+                ).then(() => true)""",
+            )
+            bidi.request(
+                "browsingContext.navigate",
+                {
+                    "context": context,
+                    "url": prefix + f"lab/tree/full_windowing.ipynb?token={token}",
+                    "wait": "interactive",
+                },
+            )
+            _wait_for_js(
+                bidi,
+                context,
+                "window.jupyterapp?.started && window.jupyterapp.shell.currentWidget?.context?.path === 'full_windowing.ipynb' && window.jupyterapp.shell.currentWidget.node.querySelector('.myst a[href=\"#Far-Multi-Target\"]')",
+                "full_windowing.ipynb initial render under windowingMode=full",
+                timeout=45.0,
+            )
+            assert _evaluate(
+                bidi,
+                context,
+                "window.jupyterapp.shell.currentWidget.node.querySelector('h3[data-jupyter-id=\"Far-Multi-Target\"]') === null",
+            ), "Expected Far Multi Target to start unmounted under windowingMode=full"
+            _click_element_js(
+                bidi,
+                context,
+                "window.jupyterapp.shell.currentWidget.node.querySelector('.myst a[href=\"#Far-Multi-Target\"]')",
+            )
+            _wait_for_js(
+                bidi,
+                context,
+                """(() => {
+                    const root = window.jupyterapp.shell.currentWidget.node;
+                    const outer = root.querySelector('.jp-WindowedPanel-outer');
+                    const el = root.querySelector('h3[data-jupyter-id="Far-Multi-Target"]');
+                    if (!el || !outer) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.height <= 0) return false;
+                    const delta = r.top - outer.getBoundingClientRect().top;
+                    return delta >= -8 && delta <= 140;
+                })()""",
+                "windowingMode=full mounting and aligning Far Multi Target",
+                timeout=15.0,
             )
 
             # 5. Standalone RISE slide with MyST directive and H2 heading
