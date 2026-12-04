@@ -38,6 +38,18 @@ _neurodesk_init_secrets() {
     local DESKTOP_BACKEND="${NEURODESKTOP_DESKTOP_BACKEND:-both}"
     local MAPPING_TEMPLATE="/etc/guacamole/user-mapping-vnc-rdp.xml"
 
+    while [ "${GUACAMOLE_HOME_LOCAL}" != "/" ] && [ "${GUACAMOLE_HOME_LOCAL%/}" != "${GUACAMOLE_HOME_LOCAL}" ]; do
+        GUACAMOLE_HOME_LOCAL="${GUACAMOLE_HOME_LOCAL%/}"
+    done
+    while [ "${SECRETS_DIR}" != "/" ] && [ "${SECRETS_DIR%/}" != "${SECRETS_DIR}" ]; do
+        SECRETS_DIR="${SECRETS_DIR%/}"
+    done
+    MAPPING_FILE="${GUACAMOLE_HOME_LOCAL}/user-mapping.xml"
+    PROPERTIES_FILE="${GUACAMOLE_HOME_LOCAL}/guacamole.properties"
+    WEB_USER_FILE="${SECRETS_DIR}/guacamole_web_user"
+    WEB_PASS_FILE="${SECRETS_DIR}/guacamole_web_password"
+    VNC_PASS_FILE="${SECRETS_DIR}/vnc_password"
+
     DESKTOP_BACKEND="$(printf '%s' "${DESKTOP_BACKEND}" | tr '[:upper:]' '[:lower:]')"
     case "${DESKTOP_BACKEND}" in
         vnc)
@@ -52,8 +64,46 @@ _neurodesk_init_secrets() {
             ;;
     esac
 
-    mkdir -p "${GUACAMOLE_HOME_LOCAL}" "${SECRETS_DIR}" 2>/dev/null || true
-    chmod 700 "${SECRETS_DIR}" 2>/dev/null || true
+    _neurodesk_require_private_dir() {
+        local dir="$1"
+        if [ -L "${dir}" ] || [ ! -d "${dir}" ] || ! chmod 700 "${dir}"; then
+            echo "[ERROR] Guacamole state directory is not a private directory (check ownership/permissions): ${dir}" >&2
+            return 1
+        fi
+    }
+
+    _neurodesk_require_safe_file() {
+        local path="$1"
+        local links
+        if { [ -e "${path}" ] || [ -L "${path}" ]; } \
+            && { [ ! -f "${path}" ] || [ -L "${path}" ]; }; then
+            echo "[ERROR] Refusing unsafe Guacamole credential file: ${path}" >&2
+            return 1
+        fi
+        if [ -f "${path}" ]; then
+            links="$(stat -c '%h' -- "${path}" 2>/dev/null || echo 0)"
+            if [ "${links}" -ne 1 ]; then
+                echo "[ERROR] Refusing unsafe Guacamole credential file: ${path}" >&2
+                return 1
+            fi
+        fi
+    }
+
+    local NEURODESK_DIR="${HOME_DIR}/.neurodesk"
+    if [ -L "${NEURODESK_DIR}" ] || [ -L "${GUACAMOLE_HOME_LOCAL}" ] || [ -L "${SECRETS_DIR}" ]; then
+        echo "[ERROR] Refusing linked Guacamole state directory." >&2
+        return 1
+    fi
+    if ! mkdir -p "${GUACAMOLE_HOME_LOCAL}" "${SECRETS_DIR}"; then
+        echo "[ERROR] Failed to create private Guacamole state directories." >&2
+        return 1
+    fi
+    if [ -L "${NEURODESK_DIR}" ]; then
+        echo "[ERROR] Refusing linked Guacamole state directory: ${NEURODESK_DIR}" >&2
+        return 1
+    fi
+    _neurodesk_require_private_dir "${GUACAMOLE_HOME_LOCAL}" || return 1
+    _neurodesk_require_private_dir "${SECRETS_DIR}" || return 1
 
     _neurodesk_random_token() {
         local length="${1:-24}"
@@ -70,71 +120,102 @@ _neurodesk_init_secrets() {
         local path="$1"
         local length="${2:-24}"
         local secret
+        _neurodesk_require_safe_file "${path}" || return 1
         if [ -s "${path}" ]; then
-            secret="$(cat "${path}")"
+            secret="$(cat "${path}")" || return 1
             # Older container builds may have written a longer-than-requested
             # value (e.g. 24-char VNC token that got truncated inconsistently
             # between vncpasswd and libguac-client-vnc). Regenerate in that
             # case so the file always matches the current length contract.
             if [ "${#secret}" -ne "${length}" ]; then
                 secret="$(_neurodesk_random_token "${length}")"
-                umask 077
-                printf '%s' "${secret}" > "${path}"
-                chmod 600 "${path}" 2>/dev/null || true
+                ( umask 077 && printf '%s' "${secret}" > "${path}" ) || return 1
             fi
         else
             secret="$(_neurodesk_random_token "${length}")"
-            umask 077
-            printf '%s' "${secret}" > "${path}"
-            chmod 600 "${path}" 2>/dev/null || true
+            ( umask 077 && printf '%s' "${secret}" > "${path}" ) || return 1
+        fi
+        if ! chmod 600 "${path}"; then
+            echo "[ERROR] Failed to make Guacamole credential owner-only: ${path}" >&2
+            return 1
         fi
         printf '%s' "${secret}"
     }
 
-    _neurodesk_xml_escape() {
-        local raw="$1"
-        raw="${raw//&/&amp;}"
-        raw="${raw//</&lt;}"
-        raw="${raw//>/&gt;}"
-        raw="${raw//\"/&quot;}"
-        printf '%s' "${raw}"
-    }
+    # Validate and load persistent secrets before rewriting user-mapping.xml so
+    # an unsafe credential path fails closed without seeding template defaults.
+    local web_user="${NB_USER:-jovyan}"
+    _neurodesk_require_safe_file "${WEB_USER_FILE}" || return 1
+    if [ ! -s "${WEB_USER_FILE}" ]; then
+        ( umask 077 && printf '%s' "${web_user}" > "${WEB_USER_FILE}" ) || return 1
+    else
+        web_user="$(cat "${WEB_USER_FILE}")" || return 1
+    fi
+    if ! chmod 600 "${WEB_USER_FILE}"; then
+        echo "[ERROR] Failed to make Guacamole credential owner-only (check file ownership): ${WEB_USER_FILE}" >&2
+        return 1
+    fi
 
-    _neurodesk_update_authorize() {
-        local username="$1" password="$2" tmp_mapping username_escaped password_escaped
-        username_escaped="$(_neurodesk_xml_escape "${username}")"
-        password_escaped="$(_neurodesk_xml_escape "${password}")"
-        tmp_mapping="$(mktemp /tmp/guacamole-authorize.XXXXXX)" || return 1
-        sed -E "s|<authorize username=\"[^\"]*\" password=\"[^\"]*\">|<authorize username=\"${username_escaped}\" password=\"${password_escaped}\">|" \
-            "${MAPPING_FILE}" > "${tmp_mapping}" || { rm -f "${tmp_mapping}"; return 1; }
-        cat "${tmp_mapping}" > "${MAPPING_FILE}"
-        rm -f "${tmp_mapping}"
-        grep -q "<authorize username=\"${username_escaped}\" password=\"${password_escaped}\">" "${MAPPING_FILE}"
-    }
+    local web_password vnc_password
+    web_password="$(_neurodesk_load_or_create_secret "${WEB_PASS_FILE}" 24)" || return 1
+    # VNC's VncAuth is DES-based with a fixed 8-byte key: vncpasswd and every
+    # libvnc client truncate past 8 anyway, so generating longer strings just
+    # introduces a risk of mismatched truncation between the Xvnc stored value
+    # and what Guacamole sends. Keep it at exactly 8 random alphanumerics.
+    vnc_password="$(_neurodesk_load_or_create_secret "${VNC_PASS_FILE}" 8)" || return 1
 
-    # Re-seed user-mapping.xml from the build-time template on every run. Any
-    # stale port / password / SSH key stamped by a prior guacamole.sh invocation
-    # is discarded here; guacamole.sh re-stamps the live values further down.
-    # This is critical because an earlier broken test run (which stamped its
-    # test VNC port and then tore that vncserver down) could otherwise leave
-    # the live mapping pointing at a dead backend - the browser would then see
-    # "500 Internal Server Error" from Guacamole until the mapping was manually
-    # removed.
+    # Re-seed user-mapping.xml from the build-time template on every run via a
+    # private sibling temp file, then atomically replace MAPPING_FILE only after
+    # both RDP credentials and the rotated <authorize> attributes are stamped.
+    # This ensures a failing run or concurrent Tomcat reload never observes the
+    # template's default jovyan/password credentials in the live mapping.
     if [ ! -f "${MAPPING_TEMPLATE}" ]; then
         echo "[ERROR] Guacamole template ${MAPPING_TEMPLATE} not found." >&2
         return 1
     fi
-    if ! cp "${MAPPING_TEMPLATE}" "${MAPPING_FILE}"; then
-        echo "[ERROR] Failed to copy ${MAPPING_TEMPLATE} to ${MAPPING_FILE}" >&2
+    _neurodesk_require_safe_file "${MAPPING_FILE}" || return 1
+    _neurodesk_require_safe_file "${PROPERTIES_FILE}" || return 1
+
+    # Seed properties pointing at the user-writable mapping file before
+    # publishing the mapping so a properties failure never leaves partial state.
+    if [ ! -s "${PROPERTIES_FILE}" ]; then
+        (
+            umask 077
+            {
+                echo "user-mapping: ${MAPPING_FILE}"
+                echo "guacd-hostname: 127.0.0.1"
+                echo "guacd-port: 4822"
+            } > "${PROPERTIES_FILE}"
+        ) || {
+            echo "[ERROR] Failed to write ${PROPERTIES_FILE}" >&2
+            return 1
+        }
+    fi
+    if ! chmod 600 "${PROPERTIES_FILE}"; then
+        echo "[ERROR] Failed to make ${PROPERTIES_FILE} owner-only (check file ownership)." >&2
         return 1
     fi
-    chmod 600 "${MAPPING_FILE}" 2>/dev/null || true
+
+    local tmp_mapping
+    tmp_mapping="$(umask 077 && mktemp "${GUACAMOLE_HOME_LOCAL}/.user-mapping.XXXXXX")" || {
+        echo "[ERROR] Failed to create private temporary mapping in ${GUACAMOLE_HOME_LOCAL}" >&2
+        return 1
+    }
+    if ! ( umask 077 && cp "${MAPPING_TEMPLATE}" "${tmp_mapping}" ); then
+        rm -f "${tmp_mapping}"
+        echo "[ERROR] Failed to copy ${MAPPING_TEMPLATE} to ${tmp_mapping}" >&2
+        return 1
+    fi
 
     # Only root startup provisions the OS account. Shared-host sessions must
     # never reuse a template password or change a host account's credentials.
+    # Web credentials are passed via private process environment variables
+    # rather than command-line arguments so they never appear in /proc/*/cmdline.
     local rdp_credentials
     rdp_credentials="/run/neurodesktop/rdp/$(id -u)"
-    python3 - "${MAPPING_FILE}" "${rdp_credentials}" <<'PY' || return 1
+    if ! _NEURODESK_WEB_USER="${web_user}" _NEURODESK_WEB_PASS="${web_password}" \
+        _NEURODESK_DESKTOP_BACKEND="${DESKTOP_BACKEND}" \
+        python3 - "${tmp_mapping}" "${rdp_credentials}" <<'PY'
 import os
 from pathlib import Path
 import pwd
@@ -143,6 +224,9 @@ from xml.etree import ElementTree
 
 mapping = Path(sys.argv[1])
 credentials = Path(sys.argv[2])
+web_user = os.environ["_NEURODESK_WEB_USER"]
+web_pass = os.environ["_NEURODESK_WEB_PASS"]
+desktop_backend = os.environ.get("_NEURODESK_DESKTOP_BACKEND", "both")
 tree = ElementTree.parse(mapping)
 try:
     username = (credentials / "username").read_text()
@@ -151,9 +235,18 @@ try:
         raise ValueError("RDP credential does not match this user")
 except (OSError, ValueError):
     password = None
-for authorize in tree.getroot().findall("authorize"):
+authorizes = tree.getroot().findall("authorize")
+if not authorizes:
+    raise RuntimeError("Guacamole template contains no <authorize> element")
+for authorize in authorizes:
+    authorize.set("username", web_user)
+    authorize.set("password", web_pass)
     for connection in list(authorize):
-        if connection.findtext("protocol") != "rdp":
+        protocol = (connection.findtext("protocol") or "").strip()
+        if protocol == "vnc" and desktop_backend == "rdp":
+            authorize.remove(connection)
+            continue
+        if protocol != "rdp":
             continue
         if password is None:
             authorize.remove(connection)
@@ -165,40 +258,15 @@ for authorize in tree.getroot().findall("authorize"):
                     param.text = password
 tree.write(mapping, encoding="unicode")
 PY
-
-    # Seed properties pointing at the user-writable mapping file.
-    if [ ! -s "${PROPERTIES_FILE}" ]; then
-        {
-            echo "user-mapping: ${MAPPING_FILE}"
-            echo "guacd-hostname: 127.0.0.1"
-            echo "guacd-port: 4822"
-        } > "${PROPERTIES_FILE}" || {
-            echo "[ERROR] Failed to write ${PROPERTIES_FILE}" >&2
-            return 1
-        }
-        chmod 600 "${PROPERTIES_FILE}" 2>/dev/null || true
+    then
+        rm -f "${tmp_mapping}"
+        echo "[ERROR] Failed to render Guacamole mapping credentials." >&2
+        return 1
     fi
 
-    # Generate / load persistent secrets.
-    local web_user="${NB_USER:-jovyan}"
-    if [ ! -s "${WEB_USER_FILE}" ]; then
-        umask 077
-        printf '%s' "${web_user}" > "${WEB_USER_FILE}"
-        chmod 600 "${WEB_USER_FILE}" 2>/dev/null || true
-    else
-        web_user="$(cat "${WEB_USER_FILE}")"
-    fi
-
-    local web_password vnc_password
-    web_password="$(_neurodesk_load_or_create_secret "${WEB_PASS_FILE}" 24)"
-    # VNC's VncAuth is DES-based with a fixed 8-byte key: vncpasswd and every
-    # libvnc client truncate past 8 anyway, so generating longer strings just
-    # introduces a risk of mismatched truncation between the Xvnc stored value
-    # and what Guacamole sends. Keep it at exactly 8 random alphanumerics.
-    vnc_password="$(_neurodesk_load_or_create_secret "${VNC_PASS_FILE}" 8)"
-
-    if ! _neurodesk_update_authorize "${web_user}" "${web_password}"; then
-        echo "[ERROR] Failed to update Guacamole <authorize> in ${MAPPING_FILE}" >&2
+    if ! chmod 600 "${tmp_mapping}" || ! mv -f "${tmp_mapping}" "${MAPPING_FILE}"; then
+        rm -f "${tmp_mapping}"
+        echo "[ERROR] Failed to publish private ${MAPPING_FILE}" >&2
         return 1
     fi
 
@@ -209,23 +277,28 @@ PY
     # window on shared HPC nodes between container boot and the user opening
     # the desktop. Keeping .vnc/passwd in sync with the rotated secret from
     # the first second of the session closes that window.
-    local vnc_passwd_file="${HOME_DIR}/.vnc/passwd"
-    mkdir -p "${HOME_DIR}/.vnc" 2>/dev/null || true
-    if command -v vncpasswd >/dev/null 2>&1; then
-        # `vncpasswd -f` reads plaintext on stdin and writes the DES-obfuscated
-        # form Xvnc expects. We do NOT have an interactive fallback here on
-        # purpose: plain `vncpasswd` (without -f) reads via getpass() from
-        # /dev/tty and cannot be fed via a pipe, so piping would silently
-        # write a garbage hash and break VNC auth with CLIENT_UNAUTHORIZED.
-        umask 077
-        local tmp_passwd="${vnc_passwd_file}.tmp.$$"
-        if printf '%s\n' "${vnc_password}" | vncpasswd -f > "${tmp_passwd}" 2>/dev/null \
-            && [ -s "${tmp_passwd}" ]; then
-            mv -f "${tmp_passwd}" "${vnc_passwd_file}"
-            chmod 600 "${vnc_passwd_file}" 2>/dev/null || true
-        else
-            rm -f "${tmp_passwd}" 2>/dev/null || true
-            echo "[WARN] vncpasswd -f failed; guacamole.sh will retry at click time." >&2
+    local vnc_dir="${HOME_DIR}/.vnc"
+    local vnc_passwd_file="${vnc_dir}/passwd"
+    if [ ! -L "${vnc_dir}" ] && mkdir -p "${vnc_dir}" 2>/dev/null && chmod 700 "${vnc_dir}" 2>/dev/null; then
+        if command -v vncpasswd >/dev/null 2>&1; then
+            # `vncpasswd -f` reads plaintext on stdin and writes the DES-obfuscated
+            # form Xvnc expects. We do NOT have an interactive fallback here on
+            # purpose: plain `vncpasswd` (without -f) reads via getpass() from
+            # /dev/tty and cannot be fed via a pipe, so piping would silently
+            # write a garbage hash and break VNC auth with CLIENT_UNAUTHORIZED.
+            local tmp_passwd
+            tmp_passwd="$(umask 077 && mktemp "${vnc_dir}/.passwd.tmp.XXXXXX" 2>/dev/null)" || tmp_passwd=""
+            if [ -n "${tmp_passwd}" ] \
+                && [ ! -d "${vnc_passwd_file}" ] \
+                && ( umask 077 && printf '%s\n' "${vnc_password}" | vncpasswd -f > "${tmp_passwd}" 2>/dev/null ) \
+                && [ -s "${tmp_passwd}" ] \
+                && chmod 600 "${tmp_passwd}" \
+                && mv -Tf "${tmp_passwd}" "${vnc_passwd_file}"; then
+                :
+            else
+                [ -n "${tmp_passwd}" ] && rm -f "${tmp_passwd}" 2>/dev/null || true
+                echo "[WARN] vncpasswd -f failed; guacamole.sh will retry at click time." >&2
+            fi
         fi
     fi
 
