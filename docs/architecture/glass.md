@@ -77,8 +77,10 @@ in the user's terminal for the login page. It does not disable authentication.
 The product forwards guest port 8888; changing the Jupyter port also requires
 matching host-runtime forwarding. Inspect service journals for startup failures.
 
-The image healthcheck retains Jupyter health in container mode and checks the
-X display socket in Glass mode, without requiring on-demand Jupyter to be running.
+In container mode, the image health check uses Jupyter Server's
+`jpserver-<pid>.json` runtime record to probe its API. MCP writes a separate
+runtime record in the same directory. In Glass mode, the check probes the X
+display socket so on-demand Jupyter can stay stopped.
 
 The root Glass session manages Xorg and the user LXDE session in one systemd
 control group. Stopping/restarting the service stops its child processes, including
