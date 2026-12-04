@@ -13,6 +13,7 @@ Usage: code_server_ready.py CODE_SERVER [ARGS...] --socket PATH [ARGS...]
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass, field
 import os
 import signal
 import socket
@@ -26,16 +27,70 @@ PR_SET_PDEATHSIG = 1
 FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
-def staging_command(command: list[str]) -> tuple[list[str], Path, Path]:
-    """Return *command* listening on a staging socket, and both socket paths."""
-    if command.count("--socket") != 1 or command.index("--socket") + 1 >= len(command):
-        raise ValueError("expected exactly one '--socket PATH' argument")
-    index = command.index("--socket")
-    target = Path(command[index + 1])
-    # A per-launch name keeps an orphan from a timed-out launch, which libuv
-    # unlinks by path on shutdown, from removing this launch's socket.
-    staging = target.with_name(f".{target.name}.{os.getpid()}.starting")
-    return [*command[: index + 1], str(staging), *command[index + 2 :]], target, staging
+@dataclass
+class SocketPublication:
+    """Own one launch's staging path and any socket it publishes.
+
+    The target path can outlive this launcher when a successor replaces it.
+    Retaining the published socket's filesystem identity keeps cleanup scoped
+    to the socket this instance placed there.
+    """
+
+    command: list[str]
+    target: Path
+    staging: Path
+    _published_identity: tuple[int, int] | None = field(
+        default=None, init=False, repr=False
+    )
+
+    @classmethod
+    def from_command(cls, command: list[str]) -> SocketPublication:
+        if command.count("--socket") != 1 or command.index("--socket") + 1 >= len(
+            command
+        ):
+            raise ValueError("expected exactly one '--socket PATH' argument")
+        index = command.index("--socket")
+        target = Path(command[index + 1])
+        # A per-launch name keeps an orphan from a timed-out launch, which
+        # libuv unlinks by path on shutdown, from removing this launch's socket.
+        staging = target.with_name(f".{target.name}.{os.getpid()}.starting")
+        staged_command = [
+            *command[: index + 1],
+            str(staging),
+            *command[index + 2 :],
+        ]
+        return cls(staged_command, target, staging)
+
+    @staticmethod
+    def _identity(path: Path) -> tuple[int, int]:
+        status = path.stat()
+        return status.st_dev, status.st_ino
+
+    def prepare(self) -> None:
+        """Remove paths left by an earlier launch before starting the child."""
+        for stale in (self.target, self.staging):
+            stale.unlink(missing_ok=True)
+
+    def publish(self) -> None:
+        """Move the ready socket into place and remember that exact socket."""
+        os.replace(self.staging, self.target)
+        self._published_identity = self._identity(self.target)
+
+    def cleanup(self) -> None:
+        """Remove this launch's paths without touching a successor's target."""
+        self.staging.unlink(missing_ok=True)
+        if self._published_identity is None:
+            return
+        try:
+            if self._identity(self.target) == self._published_identity:
+                self.target.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def staging_command(command: list[str]) -> SocketPublication:
+    """Describe *command* listening on its launch-specific staging socket."""
+    return SocketPublication.from_command(command)
 
 
 def healthz_status(endpoint: Path) -> int | None:
@@ -63,21 +118,20 @@ def _die_with_parent(parent: int) -> None:
 
 
 def run(command: list[str], poll_interval: float = 0.05) -> int:
-    command, target, staging = staging_command(command)
-    for stale in (target, staging):
-        stale.unlink(missing_ok=True)
+    publication = staging_command(command)
+    publication.prepare()
 
     parent = os.getpid()
-    child = subprocess.Popen(command, preexec_fn=lambda: _die_with_parent(parent))
+    child = subprocess.Popen(
+        publication.command, preexec_fn=lambda: _die_with_parent(parent)
+    )
     for signum in FORWARDED_SIGNALS:
         signal.signal(signum, lambda received, _frame: child.send_signal(received))
 
-    published = None
     try:
         while child.poll() is None:
-            if healthz_status(staging) == 200:
-                os.replace(staging, target)
-                published = target.stat().st_ino
+            if healthz_status(publication.staging) == 200:
+                publication.publish()
                 break
             time.sleep(poll_interval)
         returncode = child.wait()
@@ -85,12 +139,7 @@ def run(command: list[str], poll_interval: float = 0.05) -> int:
         if child.poll() is None:
             child.terminate()
             child.wait()
-        staging.unlink(missing_ok=True)
-        try:
-            if target.stat().st_ino == published:
-                target.unlink()
-        except FileNotFoundError:
-            pass
+        publication.cleanup()
     return 128 - returncode if returncode < 0 else returncode
 
 
