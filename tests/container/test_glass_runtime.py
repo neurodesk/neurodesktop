@@ -17,15 +17,27 @@ def test_glass_support_is_installed_but_not_enabled_for_container_startup():
         assert path.read_bytes(), path
     for path in ("/usr/local/bin/glass-clipboard", "/usr/local/bin/glass-resize",
                  "/usr/local/bin/neurodesktop-start-jupyter", "/usr/lib/xorg/Xorg",
-                 "/usr/bin/systemctl"):
+                 "/usr/bin/systemctl", "/usr/bin/virgl_test_server"):
         assert os.access(path, os.X_OK), path
     assert subprocess.run(["/usr/bin/systemctl", "--version"], capture_output=True,
                           text=True, check=True).stdout.startswith("systemd ")
     units = ["/etc/systemd/system/neurodesktop-glass.service",
              "/etc/systemd/system/neurodesktop-jupyter.service",
+             "/etc/systemd/system/neurodesktop-virgl.service",
              "/etc/systemd/system/glass.target"]
     subprocess.run(["/usr/bin/systemd-analyze", "verify", *units], check=True,
                    capture_output=True)
+    wrapper = Path("/usr/local/libexec/neurodesktop-container-runtime")
+    assert wrapper.stat().st_uid == 0
+    assert wrapper.stat().st_mode & 0o777 == 0o755
+    for launcher in ("apptainer", "singularity"):
+        path = Path("/usr/local/bin") / launcher
+        assert path.resolve() == wrapper
+        version = subprocess.check_output([str(path), "--version"], text=True)
+        assert version.strip()
+    compatibility_file = Path("/etc/neurodesktop/gpu-containers.tsv")
+    assert compatibility_file.stat().st_uid == 0
+    assert compatibility_file.stat().st_size == 0
     assert not Path("/etc/systemd/system/default.target").is_symlink() or (
         "glass.target" not in os.readlink("/etc/systemd/system/default.target"))
     assert not Path("/etc/systemd/system/multi-user.target.wants/neurodesktop-glass.service").exists()
