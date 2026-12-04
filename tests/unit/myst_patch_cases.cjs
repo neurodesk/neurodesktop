@@ -103,6 +103,7 @@ const dom = new JSDOM(
             <a id="link-realign" href="#8.-Shifting-Section">Realign</a>
             <a id="link-wheel" href="#9.-Wheel-Cancel">Wheel</a>
             <a id="link-reject" href="#10.-Rejected-Scroll">Reject</a>
+            <a id="link-transient-bottom" href="#11.-Transient-Bottom">Transient bottom</a>
             <a id="link-download" href="#1.-Overview-of-ProtoQC" download>Download</a>
             <a id="link-empty" href="#">Empty</a>
             <a id="link-external" href="https://example.org/#1.-Overview-of-ProtoQC">External</a>
@@ -308,6 +309,23 @@ rejectHeading.scrollIntoView = opts => scrolledElements.push({ panel: 'nb-a', id
 rejectCellNode.appendChild(rejectHeading);
 outerA.appendChild(rejectCellNode);
 
+// Cell 9: WindowedList temporarily reports the end of its estimated scroll
+// extent before the newly mounted cell has completed layout.
+const transientBottomCellNode = dom.window.document.createElement('div');
+transientBottomCellNode.className = 'jp-Cell';
+const transientBottomHeading = dom.window.document.createElement('h2');
+transientBottomHeading.id = 'id-11-transient-bottom';
+transientBottomHeading.setAttribute('data-jupyter-id', '11.-Transient-Bottom');
+let transientBottomReads = 0;
+transientBottomHeading.getBoundingClientRect = () => {
+  transientBottomReads += 1;
+  return { top: transientBottomReads <= 5 ? 350 : 106, height: 24 };
+};
+transientBottomHeading.scrollIntoView = opts =>
+  scrolledElements.push({ panel: 'nb-a', id: transientBottomHeading.id, opts });
+transientBottomCellNode.appendChild(transientBottomHeading);
+outerA.appendChild(transientBottomCellNode);
+
 const cellsA = [
   { node: nbA.querySelector('[data-cell="0"]'), model: { type: 'markdown', sharedModel: { getSource: () => '## TOC' } } },
   { node: nbA.querySelector('[data-cell="1"]'), model: { type: 'markdown', sharedModel: { getSource: () => '## 1. Overview of ProtoQC' } } },
@@ -338,6 +356,10 @@ const cellsA = [
   {
     node: rejectCellNode,
     model: { type: 'markdown', sharedModel: { getSource: () => '## 10. Rejected Scroll' } },
+  },
+  {
+    node: transientBottomCellNode,
+    model: { type: 'markdown', sharedModel: { getSource: () => '## 11. Transient Bottom' } },
   },
 ];
 
@@ -478,6 +500,26 @@ function fireClick(root, selector, eventInit = {}) {
     beforeCancelledReject,
     'rejected scrollToItem after user scroll must not continue scrolling'
   );
+
+  // A temporarily exhausted estimated scroll extent is not stable alignment.
+  // The target must be retried after the mounted cell expands that extent.
+  const originalScrollHeight = Object.getOwnPropertyDescriptor(outerA, 'scrollHeight');
+  Object.defineProperty(outerA, 'scrollHeight', {
+    configurable: true,
+    get: () => (transientBottomReads <= 5 ? 970 : 2000),
+  });
+  const beforeTransientBottom = scrolledElements.length;
+  fireClick(mystRootA, '#link-transient-bottom');
+  await drainAnimationFrames();
+  const transientBottomScrolls = scrolledElements
+    .slice(beforeTransientBottom)
+    .filter(e => e.id === 'id-11-transient-bottom');
+  assert.ok(
+    transientBottomScrolls.length >= 2,
+    `expected retry after transient scroll bottom, got ${transientBottomScrolls.length}`
+  );
+  assert.ok(transientBottomReads > 5, 'target layout should settle before navigation completes');
+  Object.defineProperty(outerA, 'scrollHeight', originalScrollHeight);
 
   // Overlapping click supersedes earlier navigation's re-alignment
   const beforeOverlap = scrolledElements.length;

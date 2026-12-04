@@ -595,8 +595,9 @@ export async function navigateToFragment(
           updateUrlHash(ownerWindow, fragment);
         }}
         // Re-align while content-visibility / ResizeObserver settles
-        // intervening cells, stopping on stability, container bottom, or
-        // user takeover / newer navigation.
+        // intervening cells, stopping on stability or user takeover / newer
+        // navigation. WindowedList's scrollHeight is estimated and can report
+        // a transient bottom while a newly mounted cell is still expanding.
         let stableFrames = 0;
         for (let frame = 0; frame < REALIGN_MAX_FRAMES; frame++) {{
           await nextAnimationFrame();
@@ -605,11 +606,9 @@ export async function navigateToFragment(
           }}
           const targetTop = target.getBoundingClientRect().top;
           const outerTop = outer.getBoundingClientRect().top;
-          const atBottom =
-            outer.scrollTop + outer.clientHeight >= outer.scrollHeight - 2;
           const aligned =
             Math.abs(targetTop - (outerTop + HEADING_SCROLL_OFFSET_PX)) <= 16;
-          if (aligned || (atBottom && targetTop >= outerTop)) {{
+          if (aligned) {{
             stableFrames += 1;
             if (stableFrames >= 2) {{
               break;
