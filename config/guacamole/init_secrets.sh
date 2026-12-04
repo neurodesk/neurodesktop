@@ -283,10 +283,11 @@ PY
             local tmp_passwd
             tmp_passwd="$(umask 077 && mktemp "${vnc_dir}/.passwd.tmp.XXXXXX" 2>/dev/null)" || tmp_passwd=""
             if [ -n "${tmp_passwd}" ] \
+                && [ ! -d "${vnc_passwd_file}" ] \
                 && ( umask 077 && printf '%s\n' "${vnc_password}" | vncpasswd -f > "${tmp_passwd}" 2>/dev/null ) \
                 && [ -s "${tmp_passwd}" ] \
                 && chmod 600 "${tmp_passwd}" \
-                && mv -f "${tmp_passwd}" "${vnc_passwd_file}"; then
+                && mv -Tf "${tmp_passwd}" "${vnc_passwd_file}"; then
                 :
             else
                 [ -n "${tmp_passwd}" ] && rm -f "${tmp_passwd}" 2>/dev/null || true

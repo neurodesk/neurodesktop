@@ -190,19 +190,23 @@ fi
 while [ "${CATALINA_BASE_PER_USER}" != "/" ] && [ "${CATALINA_BASE_PER_USER%/}" != "${CATALINA_BASE_PER_USER}" ]; do
     CATALINA_BASE_PER_USER="${CATALINA_BASE_PER_USER%/}"
 done
-if [ -L "${CATALINA_BASE_PER_USER}" ]; then
+if [ -L "${CATALINA_BASE_PER_USER}" ] || [ -L "${CATALINA_BASE_PER_USER}/logs" ]; then
     echo "[ERROR] Refusing linked Tomcat state directory: ${CATALINA_BASE_PER_USER}" >&2
     exit 1
 fi
 umask 077
-mkdir -p \
+if ! mkdir -p \
     "${CATALINA_BASE_PER_USER}/conf" \
     "${CATALINA_BASE_PER_USER}/logs" \
     "${CATALINA_BASE_PER_USER}/temp" \
     "${CATALINA_BASE_PER_USER}/work" \
-    "${CATALINA_BASE_PER_USER}/webapps" \
-    2>/dev/null
-if ! chmod 700 "${CATALINA_BASE_PER_USER}" "${CATALINA_BASE_PER_USER}/logs"; then
+    "${CATALINA_BASE_PER_USER}/webapps"; then
+    echo "[ERROR] Failed to create private Tomcat state directories: ${CATALINA_BASE_PER_USER}" >&2
+    exit 1
+fi
+if [ -L "${CATALINA_BASE_PER_USER}" ] || [ ! -d "${CATALINA_BASE_PER_USER}" ] \
+    || [ -L "${CATALINA_BASE_PER_USER}/logs" ] || [ ! -d "${CATALINA_BASE_PER_USER}/logs" ] \
+    || ! chmod 700 "${CATALINA_BASE_PER_USER}" "${CATALINA_BASE_PER_USER}/logs"; then
     echo "[ERROR] Failed to make Tomcat state directories owner-only: ${CATALINA_BASE_PER_USER}" >&2
     exit 1
 fi
@@ -296,10 +300,11 @@ if [ "${_start_vnc}" -eq 1 ]; then
         echo "[ERROR] Failed to create temporary VNC password file." >&2
         exit 1
     }
-    if printf '%s\n' "${NEURODESKTOP_VNC_PASSWORD}" | vncpasswd -f > "${_vnc_passwd_tmp}" 2>/dev/null \
+    if [ ! -d "${HOME}/.vnc/passwd" ] \
+        && printf '%s\n' "${NEURODESKTOP_VNC_PASSWORD}" | vncpasswd -f > "${_vnc_passwd_tmp}" 2>/dev/null \
         && [ -s "${_vnc_passwd_tmp}" ] \
         && chmod 600 "${_vnc_passwd_tmp}" \
-        && mv -f "${_vnc_passwd_tmp}" "${HOME}/.vnc/passwd"; then
+        && mv -Tf "${_vnc_passwd_tmp}" "${HOME}/.vnc/passwd"; then
         :
     else
         rm -f "${_vnc_passwd_tmp}" 2>/dev/null || true
@@ -396,40 +401,40 @@ fi
 # clicked.
 remove_mapping_connection() {
     local protocol="$1"
-    local tmp_mapping
 
-    if [ ! -f "${GUACAMOLE_MAPPING_FILE}" ]; then
+    if [ ! -e "${GUACAMOLE_MAPPING_FILE}" ] && [ ! -L "${GUACAMOLE_MAPPING_FILE}" ]; then
         return 0
     fi
+    if [ -L "${GUACAMOLE_MAPPING_FILE}" ] || [ ! -f "${GUACAMOLE_MAPPING_FILE}" ]; then
+        echo "[ERROR] Refusing unsafe Guacamole mapping file: ${GUACAMOLE_MAPPING_FILE}" >&2
+        return 1
+    fi
 
-    tmp_mapping="$(mktemp /tmp/guacamole-user-mapping.XXXXXX)" || return 1
-    awk -v proto="${protocol}" '
-        BEGIN { buf=""; in_connection=0; is_match=0 }
-        {
-            if ($0 ~ /<connection[[:space:]>]/) {
-                in_connection=1
-                is_match=0
-                buf=$0 ORS
-                next
-            }
-            if (in_connection) {
-                buf=buf $0 ORS
-                if ($0 ~ ("<protocol>[[:space:]]*" proto "[[:space:]]*</protocol>")) {
-                    is_match=1
-                }
-                if ($0 ~ /<\/connection>/) {
-                    if (!is_match) {
-                        printf "%s", buf
-                    }
-                    buf=""; in_connection=0; is_match=0
-                }
-                next
-            }
-            print
-        }
-    ' "${GUACAMOLE_MAPPING_FILE}" > "${tmp_mapping}"
-    cat "${tmp_mapping}" > "${GUACAMOLE_MAPPING_FILE}"
-    rm -f "${tmp_mapping}"
+    _GUAC_PROTOCOL="${protocol}" python3 - "${GUACAMOLE_MAPPING_FILE}" <<'PY'
+import os
+from pathlib import Path
+import sys
+import tempfile
+from xml.etree import ElementTree
+
+mapping = Path(sys.argv[1])
+protocol = os.environ["_GUAC_PROTOCOL"]
+tree = ElementTree.parse(mapping)
+for authorize in tree.getroot().findall("authorize"):
+    for connection in list(authorize):
+        if (connection.findtext("protocol") or "").strip() == protocol:
+            authorize.remove(connection)
+fd, tmp_name = tempfile.mkstemp(prefix=".user-mapping.", dir=mapping.parent)
+tmp_path = Path(tmp_name)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        tree.write(handle, encoding="unicode")
+    os.replace(tmp_path, mapping)
+except BaseException:
+    tmp_path.unlink(missing_ok=True)
+    raise
+PY
 }
 
 # RDP. ensure_rdp_backend.sh was started in parallel above and writes the

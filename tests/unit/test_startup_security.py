@@ -382,6 +382,90 @@ def test_jupyter_proxy_reads_regular_guacamole_credentials_and_rejects_unsafe_pa
     assert fifo_result.stdout.strip().splitlines()[-1] == default_header
 
 
+def test_vnc_passwd_rotation_does_not_deposit_secret_into_directory(tmp_path):
+    path = init_secrets_script(tmp_path)
+    home = tmp_path / "home"
+    vnc_passwd_dir = home / ".vnc/passwd"
+    vnc_passwd_dir.mkdir(parents=True)
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir()
+    stub_vncpasswd = stub_bin / "vncpasswd"
+    stub_vncpasswd.write_text("#!/bin/sh\ncat\n")
+    stub_vncpasswd.chmod(0o755)
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "NB_USER": pwd.getpwuid(os.getuid()).pw_name,
+        "GUACAMOLE_HOME": str(home / "guacamole"),
+        "PATH": f"{stub_bin}:{os.environ['PATH']}",
+    }
+    result = subprocess.run(
+        ["bash", str(path)], env=env, capture_output=True, text=True, check=True
+    )
+    assert "vncpasswd -f failed" in result.stderr
+    assert list(vnc_passwd_dir.iterdir()) == []
+    assert not list((home / ".vnc").glob(".passwd.tmp.*"))
+
+
+def test_guacamole_mapping_helpers_publish_atomically_and_preserve_on_error(tmp_path):
+    guacamole_sh = resolve_source(
+        "/opt/neurodesktop/guacamole.sh", "config/guacamole/guacamole.sh"
+    ).read_text(encoding="utf-8")
+    # Extract update_mapping_param and remove_mapping_connection definitions cleanly.
+    update_fn = guacamole_sh.split("update_mapping_param() {", 1)[1].split("\n}\n", 1)[0]
+    remove_fn = guacamole_sh.split("remove_mapping_connection() {", 1)[1].split("\n}\n", 1)[0]
+    helper = tmp_path / "helpers.sh"
+    helper.write_text(
+        "#!/bin/bash\n"
+        "update_mapping_param() {\n" + update_fn + "\n}\n"
+        "remove_mapping_connection() {\n" + remove_fn + "\n}\n"
+        '"$@"\n'
+    )
+    mapping = tmp_path / "user-mapping.xml"
+    mapping.write_text(
+        '<user-mapping><authorize username="alice" password="secret">'
+        '<connection name="vnc"><protocol>vnc</protocol><param name="password">old</param></connection>'
+        '<connection name="rdp"><protocol>rdp</protocol><param name="port">3389</param></connection>'
+        "</authorize></user-mapping>"
+    )
+    env = {**os.environ, "GUACAMOLE_MAPPING_FILE": str(mapping)}
+
+    subprocess.run(
+        ["bash", str(helper), "update_mapping_param", "vnc", "password", "a&b<c\"d"],
+        env=env,
+        capture_output=True,
+        check=True,
+    )
+    assert mapping.stat().st_mode & 0o777 == 0o600
+    tree = ElementTree.parse(mapping)
+    assert tree.find(".//connection[@name='vnc']/param[@name='password']").text == 'a&b<c"d'
+    assert not list(tmp_path.glob(".user-mapping.*"))
+
+    subprocess.run(
+        ["bash", str(helper), "remove_mapping_connection", "rdp"],
+        env=env,
+        capture_output=True,
+        check=True,
+    )
+    assert ElementTree.parse(mapping).find(".//connection[@name='rdp']") is None
+
+    # Failing python3 must preserve the existing mapping rather than truncating it.
+    preserved = mapping.read_text()
+    failing_bin = tmp_path / "fail-bin"
+    failing_bin.mkdir()
+    fake_py = failing_bin / "python3"
+    fake_py.write_text("#!/bin/sh\nexit 1\n")
+    fake_py.chmod(0o755)
+    failed = subprocess.run(
+        ["bash", str(helper), "remove_mapping_connection", "vnc"],
+        env={**env, "PATH": f"{failing_bin}:{env['PATH']}"},
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode != 0
+    assert mapping.read_text() == preserved
+
+
 def test_package_policy_removes_both_legacy_full_sudo_rules(security):
     module, _ = security
     module.SUDOERS.mkdir()
