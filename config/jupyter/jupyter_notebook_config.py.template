@@ -1,6 +1,7 @@
 import base64
 import os
 import secrets
+import stat
 import sys
 
 home_dir = os.environ.get('HOME', '/home/jovyan')
@@ -23,19 +24,37 @@ except Exception as _jupyterlmod_modulepath_error:
 # dev) we fall back to the legacy jovyan/password so local dev isn't broken, but
 # guacamole.sh will always create them before Tomcat serves its first request on
 # the shared HPC path.
-_guac_user_file = os.path.join(home_dir, '.neurodesk', 'secrets', 'guacamole_web_user')
-_guac_pass_file = os.path.join(home_dir, '.neurodesk', 'secrets', 'guacamole_web_password')
-_guac_user = 'jovyan'
-_guac_pass = 'password'
-try:
-    if os.path.exists(_guac_user_file):
-        with open(_guac_user_file, 'r') as _f:
-            _guac_user = _f.read().strip() or _guac_user
-    if os.path.exists(_guac_pass_file):
-        with open(_guac_pass_file, 'r') as _f:
-            _guac_pass = _f.read().strip() or _guac_pass
-except OSError:
-    pass
+def _read_private_guac_credential(secrets_dir, filename, fallback):
+    try:
+        dir_stat = os.lstat(secrets_dir)
+        if not stat.S_ISDIR(dir_stat.st_mode):
+            return fallback
+        path = os.path.join(secrets_dir, filename)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_NONBLOCK', 0)
+        )
+        fd = os.open(path, flags)
+    except OSError:
+        return fallback
+    try:
+        file_stat = os.fstat(fd)
+        if not stat.S_ISREG(file_stat.st_mode):
+            return fallback
+        with os.fdopen(fd, 'r', encoding='utf-8') as _f:
+            fd = -1
+            return _f.read().strip() or fallback
+    except (OSError, UnicodeDecodeError):
+        return fallback
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+_guac_secrets_dir = os.path.join(home_dir, '.neurodesk', 'secrets')
+_guac_user = _read_private_guac_credential(_guac_secrets_dir, 'guacamole_web_user', 'jovyan')
+_guac_pass = _read_private_guac_credential(_guac_secrets_dir, 'guacamole_web_password', 'password')
 _guac_basic = base64.b64encode(f'{_guac_user}:{_guac_pass}'.encode()).decode()
 
 

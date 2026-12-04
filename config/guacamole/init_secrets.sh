@@ -52,15 +52,33 @@ _neurodesk_init_secrets() {
             ;;
     esac
 
+    _neurodesk_require_private_dir() {
+        local dir="$1"
+        if [ -L "${dir}" ] || [ ! -d "${dir}" ] || ! chmod 700 "${dir}"; then
+            echo "[ERROR] Guacamole state directory is not a private directory: ${dir}" >&2
+            return 1
+        fi
+    }
+
+    _neurodesk_require_safe_file() {
+        local path="$1"
+        if { [ -e "${path}" ] || [ -L "${path}" ]; } \
+            && { [ ! -f "${path}" ] || [ -L "${path}" ]; }; then
+            echo "[ERROR] Refusing unsafe Guacamole credential file: ${path}" >&2
+            return 1
+        fi
+    }
+
+    if [ -L "${GUACAMOLE_HOME_LOCAL}" ] || [ -L "${SECRETS_DIR}" ]; then
+        echo "[ERROR] Refusing linked Guacamole state directory." >&2
+        return 1
+    fi
     if ! mkdir -p "${GUACAMOLE_HOME_LOCAL}" "${SECRETS_DIR}"; then
         echo "[ERROR] Failed to create private Guacamole state directories." >&2
         return 1
     fi
-    if [ -L "${SECRETS_DIR}" ] || [ ! -d "${SECRETS_DIR}" ] \
-        || ! chmod 700 "${SECRETS_DIR}"; then
-        echo "[ERROR] Guacamole secrets directory is not a private directory: ${SECRETS_DIR}" >&2
-        return 1
-    fi
+    _neurodesk_require_private_dir "${GUACAMOLE_HOME_LOCAL}" || return 1
+    _neurodesk_require_private_dir "${SECRETS_DIR}" || return 1
 
     _neurodesk_random_token() {
         local length="${1:-24}"
@@ -77,11 +95,7 @@ _neurodesk_init_secrets() {
         local path="$1"
         local length="${2:-24}"
         local secret
-        if { [ -e "${path}" ] || [ -L "${path}" ]; } \
-            && { [ ! -f "${path}" ] || [ -L "${path}" ]; }; then
-            echo "[ERROR] Refusing unsafe Guacamole credential file: ${path}" >&2
-            return 1
-        fi
+        _neurodesk_require_safe_file "${path}" || return 1
         if [ -s "${path}" ]; then
             secret="$(cat "${path}")" || return 1
             # Older container builds may have written a longer-than-requested
@@ -90,13 +104,11 @@ _neurodesk_init_secrets() {
             # case so the file always matches the current length contract.
             if [ "${#secret}" -ne "${length}" ]; then
                 secret="$(_neurodesk_random_token "${length}")"
-                umask 077
-                printf '%s' "${secret}" > "${path}" || return 1
+                ( umask 077 && printf '%s' "${secret}" > "${path}" ) || return 1
             fi
         else
             secret="$(_neurodesk_random_token "${length}")"
-            umask 077
-            printf '%s' "${secret}" > "${path}" || return 1
+            ( umask 077 && printf '%s' "${secret}" > "${path}" ) || return 1
         fi
         if ! chmod 600 "${path}"; then
             echo "[ERROR] Failed to make Guacamole credential owner-only: ${path}" >&2
@@ -126,6 +138,28 @@ _neurodesk_init_secrets() {
         grep -q "<authorize username=\"${username_escaped}\" password=\"${password_escaped}\">" "${MAPPING_FILE}"
     }
 
+    # Validate and load persistent secrets before rewriting user-mapping.xml so
+    # an unsafe credential path fails closed without seeding template defaults.
+    local web_user="${NB_USER:-jovyan}"
+    _neurodesk_require_safe_file "${WEB_USER_FILE}" || return 1
+    if [ ! -s "${WEB_USER_FILE}" ]; then
+        ( umask 077 && printf '%s' "${web_user}" > "${WEB_USER_FILE}" ) || return 1
+    else
+        web_user="$(cat "${WEB_USER_FILE}")" || return 1
+    fi
+    if ! chmod 600 "${WEB_USER_FILE}"; then
+        echo "[ERROR] Failed to make Guacamole credential owner-only: ${WEB_USER_FILE}" >&2
+        return 1
+    fi
+
+    local web_password vnc_password
+    web_password="$(_neurodesk_load_or_create_secret "${WEB_PASS_FILE}" 24)" || return 1
+    # VNC's VncAuth is DES-based with a fixed 8-byte key: vncpasswd and every
+    # libvnc client truncate past 8 anyway, so generating longer strings just
+    # introduces a risk of mismatched truncation between the Xvnc stored value
+    # and what Guacamole sends. Keep it at exactly 8 random alphanumerics.
+    vnc_password="$(_neurodesk_load_or_create_secret "${VNC_PASS_FILE}" 8)" || return 1
+
     # Re-seed user-mapping.xml from the build-time template on every run. Any
     # stale port / password / SSH key stamped by a prior guacamole.sh invocation
     # is discarded here; guacamole.sh re-stamps the live values further down.
@@ -138,7 +172,9 @@ _neurodesk_init_secrets() {
         echo "[ERROR] Guacamole template ${MAPPING_TEMPLATE} not found." >&2
         return 1
     fi
-    if ! cp "${MAPPING_TEMPLATE}" "${MAPPING_FILE}"; then
+    _neurodesk_require_safe_file "${MAPPING_FILE}" || return 1
+    _neurodesk_require_safe_file "${PROPERTIES_FILE}" || return 1
+    if ! ( umask 077 && cp "${MAPPING_TEMPLATE}" "${MAPPING_FILE}" ); then
         echo "[ERROR] Failed to copy ${MAPPING_TEMPLATE} to ${MAPPING_FILE}" >&2
         return 1
     fi
@@ -185,11 +221,14 @@ PY
 
     # Seed properties pointing at the user-writable mapping file.
     if [ ! -s "${PROPERTIES_FILE}" ]; then
-        {
-            echo "user-mapping: ${MAPPING_FILE}"
-            echo "guacd-hostname: 127.0.0.1"
-            echo "guacd-port: 4822"
-        } > "${PROPERTIES_FILE}" || {
+        (
+            umask 077
+            {
+                echo "user-mapping: ${MAPPING_FILE}"
+                echo "guacd-hostname: 127.0.0.1"
+                echo "guacd-port: 4822"
+            } > "${PROPERTIES_FILE}"
+        ) || {
             echo "[ERROR] Failed to write ${PROPERTIES_FILE}" >&2
             return 1
         }
@@ -198,32 +237,6 @@ PY
         echo "[ERROR] Failed to make ${PROPERTIES_FILE} owner-only." >&2
         return 1
     fi
-
-    # Generate / load persistent secrets.
-    local web_user="${NB_USER:-jovyan}"
-    if { [ -e "${WEB_USER_FILE}" ] || [ -L "${WEB_USER_FILE}" ]; } \
-        && { [ ! -f "${WEB_USER_FILE}" ] || [ -L "${WEB_USER_FILE}" ]; }; then
-        echo "[ERROR] Refusing unsafe Guacamole credential file: ${WEB_USER_FILE}" >&2
-        return 1
-    fi
-    if [ ! -s "${WEB_USER_FILE}" ]; then
-        umask 077
-        printf '%s' "${web_user}" > "${WEB_USER_FILE}" || return 1
-    else
-        web_user="$(cat "${WEB_USER_FILE}")" || return 1
-    fi
-    if ! chmod 600 "${WEB_USER_FILE}"; then
-        echo "[ERROR] Failed to make Guacamole credential owner-only: ${WEB_USER_FILE}" >&2
-        return 1
-    fi
-
-    local web_password vnc_password
-    web_password="$(_neurodesk_load_or_create_secret "${WEB_PASS_FILE}" 24)" || return 1
-    # VNC's VncAuth is DES-based with a fixed 8-byte key: vncpasswd and every
-    # libvnc client truncate past 8 anyway, so generating longer strings just
-    # introduces a risk of mismatched truncation between the Xvnc stored value
-    # and what Guacamole sends. Keep it at exactly 8 random alphanumerics.
-    vnc_password="$(_neurodesk_load_or_create_secret "${VNC_PASS_FILE}" 8)" || return 1
 
     if ! _neurodesk_update_authorize "${web_user}" "${web_password}"; then
         echo "[ERROR] Failed to update Guacamole <authorize> in ${MAPPING_FILE}" >&2
@@ -245,9 +258,8 @@ PY
         # purpose: plain `vncpasswd` (without -f) reads via getpass() from
         # /dev/tty and cannot be fed via a pipe, so piping would silently
         # write a garbage hash and break VNC auth with CLIENT_UNAUTHORIZED.
-        umask 077
         local tmp_passwd="${vnc_passwd_file}.tmp.$$"
-        if printf '%s\n' "${vnc_password}" | vncpasswd -f > "${tmp_passwd}" 2>/dev/null \
+        if ( umask 077 && printf '%s\n' "${vnc_password}" | vncpasswd -f > "${tmp_passwd}" 2>/dev/null ) \
             && [ -s "${tmp_passwd}" ]; then
             mv -f "${tmp_passwd}" "${vnc_passwd_file}"
             chmod 600 "${vnc_passwd_file}" 2>/dev/null || true

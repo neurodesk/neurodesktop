@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import pwd
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 from xml.etree import ElementTree
 
 import pytest
+from traitlets.config import Config
 
 from testlib import load_source_module, repo_path, resolve_source
 
@@ -137,7 +139,11 @@ def test_guacamole_repairs_reused_credential_permissions(tmp_path):
     path = init_secrets_script(tmp_path)
     home = tmp_path / "home"
     secrets = home / ".neurodesk/secrets"
+    guacamole = home / "guacamole"
     secrets.mkdir(parents=True)
+    guacamole.mkdir(parents=True)
+    secrets.chmod(0o755)
+    guacamole.chmod(0o755)
     credentials = {
         "guacamole_web_user": pwd.getpwuid(os.getuid()).pw_name,
         "guacamole_web_password": "a" * 24,
@@ -147,30 +153,53 @@ def test_guacamole_repairs_reused_credential_permissions(tmp_path):
         credential = secrets / name
         credential.write_text(value)
         credential.chmod(0o644)
+    props = guacamole / "guacamole.properties"
+    props.write_text(f"user-mapping: {guacamole / 'user-mapping.xml'}\n")
+    props.chmod(0o644)
 
     env = {
         **os.environ,
         "HOME": str(home),
         "NB_USER": credentials["guacamole_web_user"],
-        "GUACAMOLE_HOME": str(home / "guacamole"),
+        "GUACAMOLE_HOME": str(guacamole),
     }
     subprocess.run(["bash", str(path)], env=env, capture_output=True, check=True)
 
+    assert secrets.stat().st_mode & 0o777 == 0o700
+    assert guacamole.stat().st_mode & 0o777 == 0o700
+    assert props.stat().st_mode & 0o777 == 0o600
+    assert (guacamole / "user-mapping.xml").stat().st_mode & 0o777 == 0o600
     for name, value in credentials.items():
         credential = secrets / name
         assert credential.read_text() == value
         assert credential.stat().st_mode & 0o777 == 0o600
 
 
-def test_guacamole_rejects_linked_credential_file(tmp_path):
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        ".neurodesk/secrets/guacamole_web_user",
+        ".neurodesk/secrets/guacamole_web_password",
+        ".neurodesk/secrets/vnc_password",
+        "guacamole/user-mapping.xml",
+        "guacamole/guacamole.properties",
+    ],
+)
+@pytest.mark.parametrize("kind", ["symlink", "dangling", "directory"])
+def test_guacamole_rejects_unsafe_credential_and_state_files(tmp_path, relative_path, kind):
     path = init_secrets_script(tmp_path)
     home = tmp_path / "home"
-    secrets = home / ".neurodesk/secrets"
-    secrets.mkdir(parents=True)
-    target = tmp_path / "shared-password"
-    target.write_text("a" * 24)
-    target.chmod(0o644)
-    (secrets / "guacamole_web_password").symlink_to(target)
+    candidate = home / relative_path
+    candidate.parent.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "shared-target"
+    if kind == "symlink":
+        target.write_text("a" * 24)
+        target.chmod(0o644)
+        candidate.symlink_to(target)
+    elif kind == "dangling":
+        candidate.symlink_to(target)
+    else:
+        candidate.mkdir()
     env = {
         **os.environ,
         "HOME": str(home),
@@ -184,8 +213,103 @@ def test_guacamole_rejects_linked_credential_file(tmp_path):
 
     assert result.returncode != 0
     assert "Refusing unsafe Guacamole credential file" in result.stderr
-    assert target.read_text() == "a" * 24
-    assert target.stat().st_mode & 0o777 == 0o644
+    if kind == "symlink":
+        assert target.read_text() == "a" * 24
+        assert target.stat().st_mode & 0o777 == 0o644
+    elif kind == "dangling":
+        assert not target.exists()
+    if relative_path.startswith(".neurodesk/secrets/"):
+        assert not (home / "guacamole/user-mapping.xml").exists()
+
+
+@pytest.mark.parametrize("state_dir", [".neurodesk/secrets", "guacamole"])
+def test_guacamole_rejects_linked_state_directories(tmp_path, state_dir):
+    path = init_secrets_script(tmp_path)
+    home = tmp_path / "home"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o755)
+    link = home / state_dir
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(outside, target_is_directory=True)
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "NB_USER": pwd.getpwuid(os.getuid()).pw_name,
+        "GUACAMOLE_HOME": str(home / "guacamole"),
+    }
+
+    result = subprocess.run(
+        ["bash", str(path)], env=env, capture_output=True, text=True
+    )
+
+    assert result.returncode != 0
+    assert outside.stat().st_mode & 0o777 == 0o755
+
+
+def test_sourcing_init_secrets_preserves_caller_umask(tmp_path):
+    path = init_secrets_script(tmp_path)
+    home = tmp_path / "home"
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "NB_USER": pwd.getpwuid(os.getuid()).pw_name,
+        "GUACAMOLE_HOME": str(home / "guacamole"),
+    }
+    result = subprocess.run(
+        ["bash", "-c", f'umask 0022; source "{path}"; umask'],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "0022"
+
+
+def _load_jupyter_guac_basic_header(home, monkeypatch):
+    monkeypatch.setenv("HOME", str(home))
+    config = resolve_source(
+        "/opt/neurodesktop/jupyter_notebook_config.py.template",
+        "config/jupyter/jupyter_notebook_config.py.template",
+    ).read_text(encoding="utf-8")
+    c = Config()
+    exec(compile(config, "jupyter_notebook_config.py.template", "exec"), {"c": c})
+    return c.ServerProxy.servers["neurodesktop"]["request_headers_override"]["Authorization"]
+
+
+def test_jupyter_proxy_reads_regular_guacamole_credentials_and_rejects_unsafe_paths(
+    tmp_path, monkeypatch
+):
+    default_header = "Basic " + base64.b64encode(b"jovyan:password").decode()
+
+    regular_home = tmp_path / "regular"
+    secrets = regular_home / ".neurodesk/secrets"
+    secrets.mkdir(parents=True)
+    (secrets / "guacamole_web_user").write_text("alice")
+    (secrets / "guacamole_web_password").write_text("secret-token-1234567890")
+    assert _load_jupyter_guac_basic_header(regular_home, monkeypatch) == (
+        "Basic " + base64.b64encode(b"alice:secret-token-1234567890").decode()
+    )
+
+    symlink_home = tmp_path / "symlink"
+    symlink_secrets = symlink_home / ".neurodesk/secrets"
+    symlink_secrets.mkdir(parents=True)
+    outside = tmp_path / "outside-secret"
+    outside.write_text("leaked-secret")
+    (symlink_secrets / "guacamole_web_user").symlink_to(outside)
+    (symlink_secrets / "guacamole_web_password").symlink_to(outside)
+    assert _load_jupyter_guac_basic_header(symlink_home, monkeypatch) == default_header
+
+    fifo_home = tmp_path / "fifo"
+    fifo_secrets = fifo_home / ".neurodesk/secrets"
+    fifo_secrets.mkdir(parents=True)
+    os.mkfifo(fifo_secrets / "guacamole_web_password")
+    assert _load_jupyter_guac_basic_header(fifo_home, monkeypatch) == default_header
+
+    linked_dir_home = tmp_path / "linked-dir"
+    (linked_dir_home / ".neurodesk").mkdir(parents=True)
+    (linked_dir_home / ".neurodesk/secrets").symlink_to(secrets, target_is_directory=True)
+    assert _load_jupyter_guac_basic_header(linked_dir_home, monkeypatch) == default_header
 
 
 def test_package_policy_removes_both_legacy_full_sudo_rules(security):
