@@ -186,6 +186,13 @@
       "ignoreUnstable": false
     },
     {
+      "description": "Hold: code-server's bundled cross-env stays on the CommonJS cross-spawn 7.x line.",
+      "matchDepNames": [
+        "cross-spawn"
+      ],
+      "allowedVersions": "<8"
+    },
+    {
       "description": "Apptainer and the Go modules it is rebuilt against move together.",
       "matchDepNames": [
         "apptainer/apptainer",
@@ -210,6 +217,7 @@
         "coder/code-server",
         "shell-quote",
         "proxy-addr",
+        "cross-spawn",
         "tar"
       ],
       "groupName": "code-server"
@@ -615,6 +623,18 @@
         "ARG PROXY_ADDR_VERSION=\\\\?\"?(?<currentValue>\\d[^\"\\\\\\s]*)\\\\?\"?"
       ],
       "depNameTemplate": "proxy-addr",
+      "datasourceTemplate": "npm"
+    },
+    {
+      "description": "cross-spawn pinned into code-server's dependency tree.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^Dockerfile$/"
+      ],
+      "matchStrings": [
+        "ARG CROSS_SPAWN_VERSION=\\\\?\"?(?<currentValue>\\d[^\"\\\\\\s]*)\\\\?\"?"
+      ],
+      "depNameTemplate": "cross-spawn",
       "datasourceTemplate": "npm"
     },
     {

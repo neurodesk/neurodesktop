@@ -6,6 +6,7 @@ import pytest
 
 SHELL_QUOTE = "/opt/code-server/lib/vscode/node_modules/shell-quote"
 PROXY_ADDR = "/opt/code-server/node_modules/proxy-addr"
+CROSS_SPAWN = "/opt/code-server/node_modules/cross-spawn"
 
 
 def run_node(source, *arguments):
@@ -63,3 +64,20 @@ for (const cidr of ['10.0.0.0/8', '::ffff:10.0.0.0/104']) {
   assert.equal(proxyaddr(req, () => false), '10.1.2.3');
 }
 """, PROXY_ADDR)
+
+
+def test_cross_spawn_is_patched_and_spawns_commands():
+    output = run_node(r"""
+const assert = require('node:assert/strict');
+const pkg = require(`${process.argv[1]}/package.json`);
+const [major, minor, patch] = pkg.version.split('.').map(Number);
+assert.equal(major, 7);
+assert.ok(minor > 1 || (minor === 1 && patch >= 2), `unexpected cross-spawn version: ${pkg.version}`);
+const spawn = require(process.argv[1]);
+const result = spawn.sync('/bin/sh', ['-c', 'printf ok'], {encoding: 'utf8'});
+assert.equal(result.error, undefined);
+assert.equal(result.status, 0);
+assert.equal(result.stdout, 'ok');
+process.stdout.write(pkg.version);
+""", CROSS_SPAWN)
+    assert output.startswith("7.")

@@ -4,7 +4,7 @@ description: Two-tier test suite, per-area focused test commands, container
   build/run modes, and the negative-test convention
 parent: index.md
 status: current
-last-reviewed: "2026-11-16"
+last-reviewed: "2026-12-04"
 ---
 
 # Testing
@@ -458,7 +458,7 @@ and remaining acceptance gaps.
 `tests/unit/test_code_server_dependency_security.py` checks the builder's
 security version floors, installed paths, version assertions, and package
 cleanup. `tests/unit/test_audit_image_versions.py` checks npm release reporting
-for both build arguments without network access.
+for the code-server dependency build arguments without network access.
 
 `tests/container/test_code_server_dependency_security.py` loads the installed
 packages through Node.js. The shell-quote cases require a `TypeError` for
@@ -466,7 +466,8 @@ LF, CR, U+2028, and U+2029 after a comment, and execute safe quoted arguments
 through `/bin/sh` to check literal preservation. The proxy-addr cases reject
 trust bypass through a malformed IPv4-mapped IPv6 CIDR. Ordinary IPv4 and
 correctly mapped CIDRs must still resolve forwarded clients only through
-trusted proxies.
+trusted proxies. The cross-spawn case verifies the patched 7.x release at
+`/opt/code-server/node_modules/cross-spawn` and runs a command through it.
 
 ## Pull request image acceptance
 
