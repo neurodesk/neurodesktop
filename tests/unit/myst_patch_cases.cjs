@@ -517,6 +517,126 @@ function fireClick(root, selector, eventInit = {}) {
     assert.equal(res.bubbleReached, true, `Should not claim ${sel} ${JSON.stringify(opts)}`);
   }
   assert.equal(scrollToItemCalls.length, countBefore);
+
+  // 5. Post-scroll windowed settle watcher: re-aligns across delayed
+  // ResizeObserver / viewport transform shifts, recovers from temporary cell
+  // eviction, and stops immediately on user pointerdown (e.g. ToC click).
+  const resizeObservers = [];
+  class FakeResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.targets = new Set();
+      this.disconnected = false;
+      resizeObservers.push(this);
+    }
+    observe(el) {
+      this.targets.add(el);
+    }
+    disconnect() {
+      this.disconnected = true;
+      this.targets.clear();
+    }
+    trigger() {
+      if (!this.disconnected) {
+        this.cb([], this);
+      }
+    }
+  }
+  dom.window.ResizeObserver = FakeResizeObserver;
+
+  const winInner = dom.window.document.createElement('div');
+  winInner.className = 'jp-WindowedPanel-inner';
+  const winViewport = dom.window.document.createElement('div');
+  winViewport.className = 'jp-WindowedPanel-viewport';
+  winInner.appendChild(winViewport);
+  outerA.appendChild(winInner);
+
+  const settleCellNode = dom.window.document.createElement('div');
+  settleCellNode.className = 'jp-Cell';
+  const settleHeading = dom.window.document.createElement('h3');
+  settleHeading.id = 'far-multi-target';
+  settleHeading.setAttribute('data-jupyter-id', 'Far-Multi-Target');
+  let settleHeadingTop = 106;
+  settleHeading.getBoundingClientRect = () => ({ top: settleHeadingTop, height: 20 });
+  settleHeading.scrollIntoView = opts => {
+    settleHeadingTop = 106;
+    scrolledElements.push({ panel: 'nb-a', id: settleHeading.id, opts });
+  };
+  settleCellNode.appendChild(settleHeading);
+
+  const linkSettle = dom.window.document.createElement('a');
+  linkSettle.id = 'link-settle';
+  linkSettle.href = '#Far-Multi-Target';
+  linkSettle.textContent = 'Far Multi Target';
+  mystRootA.appendChild(linkSettle);
+
+  const settleIndex = cellsA.length;
+  cellsA.push({
+    node: settleCellNode,
+    model: { type: 'markdown', sharedModel: { getSource: () => '### Far Multi Target' } },
+    isPlaceholder: () => false,
+  });
+  fakePanelA.content.viewportNode = winViewport;
+  const origScrollToItem = fakePanelA.content.scrollToItem;
+  fakePanelA.content.scrollToItem = async (index, align, margin) => {
+    if (index === settleIndex) {
+      scrollToItemCalls.push({ panel: 'nb-a', index, align, margin });
+      if (!winViewport.contains(settleCellNode)) {
+        winViewport.appendChild(settleCellNode);
+      }
+      return;
+    }
+    return origScrollToItem(index, align, margin);
+  };
+
+  // Click link -> initially aligns, then delayed ResizeObserver shift moves heading
+  // 770px above viewport (simulating idle placeholder measurement shrinking cells above)
+  const beforeSettle = scrolledElements.length;
+  fireClick(mystRootA, '#link-settle');
+  await drainAnimationFrames();
+  assert.equal(scrolledElements.slice(beforeSettle).filter(e => e.id === 'far-multi-target').length, 1);
+  assert.ok(resizeObservers.length >= 1);
+  const activeResizeObs = resizeObservers.at(-1);
+  assert.equal(activeResizeObs.disconnected, false);
+
+  settleHeadingTop = -670;
+  activeResizeObs.trigger();
+  await drainAnimationFrames();
+  assert.equal(settleHeadingTop, 106, 'ResizeObserver shift must re-align target');
+  assert.equal(scrolledElements.slice(beforeSettle).filter(e => e.id === 'far-multi-target').length, 2);
+
+  // Viewport transform mutation (windowingMode="full" translateY shift) also re-aligns
+  settleHeadingTop = -440;
+  winViewport.style.transform = 'translateY(2001px)';
+  await drainAnimationFrames();
+  assert.equal(settleHeadingTop, 106, 'viewport transform mutation must re-align target');
+  assert.equal(scrolledElements.slice(beforeSettle).filter(e => e.id === 'far-multi-target').length, 3);
+
+  // Temporary cell eviction under full windowing triggers remount via scrollToItem
+  const beforeRemountCalls = scrollToItemCalls.length;
+  settleCellNode.remove();
+  settleHeadingTop = 450;
+  activeResizeObs.trigger();
+  await drainAnimationFrames();
+  assert.equal(scrollToItemCalls.length, beforeRemountCalls + 1, 'evicted cell must be remounted');
+  assert.equal(scrollToItemCalls.at(-1).index, settleIndex);
+  assert.equal(settleHeading.isConnected, true);
+  assert.equal(settleHeadingTop, 106);
+
+  // User pointerdown anywhere in document (e.g., ToC sidebar click) cancels watcher immediately
+  const beforeUserCancel = scrolledElements.length;
+  dom.window.document.body.dispatchEvent(new dom.window.Event('pointerdown', { bubbles: true }));
+  assert.equal(activeResizeObs.disconnected, true, 'pointerdown must disconnect settle observers');
+  settleHeadingTop = -500;
+  winViewport.style.transform = 'translateY(1200px)';
+  await drainAnimationFrames();
+  assert.equal(
+    scrolledElements.length,
+    beforeUserCancel,
+    'cancelled settle watcher must not fight subsequent layout changes'
+  );
+
+  dom.window.close();
 })().catch(error => {
   console.error(error);
   process.exit(1);

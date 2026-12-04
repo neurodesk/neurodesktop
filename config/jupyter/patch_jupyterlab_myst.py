@@ -111,6 +111,10 @@ import {{ createHtmlId }} from 'myst-common';
 const HEADING_SCROLL_OFFSET_PX = 6;
 const MOUNT_POLL_MAX_FRAMES = 60;
 const REALIGN_MAX_FRAMES = 8;
+const SETTLE_QUIET_MS = 1000;
+const SETTLE_MAX_MS = 5000;
+const MAX_SETTLE_REALIGNS = 40;
+const MAX_REMOUNT_ATTEMPTS = 3;
 const MAX_CANDIDATE_CELLS = 3;
 const SCROLL_KEYS = new Set([
   'ArrowUp',
@@ -126,6 +130,13 @@ type MatchPriority = 0 | 1 | 2 | 3;
 
 let activeNotebookTracker: INotebookTracker | undefined;
 let navigationGeneration = 0;
+let activeSettleCleanup: (() => void) | null = null;
+
+function clearActiveSettle(): void {{
+  const cleanup = activeSettleCleanup;
+  activeSettleCleanup = null;
+  cleanup?.();
+}}
 
 export function registerNotebookTracker(tracker: INotebookTracker): void {{
   activeNotebookTracker = tracker;
@@ -508,6 +519,294 @@ async function waitForCellFragmentTarget(
   return null;
 }}
 
+function isTargetAligned(target: HTMLElement, outer: HTMLElement): boolean {{
+  const targetRect = target.getBoundingClientRect();
+  if (typeof targetRect.height === 'number' && targetRect.height <= 0) {{
+    return false;
+  }}
+  const outerRect = outer.getBoundingClientRect();
+  const delta = targetRect.top - outerRect.top;
+  if (Math.abs(delta - HEADING_SCROLL_OFFSET_PX) <= 16) {{
+    return true;
+  }}
+  const atBottom =
+    outer.scrollTop + outer.clientHeight >= outer.scrollHeight - 2;
+  const maxVisibleDelta =
+    outer.clientHeight > 0 ? Math.max(16, outer.clientHeight - 16) : Infinity;
+  return atBottom && delta >= 0 && delta <= maxVisibleDelta;
+}}
+
+function hasPendingWindowingWork(
+  panel: NotebookPanel,
+  candidateCell: any
+): boolean {{
+  const widgets = panel.content.widgets;
+  const targetIndex = widgets.indexOf(candidateCell);
+  const limit = targetIndex >= 0 ? targetIndex : widgets.length - 1;
+  for (let i = 0; i <= limit; i++) {{
+    const cell = widgets[i] as any;
+    if (typeof cell?.isPlaceholder === 'function' && cell.isPlaceholder()) {{
+      return true;
+    }}
+  }}
+  const viewport = (panel.content as any).viewportNode as
+    | HTMLElement
+    | undefined;
+  return viewport?.dataset?.isScrolling === 'true';
+}}
+
+function watchTargetAlignment(
+  panel: NotebookPanel,
+  candidateCell: any,
+  initialTarget: HTMLElement,
+  fragment: string,
+  outer: HTMLElement,
+  ownerWindow: Window | null | undefined,
+  generation: number
+): void {{
+  const ownerDoc = outer.ownerDocument;
+  const viewport =
+    ((panel.content as any).viewportNode as HTMLElement | undefined) ??
+    outer.querySelector<HTMLElement>('.jp-WindowedPanel-viewport') ??
+    undefined;
+  const inner =
+    viewport?.parentElement ??
+    outer.querySelector<HTMLElement>('.jp-WindowedPanel-inner') ??
+    undefined;
+  const ResizeObserverCtor =
+    (ownerWindow as any)?.ResizeObserver ??
+    (typeof ResizeObserver === 'function' ? ResizeObserver : undefined);
+  const MutationObserverCtor =
+    (ownerWindow as any)?.MutationObserver ??
+    (typeof MutationObserver === 'function' ? MutationObserver : undefined);
+
+  // Skip the post-scroll settle watcher when the scroll container has no
+  // windowed viewport/inner container and no pending placeholder cells.
+  if (!viewport && !inner && !hasPendingWindowingWork(panel, candidateCell)) {{
+    return;
+  }}
+
+  const scheduleTimeout =
+    ownerWindow?.setTimeout?.bind(ownerWindow) ?? setTimeout;
+  const cancelTimeout =
+    ownerWindow?.clearTimeout?.bind(ownerWindow) ?? clearTimeout;
+
+  let disposed = false;
+  let currentTarget = initialTarget;
+  let scheduled = false;
+  let realignCount = 0;
+  let remountCount = 0;
+  let remountInFlight = false;
+  let quietTimer: ReturnType<typeof setTimeout> | undefined;
+  let maxTimer: ReturnType<typeof setTimeout> | undefined;
+  let resizeObserver: ResizeObserver | undefined;
+  let mutationObserver: MutationObserver | undefined;
+
+  const isStale = (): boolean =>
+    disposed ||
+    generation !== navigationGeneration ||
+    Boolean((panel as any).isDisposed) ||
+    Boolean((panel as any).isHidden) ||
+    !panel.node.isConnected;
+
+  const stop = (): void => {{
+    if (disposed) {{
+      return;
+    }}
+    disposed = true;
+    if (activeSettleCleanup === stop) {{
+      activeSettleCleanup = null;
+    }}
+    if (quietTimer !== undefined) {{
+      cancelTimeout(quietTimer);
+      quietTimer = undefined;
+    }}
+    if (maxTimer !== undefined) {{
+      cancelTimeout(maxTimer);
+      maxTimer = undefined;
+    }}
+    resizeObserver?.disconnect();
+    mutationObserver?.disconnect();
+    outer.removeEventListener('wheel', stop);
+    outer.removeEventListener('touchstart', stop);
+    outer.removeEventListener('scroll', onScroll);
+    ownerDoc?.removeEventListener('pointerdown', stop, true);
+    ownerDoc?.removeEventListener('mousedown', stop, true);
+    ownerWindow?.removeEventListener('keydown', onKeyDown);
+  }};
+
+  const onKeyDown = (ev: KeyboardEvent): void => {{
+    if (SCROLL_KEYS.has(ev.key)) {{
+      stop();
+    }}
+  }};
+
+  const armQuietTimer = (): void => {{
+    if (disposed) {{
+      return;
+    }}
+    if (quietTimer !== undefined) {{
+      cancelTimeout(quietTimer);
+    }}
+    quietTimer = scheduleTimeout(() => {{
+      quietTimer = undefined;
+      if (isStale()) {{
+        stop();
+        return;
+      }}
+      if (
+        !remountInFlight &&
+        !hasPendingWindowingWork(panel, candidateCell) &&
+        currentTarget.isConnected &&
+        isTargetAligned(currentTarget, outer)
+      ) {{
+        stop();
+        return;
+      }}
+      scheduleCheck();
+      armQuietTimer();
+    }}, SETTLE_QUIET_MS);
+  }};
+
+  const runCheck = (): void => {{
+    scheduled = false;
+    if (isStale()) {{
+      stop();
+      return;
+    }}
+    if (remountInFlight) {{
+      return;
+    }}
+    if (!currentTarget.isConnected) {{
+      const refreshed = findFragmentTarget(candidateCell.node, fragment);
+      if (refreshed && refreshed.isConnected) {{
+        currentTarget = refreshed;
+      }} else {{
+        const idx = panel.content.widgets.indexOf(candidateCell);
+        if (idx < 0 || remountCount >= MAX_REMOUNT_ATTEMPTS) {{
+          stop();
+          return;
+        }}
+        remountInFlight = true;
+        remountCount += 1;
+        void (async () => {{
+          try {{
+            try {{
+              await panel.content.scrollToItem(idx, 'start', 0);
+            }} catch {{
+              if (isStale()) {{
+                return;
+              }}
+            }}
+            const remounted = await waitForCellFragmentTarget(
+              candidateCell,
+              panel,
+              fragment,
+              isStale
+            );
+            if (!remounted || isStale() || !remounted.isConnected) {{
+              return;
+            }}
+            currentTarget = remounted;
+            if (!isTargetAligned(currentTarget, outer)) {{
+              realignCount += 1;
+              scrollTargetIntoView(currentTarget, outer);
+            }}
+          }} finally {{
+            remountInFlight = false;
+            if (!isStale()) {{
+              armQuietTimer();
+            }}
+          }}
+        }})();
+        return;
+      }}
+    }}
+
+    if (!isTargetAligned(currentTarget, outer)) {{
+      if (realignCount >= MAX_SETTLE_REALIGNS) {{
+        stop();
+        return;
+      }}
+      realignCount += 1;
+      scrollTargetIntoView(currentTarget, outer);
+      armQuietTimer();
+    }}
+  }};
+
+  const scheduleCheck = (): void => {{
+    if (disposed || scheduled) {{
+      return;
+    }}
+    scheduled = true;
+    void nextAnimationFrame().then(runCheck);
+  }};
+
+  const onScroll = (): void => {{
+    if (isStale()) {{
+      stop();
+      return;
+    }}
+    if (!currentTarget.isConnected || !isTargetAligned(currentTarget, outer)) {{
+      scheduleCheck();
+    }}
+  }};
+
+  activeSettleCleanup = stop;
+  outer.addEventListener('wheel', stop, {{ passive: true }});
+  outer.addEventListener('touchstart', stop, {{ passive: true }});
+  outer.addEventListener('scroll', onScroll, {{ passive: true }});
+  ownerDoc?.addEventListener('pointerdown', stop, {{
+    capture: true,
+    passive: true
+  }});
+  ownerDoc?.addEventListener('mousedown', stop, {{
+    capture: true,
+    passive: true
+  }});
+  ownerWindow?.addEventListener('keydown', onKeyDown, {{ passive: true }});
+
+  if (typeof ResizeObserverCtor === 'function') {{
+    const observer: ResizeObserver = new ResizeObserverCtor(() => {{
+      if (isStale()) {{
+        stop();
+        return;
+      }}
+      scheduleCheck();
+      armQuietTimer();
+    }});
+    resizeObserver = observer;
+    if (inner) {{
+      observer.observe(inner);
+    }}
+    if (viewport && viewport !== inner) {{
+      observer.observe(viewport);
+    }}
+  }}
+
+  if (typeof MutationObserverCtor === 'function' && viewport) {{
+    const observer: MutationObserver = new MutationObserverCtor(() => {{
+      if (isStale()) {{
+        stop();
+        return;
+      }}
+      scheduleCheck();
+      armQuietTimer();
+    }});
+    mutationObserver = observer;
+    observer.observe(viewport, {{
+      attributes: true,
+      attributeFilter: ['style', 'data-is-scrolling']
+    }});
+  }}
+
+  if (!currentTarget.isConnected || !isTargetAligned(currentTarget, outer)) {{
+    scheduleCheck();
+  }}
+  armQuietTimer();
+  maxTimer = scheduleTimeout(stop, SETTLE_MAX_MS);
+}}
+
 /**
  * Scroll the active notebook (or Markdown/RISE document) to a `#fragment`
  * target, bringing off-screen or virtualized notebook cells into view first.
@@ -522,6 +821,7 @@ export async function navigateToFragment(
     return false;
   }}
   const generation = ++navigationGeneration;
+  clearActiveSettle();
 
   const panel = activeNotebookTracker?.find(candidate =>
     candidate.node.contains(anchor)
@@ -529,7 +829,8 @@ export async function navigateToFragment(
   if (panel) {{
     let userInteracted = false;
     const outer = panel.content.outerNode;
-    const ownerWindow = anchor.ownerDocument?.defaultView;
+    const ownerDoc = anchor.ownerDocument;
+    const ownerWindow = ownerDoc?.defaultView;
     const onUserScroll = () => {{
       userInteracted = true;
     }};
@@ -540,13 +841,21 @@ export async function navigateToFragment(
     }};
     outer?.addEventListener('wheel', onUserScroll, {{ passive: true }});
     outer?.addEventListener('touchstart', onUserScroll, {{ passive: true }});
-    outer?.addEventListener('pointerdown', onUserScroll, {{ passive: true }});
+    ownerDoc?.addEventListener('pointerdown', onUserScroll, {{
+      capture: true,
+      passive: true
+    }});
+    ownerDoc?.addEventListener('mousedown', onUserScroll, {{
+      capture: true,
+      passive: true
+    }});
     ownerWindow?.addEventListener('keydown', onKeyDown, {{ passive: true }});
 
     const isCancelled = (): boolean =>
       generation !== navigationGeneration ||
       userInteracted ||
       Boolean((panel as any).isDisposed) ||
+      Boolean((panel as any).isHidden) ||
       !panel.node.isConnected;
 
     try {{
@@ -597,34 +906,48 @@ export async function navigateToFragment(
         // Re-align while content-visibility / ResizeObserver settles
         // intervening cells, stopping on stability, container bottom, or
         // user takeover / newer navigation.
+        let currentTarget = target;
         let stableFrames = 0;
         for (let frame = 0; frame < REALIGN_MAX_FRAMES; frame++) {{
           await nextAnimationFrame();
-          if (isCancelled() || !target.isConnected) {{
+          if (isCancelled()) {{
             return true;
           }}
-          const targetTop = target.getBoundingClientRect().top;
-          const outerTop = outer.getBoundingClientRect().top;
-          const atBottom =
-            outer.scrollTop + outer.clientHeight >= outer.scrollHeight - 2;
-          const aligned =
-            Math.abs(targetTop - (outerTop + HEADING_SCROLL_OFFSET_PX)) <= 16;
-          if (aligned || (atBottom && targetTop >= outerTop)) {{
+          if (!currentTarget.isConnected) {{
+            const refreshed = findFragmentTarget(candidateCell.node, fragment);
+            if (!refreshed || !refreshed.isConnected) {{
+              break;
+            }}
+            currentTarget = refreshed;
+          }}
+          if (isTargetAligned(currentTarget, outer)) {{
             stableFrames += 1;
             if (stableFrames >= 2) {{
               break;
             }}
           }} else {{
             stableFrames = 0;
-            scrollTargetIntoView(target, outer);
+            scrollTargetIntoView(currentTarget, outer);
           }}
+        }}
+        if (!isCancelled() && outer) {{
+          watchTargetAlignment(
+            panel,
+            candidateCell,
+            currentTarget,
+            fragment,
+            outer,
+            ownerWindow,
+            generation
+          );
         }}
         return true;
       }}
     }} finally {{
       outer?.removeEventListener('wheel', onUserScroll);
       outer?.removeEventListener('touchstart', onUserScroll);
-      outer?.removeEventListener('pointerdown', onUserScroll);
+      ownerDoc?.removeEventListener('pointerdown', onUserScroll, true);
+      ownerDoc?.removeEventListener('mousedown', onUserScroll, true);
       ownerWindow?.removeEventListener('keydown', onKeyDown);
     }}
   }}
