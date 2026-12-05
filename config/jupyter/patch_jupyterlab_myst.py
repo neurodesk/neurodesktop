@@ -906,19 +906,21 @@ function watchTargetAlignment(
   }}
 
   if (typeof MutationObserverCtor === 'function') {{
-    const observer: MutationObserver = new MutationObserverCtor(records => {{
-      const sawHiddenClass = records.some(
-        record =>
-          record.attributeName === 'class' &&
-          Boolean(
-            record.oldValue?.includes('lm-mod-hidden') ||
-              record.oldValue?.includes('p-mod-hidden')
-          )
-      );
-      if (sawHiddenClass || isStale()) {{
-        stop();
+    const observer: MutationObserver = new MutationObserverCtor(
+      (records: MutationRecord[]) => {{
+        const sawHiddenClass = records.some(
+          (record: MutationRecord) =>
+            record.attributeName === 'class' &&
+            Boolean(
+              record.oldValue?.includes('lm-mod-hidden') ||
+                record.oldValue?.includes('p-mod-hidden')
+            )
+        );
+        if (sawHiddenClass || isStale()) {{
+          stop();
+        }}
       }}
-    }});
+    );
     panelVisibilityObserver = observer;
     observer.observe(panel.node, {{
       attributes: true,
