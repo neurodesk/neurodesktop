@@ -21,10 +21,15 @@ function createHtmlId(identifier) {
     .replace(/(?:^[-]+)|(?:[-]+$)/g, '');
 }
 
-const rafQueue = [];
+let nextRafId = 1;
+const rafQueue = new Map();
 function requestAnimationFrameStub(cb) {
-  rafQueue.push(cb);
-  return rafQueue.length;
+  const id = nextRafId++;
+  rafQueue.set(id, cb);
+  return id;
+}
+function cancelAnimationFrameStub(id) {
+  rafQueue.delete(id);
 }
 
 async function flushMicrotasks() {
@@ -35,8 +40,9 @@ async function flushMicrotasks() {
 
 async function stepAnimationFrame() {
   await flushMicrotasks();
-  const batch = rafQueue.splice(0, rafQueue.length);
-  for (const cb of batch) {
+  const batch = Array.from(rafQueue.entries());
+  rafQueue.clear();
+  for (const [, cb] of batch) {
     cb(0);
   }
   await flushMicrotasks();
@@ -44,7 +50,7 @@ async function stepAnimationFrame() {
 
 async function drainAnimationFrames(maxSteps = 80) {
   await flushMicrotasks();
-  for (let i = 0; i < maxSteps && rafQueue.length > 0; i++) {
+  for (let i = 0; i < maxSteps && rafQueue.size > 0; i++) {
     await stepAnimationFrame();
   }
 }
@@ -69,6 +75,7 @@ function loadTsModule(filePath, modules, win) {
     'HTMLAnchorElement',
     'CSS',
     'requestAnimationFrame',
+    'cancelAnimationFrame',
     compiled
   )(
     exported,
@@ -82,7 +89,8 @@ function loadTsModule(filePath, modules, win) {
     win.HTMLElement,
     win.HTMLAnchorElement,
     win.CSS,
-    requestAnimationFrameStub
+    requestAnimationFrameStub,
+    cancelAnimationFrameStub
   );
   return exported;
 }
@@ -635,6 +643,393 @@ function fireClick(root, selector, eventInit = {}) {
     beforeUserCancel,
     'cancelled settle watcher must not fight subsequent layout changes'
   );
+
+  // 6. Keyboard capture cancellation (including Lumino stopPropagation on document),
+  // bare modifier keys ignored, and activeCellChanged / wheel / touchstart / mousedown
+  dom.window.requestAnimationFrame = requestAnimationFrameStub;
+  dom.window.cancelAnimationFrame = cancelAnimationFrameStub;
+
+  function makeFakeSignal() {
+    const slots = new Set();
+    return {
+      connect(fn) {
+        slots.add(fn);
+      },
+      disconnect(fn) {
+        slots.delete(fn);
+      },
+      emit(arg) {
+        for (const fn of [...slots]) {
+          fn(arg);
+        }
+      },
+      size() {
+        return slots.size;
+      },
+    };
+  }
+  const activeCellChangedSig = makeFakeSignal();
+  const panelDisposedSig = makeFakeSignal();
+  fakePanelA.content.activeCellChanged = activeCellChangedSig;
+  fakePanelA.disposed = panelDisposedSig;
+
+  // Simulate Lumino CommandRegistry.processKeydownEvent stopping propagation on document
+  const luminoKeyHandler = ev => {
+    if (ev.key === 'j' || ev.key === 'k' || ev.key === 'ArrowDown') {
+      ev.stopPropagation();
+    }
+  };
+  dom.window.document.addEventListener('keydown', luminoKeyHandler);
+  try {
+    fireClick(mystRootA, '#link-settle');
+    await drainAnimationFrames();
+    const keyObs = resizeObservers.at(-1);
+    assert.equal(keyObs.disconnected, false);
+
+    // Bare modifier key must NOT cancel the watcher
+    dom.window.document.body.dispatchEvent(
+      new dom.window.KeyboardEvent('keydown', { key: 'Shift', bubbles: true })
+    );
+    assert.equal(keyObs.disconnected, false, 'modifier-only keydown must not cancel watcher');
+
+    // Lumino-intercepted `j` keydown must STILL cancel via window capture phase
+    const beforeKeyScroll = scrolledElements.length;
+    dom.window.document.body.dispatchEvent(
+      new dom.window.KeyboardEvent('keydown', { key: 'j', bubbles: true })
+    );
+    assert.equal(keyObs.disconnected, true, 'window capture keydown must beat document stopPropagation');
+    settleHeadingTop = -300;
+    outerA.dispatchEvent(new dom.window.Event('scroll'));
+    await drainAnimationFrames();
+    assert.equal(scrolledElements.length, beforeKeyScroll, 'watcher must not pull back after j navigation');
+
+    // activeCellChanged cancels watcher even without a keydown/pointer event
+    fireClick(mystRootA, '#link-settle');
+    await drainAnimationFrames();
+    const activeCellObs = resizeObservers.at(-1);
+    assert.equal(activeCellObs.disconnected, false);
+    assert.equal(activeCellChangedSig.size(), 1);
+    activeCellChangedSig.emit(null);
+    assert.equal(activeCellObs.disconnected, true, 'activeCellChanged must stop watcher');
+    assert.equal(activeCellChangedSig.size(), 0);
+
+    // wheel, touchstart, and mousedown each cancel watcher cleanly
+    for (const [targetNode, eventType] of [
+      [outerA, 'wheel'],
+      [outerA, 'touchstart'],
+      [dom.window.document.body, 'mousedown'],
+    ]) {
+      fireClick(mystRootA, '#link-settle');
+      await drainAnimationFrames();
+      const obs = resizeObservers.at(-1);
+      assert.equal(obs.disconnected, false);
+      targetNode.dispatchEvent(new dom.window.Event(eventType, { bubbles: true }));
+      assert.equal(obs.disconnected, true, `${eventType} must stop watcher`);
+    }
+  } finally {
+    dom.window.document.removeEventListener('keydown', luminoKeyHandler);
+  }
+
+  // 7. In-flight remount scrollToItem cancelled by user wheel before _update() applies
+  let resolveDeferredRemount = null;
+  const fakeViewModel = { scrollOffset: 200 };
+  fakePanelA.content.viewModel = fakeViewModel;
+  const prevScrollToItem = fakePanelA.content.scrollToItem;
+  let deferNextRemount = false;
+  fakePanelA.content.scrollToItem = async (index, align, margin) => {
+    if (index === settleIndex && deferNextRemount) {
+      deferNextRemount = false;
+      scrollToItemCalls.push({ panel: 'nb-a', index, align, margin });
+      fakePanelA.content._scrollToItem = [index, align, margin, undefined];
+      fakePanelA.content._scrollUpdateWasRequested = true;
+      fakeViewModel.scrollOffset = 1800;
+      let done = false;
+      let resolvePromise;
+      const p = new Promise(resolve => {
+        resolvePromise = resolve;
+      });
+      fakePanelA.content._isScrolling = {
+        resolve() {
+          if (!done) {
+            done = true;
+            resolvePromise();
+          }
+        },
+      };
+      fakePanelA.content._markProgrammaticScrollingDone = () => {
+        fakePanelA.content._isScrolling?.resolve();
+        fakePanelA.content._isScrolling = null;
+      };
+      resolveDeferredRemount = () => {
+        // Simulate WindowedList._update() applying scroll only if still requested
+        if (fakePanelA.content._scrollUpdateWasRequested) {
+          outerA.scrollTop = fakeViewModel.scrollOffset;
+          fakePanelA.content._scrollUpdateWasRequested = false;
+          fakePanelA.content._markProgrammaticScrollingDone();
+        }
+      };
+      return p;
+    }
+    return prevScrollToItem(index, align, margin);
+  };
+
+  fireClick(mystRootA, '#link-settle');
+  await drainAnimationFrames();
+  const remountCancelObs = resizeObservers.at(-1);
+  outerA.scrollTop = 320;
+  settleCellNode.remove();
+  settleHeadingTop = 450;
+  deferNextRemount = true;
+  remountCancelObs.trigger();
+  await stepAnimationFrame();
+  assert.equal(fakePanelA.content._scrollUpdateWasRequested, true);
+  assert.deepEqual(fakePanelA.content._scrollToItem.slice(0, 3), [settleIndex, 'start', 0]);
+
+  // User wheels while remount scrollToItem is in flight
+  outerA.dispatchEvent(new dom.window.Event('wheel', { bubbles: true }));
+  assert.equal(remountCancelObs.disconnected, true);
+  assert.equal(fakePanelA.content._scrollToItem, null, 'cancel must clear WindowedList._scrollToItem');
+  assert.equal(
+    fakePanelA.content._scrollUpdateWasRequested,
+    false,
+    'cancel must invalidate pending WindowedList scroll update'
+  );
+  assert.equal(fakeViewModel.scrollOffset, 320, 'cancel must restore viewModel.scrollOffset');
+  resolveDeferredRemount();
+  await drainAnimationFrames();
+  assert.equal(outerA.scrollTop, 320, 'deferred _update() must not move scrollTop after cancel');
+  fakePanelA.content.scrollToItem = prevScrollToItem;
+
+  // 8. Panel-wide fallback resolves owning cell instead of decoy candidateCell
+  const decoyCellNode = dom.window.document.createElement('div');
+  decoyCellNode.className = 'jp-Cell';
+  const realFallbackCellNode = dom.window.document.createElement('div');
+  realFallbackCellNode.className = 'jp-Cell';
+  const realFallbackHeading = dom.window.document.createElement('h3');
+  realFallbackHeading.id = 'panel-fallback-target';
+  realFallbackHeading.setAttribute('data-jupyter-id', 'Panel-Fallback-Target');
+  let fallbackHeadingTop = 106;
+  realFallbackHeading.getBoundingClientRect = () => ({ top: fallbackHeadingTop, height: 20 });
+  realFallbackHeading.scrollIntoView = opts => {
+    fallbackHeadingTop = 106;
+    scrolledElements.push({ panel: 'nb-a', id: realFallbackHeading.id, opts });
+  };
+  realFallbackCellNode.appendChild(realFallbackHeading);
+  winViewport.appendChild(realFallbackCellNode);
+
+  const decoyIndex = cellsA.length;
+  cellsA.push({
+    node: decoyCellNode,
+    // Matches explicit id syntax in markdown source, but does NOT render the heading
+    model: { type: 'markdown', sharedModel: { getSource: () => '<a id="Panel-Fallback-Target"></a>' } },
+    isPlaceholder: () => false,
+  });
+  const realFallbackIndex = cellsA.length;
+  cellsA.push({
+    node: realFallbackCellNode,
+    model: { type: 'markdown', sharedModel: { getSource: () => 'Other content' } },
+    isPlaceholder: () => false,
+  });
+  const linkFallback = dom.window.document.createElement('a');
+  linkFallback.id = 'link-fallback';
+  linkFallback.href = '#Panel-Fallback-Target';
+  mystRootA.appendChild(linkFallback);
+
+  const prevScrollToItem2 = fakePanelA.content.scrollToItem;
+  fakePanelA.content.scrollToItem = async (index, align, margin) => {
+    if (index === decoyIndex || index === realFallbackIndex) {
+      scrollToItemCalls.push({ panel: 'nb-a', index, align, margin });
+      if (index === realFallbackIndex && !winViewport.contains(realFallbackCellNode)) {
+        winViewport.appendChild(realFallbackCellNode);
+      }
+      return;
+    }
+    return prevScrollToItem2(index, align, margin);
+  };
+
+  fireClick(mystRootA, '#link-fallback');
+  await drainAnimationFrames(100);
+  const fallbackObs = resizeObservers.at(-1);
+  assert.equal(fallbackObs.disconnected, false);
+  // Evict realFallbackCellNode -> watcher MUST remount realFallbackIndex, NOT decoyIndex
+  const beforeFallbackRemount = scrollToItemCalls.length;
+  realFallbackCellNode.remove();
+  fallbackHeadingTop = 400;
+  fallbackObs.trigger();
+  await drainAnimationFrames();
+  assert.equal(scrollToItemCalls.length, beforeFallbackRemount + 1);
+  assert.equal(
+    scrollToItemCalls.at(-1).index,
+    realFallbackIndex,
+    'eviction after panel-wide fallback must remount target owning cell, not decoy candidateCell'
+  );
+  assert.equal(realFallbackHeading.isConnected, true);
+  dom.window.document.body.dispatchEvent(new dom.window.Event('pointerdown', { bubbles: true }));
+  fakePanelA.content.scrollToItem = prevScrollToItem2;
+
+  // 9. Quick hide + reveal and panel disposal cancel queued rAF and observers immediately
+  fireClick(mystRootA, '#link-settle');
+  await drainAnimationFrames();
+  const hideObs = resizeObservers.at(-1);
+  assert.equal(hideObs.disconnected, false);
+  // Queue a check, then hide and reveal in the same tick
+  settleHeadingTop = -350;
+  hideObs.trigger();
+  assert.ok(rafQueue.size > 0, 'expected pending rAF');
+  fakePanelA.node.classList.add('lm-mod-hidden');
+  fakePanelA.node.classList.remove('lm-mod-hidden');
+  await flushMicrotasks();
+  assert.equal(hideObs.disconnected, true, 'same-tick hide+reveal must disconnect watcher');
+  assert.equal(rafQueue.size, 0, 'stop() must cancel queued rAF');
+
+  // Panel disposal signal immediately disconnects watcher
+  fireClick(mystRootA, '#link-settle');
+  await drainAnimationFrames();
+  const disposeObs = resizeObservers.at(-1);
+  assert.equal(disposeObs.disconnected, false);
+  assert.equal(panelDisposedSig.size(), 1);
+  panelDisposedSig.emit(null);
+  assert.equal(disposeObs.disconnected, true, 'panel.disposed must disconnect watcher immediately');
+  assert.equal(panelDisposedSig.size(), 0);
+
+  // 10. Realign budget cap enforced across BOTH normal realign AND remount paths
+  let forceDrift = false;
+  const origSettleScroll = settleHeading.scrollIntoView;
+  settleHeading.scrollIntoView = opts => {
+    settleHeadingTop = forceDrift ? -300 : 106;
+    scrolledElements.push({ panel: 'nb-a', id: settleHeading.id, opts });
+  };
+  fireClick(mystRootA, '#link-settle');
+  await drainAnimationFrames();
+  const capObs = resizeObservers.at(-1);
+  const beforeCap = scrolledElements.length;
+  forceDrift = true;
+  // Exhaust all 40 realigns
+  for (let i = 0; i < 40; i++) {
+    settleHeadingTop = -300;
+    capObs.trigger();
+    await stepAnimationFrame();
+  }
+  assert.equal(
+    scrolledElements.slice(beforeCap).filter(e => e.id === 'far-multi-target').length,
+    40
+  );
+  // Now evict cell -> remount path MUST NOT perform a 41st realign
+  const remountCallsBeforeCap = scrollToItemCalls.length;
+  settleCellNode.remove();
+  capObs.trigger();
+  await drainAnimationFrames();
+  assert.equal(capObs.disconnected, true, 'exhausted realign budget must stop watcher on remount');
+  assert.equal(
+    scrollToItemCalls.length,
+    remountCallsBeforeCap,
+    'exhausted realign budget must not start a remount'
+  );
+  assert.equal(
+    scrolledElements.slice(beforeCap).filter(e => e.id === 'far-multi-target').length,
+    40,
+    'realign count must never exceed MAX_SETTLE_REALIGNS'
+  );
+  forceDrift = false;
+  settleHeading.scrollIntoView = origSettleScroll;
+  winViewport.appendChild(settleCellNode);
+  settleHeadingTop = 106;
+
+  // 11. Zero-height empty anchor inside a laid-out visible cell counts as aligned
+  const emptyCellNode = dom.window.document.createElement('div');
+  emptyCellNode.className = 'jp-Cell';
+  emptyCellNode.getBoundingClientRect = () => ({ top: 100, bottom: 260, height: 160 });
+  emptyCellNode.scrollIntoView = () => {};
+  const emptyAnchor = dom.window.document.createElement('div');
+  emptyAnchor.id = 'empty-block-anchor';
+  emptyAnchor.getBoundingClientRect = () => ({ top: 106, bottom: 106, width: 400, height: 0 });
+  let emptyScrollCount = 0;
+  emptyAnchor.scrollIntoView = () => {
+    emptyScrollCount += 1;
+  };
+  emptyCellNode.appendChild(emptyAnchor);
+  winViewport.appendChild(emptyCellNode);
+  const emptyIndex = cellsA.length;
+  cellsA.push({
+    node: emptyCellNode,
+    model: { type: 'markdown', sharedModel: { getSource: () => '<div id="empty-block-anchor"></div>' } },
+    isPlaceholder: () => false,
+  });
+  const linkEmptyAnchor = dom.window.document.createElement('a');
+  linkEmptyAnchor.id = 'link-empty-anchor';
+  linkEmptyAnchor.href = '#empty-block-anchor';
+  mystRootA.appendChild(linkEmptyAnchor);
+
+  const prevScrollToItem3 = fakePanelA.content.scrollToItem;
+  fakePanelA.content.scrollToItem = async (index, align, margin) => {
+    if (index === emptyIndex) {
+      return;
+    }
+    return prevScrollToItem3(index, align, margin);
+  };
+  fireClick(mystRootA, '#link-empty-anchor');
+  await drainAnimationFrames();
+  const emptyObs = resizeObservers.at(-1);
+  assert.equal(emptyScrollCount, 1, 'empty block anchor in visible cell must count as aligned on first check');
+  emptyObs.trigger();
+  await drainAnimationFrames();
+  assert.equal(emptyScrollCount, 1, 'empty block anchor must not cause realignment loops');
+  dom.window.document.body.dispatchEvent(new dom.window.Event('pointerdown', { bubbles: true }));
+  fakePanelA.content.scrollToItem = prevScrollToItem3;
+
+  // 12. Quiet timer (1000ms) and max timer (5000ms) stop watcher cleanly
+  const fakeTimers = new Map();
+  let nextTimerId = 1;
+  const origSetTimeout = dom.window.setTimeout;
+  const origClearTimeout = dom.window.clearTimeout;
+  dom.window.setTimeout = (fn, delay) => {
+    const id = nextTimerId++;
+    fakeTimers.set(id, { fn, delay });
+    return id;
+  };
+  dom.window.clearTimeout = id => {
+    fakeTimers.delete(id);
+  };
+  try {
+    // 12a: Quiet timer stops watcher when no placeholders are pending
+    fireClick(mystRootA, '#link-settle');
+    await drainAnimationFrames();
+    const quietObs = resizeObservers.at(-1);
+    assert.equal(quietObs.disconnected, false);
+    const quietEntry = [...fakeTimers.entries()].find(([, t]) => t.delay === 1000);
+    assert.ok(quietEntry, 'expected 1000ms quiet timer');
+    fakeTimers.delete(quietEntry[0]);
+    quietEntry[1].fn();
+    assert.equal(quietObs.disconnected, true, 'quiet timer must stop watcher when aligned and settled');
+    assert.equal(fakeTimers.size, 0, 'stopping watcher must clear max timer too');
+
+    // 12b: Quiet timer stays alive while placeholder is pending; 5000ms max timer stops it
+    const origIsPlaceholder = cellsA[settleIndex].isPlaceholder;
+    cellsA[settleIndex].isPlaceholder = () => true;
+    try {
+      fireClick(mystRootA, '#link-settle');
+      await drainAnimationFrames();
+      const maxObs = resizeObservers.at(-1);
+      assert.equal(maxObs.disconnected, false);
+      const qEntry = [...fakeTimers.entries()].find(([, t]) => t.delay === 1000);
+      assert.ok(qEntry, 'expected 1000ms quiet timer');
+      fakeTimers.delete(qEntry[0]);
+      qEntry[1].fn();
+      assert.equal(maxObs.disconnected, false, 'quiet timer must keep watching while placeholders remain');
+
+      const maxEntry = [...fakeTimers.entries()].find(([, t]) => t.delay === 5000);
+      assert.ok(maxEntry, 'expected 5000ms max timer');
+      fakeTimers.delete(maxEntry[0]);
+      maxEntry[1].fn();
+      assert.equal(maxObs.disconnected, true, '5000ms max timer must unconditionally stop watcher');
+      assert.equal(fakeTimers.size, 0, 'max timer stop must clear re-armed quiet timer');
+    } finally {
+      cellsA[settleIndex].isPlaceholder = origIsPlaceholder;
+    }
+  } finally {
+    dom.window.setTimeout = origSetTimeout;
+    dom.window.clearTimeout = origClearTimeout;
+  }
 
   dom.window.close();
 })().catch(error => {

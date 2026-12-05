@@ -116,15 +116,56 @@ const SETTLE_MAX_MS = 5000;
 const MAX_SETTLE_REALIGNS = 40;
 const MAX_REMOUNT_ATTEMPTS = 3;
 const MAX_CANDIDATE_CELLS = 3;
-const SCROLL_KEYS = new Set([
-  'ArrowUp',
-  'ArrowDown',
-  'PageUp',
-  'PageDown',
-  'Home',
-  'End',
-  ' '
+const MODIFIER_KEYS = new Set([
+  'Shift',
+  'Control',
+  'Alt',
+  'Meta',
+  'CapsLock',
+  'NumLock',
+  'ScrollLock'
 ]);
+
+function isUserTakeoverKey(ev: KeyboardEvent): boolean {{
+  return Boolean(ev.key) && !MODIFIER_KEYS.has(ev.key);
+}}
+
+function cancelPendingWindowedScroll(
+  panel: NotebookPanel,
+  outer: HTMLElement | null | undefined,
+  expectedIndex: number | null
+): void {{
+  const list = panel.content as any;
+  if (!list) {{
+    return;
+  }}
+  const matchesTarget =
+    expectedIndex === null ||
+    !Array.isArray(list._scrollToItem) ||
+    list._scrollToItem[0] === expectedIndex;
+  if (!matchesTarget) {{
+    return;
+  }}
+  if (Array.isArray(list._scrollToItem)) {{
+    list._scrollToItem = null;
+  }}
+  if (list._scrollUpdateWasRequested) {{
+    list._scrollUpdateWasRequested = false;
+    if (outer && list.viewModel && typeof outer.scrollTop === 'number') {{
+      list.viewModel.scrollOffset = outer.scrollTop;
+    }}
+  }}
+  if (typeof list._markProgrammaticScrollingDone === 'function') {{
+    list._markProgrammaticScrollingDone();
+  }} else if (list._isScrolling) {{
+    try {{
+      list._isScrolling.resolve?.();
+    }} catch {{
+      // Ignore already-settled promise delegates.
+    }}
+    list._isScrolling = null;
+  }}
+}}
 
 type MatchPriority = 0 | 1 | 2 | 3;
 
@@ -458,7 +499,10 @@ function scrollTargetIntoView(
   // the viewport.
   if (el.getBoundingClientRect().height === 0) {{
     const cellNode = el.closest('.jp-Cell');
-    if (cellNode instanceof HTMLElement) {{
+    if (
+      cellNode instanceof HTMLElement &&
+      typeof cellNode.scrollIntoView === 'function'
+    ) {{
       try {{
         cellNode.scrollIntoView({{ block: 'start', behavior: 'auto' }});
       }} catch {{
@@ -521,10 +565,31 @@ async function waitForCellFragmentTarget(
 
 function isTargetAligned(target: HTMLElement, outer: HTMLElement): boolean {{
   const targetRect = target.getBoundingClientRect();
-  if (typeof targetRect.height === 'number' && targetRect.height <= 0) {{
-    return false;
-  }}
   const outerRect = outer.getBoundingClientRect();
+  if (typeof targetRect.height === 'number' && targetRect.height <= 0) {{
+    const cellNode = target.closest('.jp-Cell');
+    const cellRect = cellNode?.getBoundingClientRect();
+    if (
+      !cellRect ||
+      (typeof cellRect.height === 'number' && cellRect.height <= 0)
+    ) {{
+      return false;
+    }}
+    const outerBottom =
+      typeof outerRect.bottom === 'number' && outerRect.bottom > outerRect.top
+        ? outerRect.bottom
+        : outerRect.top + (outer.clientHeight || 0);
+    const cellBottom =
+      typeof cellRect.bottom === 'number' && cellRect.bottom > cellRect.top
+        ? cellRect.bottom
+        : cellRect.top + cellRect.height;
+    if (
+      outerBottom > outerRect.top &&
+      (cellBottom <= outerRect.top || cellRect.top >= outerBottom)
+    ) {{
+      return false;
+    }}
+  }}
   const delta = targetRect.top - outerRect.top;
   if (Math.abs(delta - HEADING_SCROLL_OFFSET_PX) <= 16) {{
     return true;
@@ -580,8 +645,9 @@ function watchTargetAlignment(
     (ownerWindow as any)?.MutationObserver ??
     (typeof MutationObserver === 'function' ? MutationObserver : undefined);
 
-  // Skip the post-scroll settle watcher when the scroll container has no
-  // windowed viewport/inner container and no pending placeholder cells.
+  // Skip the post-scroll settle watcher only for non-windowed containers
+  // (e.g. minimal harnesses or panels without a WindowedList viewport/inner
+  // wrapper and with no pending placeholder cells).
   if (!viewport && !inner && !hasPendingWindowingWork(panel, candidateCell)) {{
     return;
   }}
@@ -590,23 +656,41 @@ function watchTargetAlignment(
     ownerWindow?.setTimeout?.bind(ownerWindow) ?? setTimeout;
   const cancelTimeout =
     ownerWindow?.clearTimeout?.bind(ownerWindow) ?? clearTimeout;
+  const scheduleRaf =
+    ownerWindow?.requestAnimationFrame?.bind(ownerWindow) ??
+    (typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame
+      : undefined);
+  const cancelRaf =
+    ownerWindow?.cancelAnimationFrame?.bind(ownerWindow) ??
+    (typeof cancelAnimationFrame === 'function'
+      ? cancelAnimationFrame
+      : undefined);
 
   let disposed = false;
   let currentTarget = initialTarget;
   let scheduled = false;
+  let pendingRafId: number | undefined;
   let realignCount = 0;
   let remountCount = 0;
   let remountInFlight = false;
+  let pendingRemountIndex: number | null = null;
   let quietTimer: ReturnType<typeof setTimeout> | undefined;
   let maxTimer: ReturnType<typeof setTimeout> | undefined;
   let resizeObserver: ResizeObserver | undefined;
   let mutationObserver: MutationObserver | undefined;
+  let panelVisibilityObserver: MutationObserver | undefined;
+
+  const isPanelHidden = (): boolean =>
+    Boolean((panel as any).isHidden) ||
+    panel.node.classList.contains('lm-mod-hidden') ||
+    panel.node.classList.contains('p-mod-hidden');
 
   const isStale = (): boolean =>
     disposed ||
     generation !== navigationGeneration ||
     Boolean((panel as any).isDisposed) ||
-    Boolean((panel as any).isHidden) ||
+    isPanelHidden() ||
     !panel.node.isConnected;
 
   const stop = (): void => {{
@@ -617,6 +701,14 @@ function watchTargetAlignment(
     if (activeSettleCleanup === stop) {{
       activeSettleCleanup = null;
     }}
+    if (remountInFlight) {{
+      cancelPendingWindowedScroll(panel, outer, pendingRemountIndex);
+    }}
+    if (pendingRafId !== undefined) {{
+      cancelRaf?.(pendingRafId);
+      pendingRafId = undefined;
+    }}
+    scheduled = false;
     if (quietTimer !== undefined) {{
       cancelTimeout(quietTimer);
       quietTimer = undefined;
@@ -627,16 +719,18 @@ function watchTargetAlignment(
     }}
     resizeObserver?.disconnect();
     mutationObserver?.disconnect();
+    panelVisibilityObserver?.disconnect();
+    (panel as any).disposed?.disconnect?.(stop);
+    (panel.content as any).activeCellChanged?.disconnect?.(stop);
     outer.removeEventListener('wheel', stop);
     outer.removeEventListener('touchstart', stop);
-    outer.removeEventListener('scroll', onScroll);
     ownerDoc?.removeEventListener('pointerdown', stop, true);
     ownerDoc?.removeEventListener('mousedown', stop, true);
-    ownerWindow?.removeEventListener('keydown', onKeyDown);
+    ownerWindow?.removeEventListener('keydown', onKeyDown, true);
   }};
 
   const onKeyDown = (ev: KeyboardEvent): void => {{
-    if (SCROLL_KEYS.has(ev.key)) {{
+    if (isUserTakeoverKey(ev)) {{
       stop();
     }}
   }};
@@ -654,16 +748,13 @@ function watchTargetAlignment(
         stop();
         return;
       }}
-      if (
-        !remountInFlight &&
-        !hasPendingWindowingWork(panel, candidateCell) &&
-        currentTarget.isConnected &&
-        isTargetAligned(currentTarget, outer)
-      ) {{
+      if (!remountInFlight && !hasPendingWindowingWork(panel, candidateCell)) {{
         stop();
         return;
       }}
-      scheduleCheck();
+      if (!remountInFlight) {{
+        scheduleCheck();
+      }}
       armQuietTimer();
     }}, SETTLE_QUIET_MS);
   }};
@@ -683,11 +774,16 @@ function watchTargetAlignment(
         currentTarget = refreshed;
       }} else {{
         const idx = panel.content.widgets.indexOf(candidateCell);
-        if (idx < 0 || remountCount >= MAX_REMOUNT_ATTEMPTS) {{
+        if (
+          idx < 0 ||
+          remountCount >= MAX_REMOUNT_ATTEMPTS ||
+          realignCount >= MAX_SETTLE_REALIGNS
+        ) {{
           stop();
           return;
         }}
         remountInFlight = true;
+        pendingRemountIndex = idx;
         remountCount += 1;
         void (async () => {{
           try {{
@@ -697,6 +793,9 @@ function watchTargetAlignment(
               if (isStale()) {{
                 return;
               }}
+            }}
+            if (isStale()) {{
+              return;
             }}
             const remounted = await waitForCellFragmentTarget(
               candidateCell,
@@ -709,11 +808,16 @@ function watchTargetAlignment(
             }}
             currentTarget = remounted;
             if (!isTargetAligned(currentTarget, outer)) {{
+              if (realignCount >= MAX_SETTLE_REALIGNS) {{
+                stop();
+                return;
+              }}
               realignCount += 1;
               scrollTargetIntoView(currentTarget, outer);
             }}
           }} finally {{
             remountInFlight = false;
+            pendingRemountIndex = null;
             if (!isStale()) {{
               armQuietTimer();
             }}
@@ -739,23 +843,21 @@ function watchTargetAlignment(
       return;
     }}
     scheduled = true;
-    void nextAnimationFrame().then(runCheck);
-  }};
-
-  const onScroll = (): void => {{
-    if (isStale()) {{
-      stop();
-      return;
-    }}
-    if (!currentTarget.isConnected || !isTargetAligned(currentTarget, outer)) {{
-      scheduleCheck();
+    if (scheduleRaf) {{
+      pendingRafId = scheduleRaf(() => {{
+        pendingRafId = undefined;
+        runCheck();
+      }});
+    }} else {{
+      void Promise.resolve().then(runCheck);
     }}
   }};
 
   activeSettleCleanup = stop;
+  (panel as any).disposed?.connect?.(stop);
+  (panel.content as any).activeCellChanged?.connect?.(stop);
   outer.addEventListener('wheel', stop, {{ passive: true }});
   outer.addEventListener('touchstart', stop, {{ passive: true }});
-  outer.addEventListener('scroll', onScroll, {{ passive: true }});
   ownerDoc?.addEventListener('pointerdown', stop, {{
     capture: true,
     passive: true
@@ -764,7 +866,10 @@ function watchTargetAlignment(
     capture: true,
     passive: true
   }});
-  ownerWindow?.addEventListener('keydown', onKeyDown, {{ passive: true }});
+  ownerWindow?.addEventListener('keydown', onKeyDown, {{
+    capture: true,
+    passive: true
+  }});
 
   if (typeof ResizeObserverCtor === 'function') {{
     const observer: ResizeObserver = new ResizeObserverCtor(() => {{
@@ -800,6 +905,28 @@ function watchTargetAlignment(
     }});
   }}
 
+  if (typeof MutationObserverCtor === 'function') {{
+    const observer: MutationObserver = new MutationObserverCtor(records => {{
+      const sawHiddenClass = records.some(
+        record =>
+          record.attributeName === 'class' &&
+          Boolean(
+            record.oldValue?.includes('lm-mod-hidden') ||
+              record.oldValue?.includes('p-mod-hidden')
+          )
+      );
+      if (sawHiddenClass || isStale()) {{
+        stop();
+      }}
+    }});
+    panelVisibilityObserver = observer;
+    observer.observe(panel.node, {{
+      attributes: true,
+      attributeFilter: ['class', 'style'],
+      attributeOldValue: true
+    }});
+  }}
+
   if (!currentTarget.isConnected || !isTargetAligned(currentTarget, outer)) {{
     scheduleCheck();
   }}
@@ -828,15 +955,19 @@ export async function navigateToFragment(
   );
   if (panel) {{
     let userInteracted = false;
+    let pendingScrollIndex: number | null = null;
     const outer = panel.content.outerNode;
     const ownerDoc = anchor.ownerDocument;
     const ownerWindow = ownerDoc?.defaultView;
     const onUserScroll = () => {{
       userInteracted = true;
+      if (pendingScrollIndex !== null) {{
+        cancelPendingWindowedScroll(panel, outer, pendingScrollIndex);
+      }}
     }};
     const onKeyDown = (ev: KeyboardEvent) => {{
-      if (SCROLL_KEYS.has(ev.key)) {{
-        userInteracted = true;
+      if (isUserTakeoverKey(ev)) {{
+        onUserScroll();
       }}
     }};
     outer?.addEventListener('wheel', onUserScroll, {{ passive: true }});
@@ -849,13 +980,18 @@ export async function navigateToFragment(
       capture: true,
       passive: true
     }});
-    ownerWindow?.addEventListener('keydown', onKeyDown, {{ passive: true }});
+    ownerWindow?.addEventListener('keydown', onKeyDown, {{
+      capture: true,
+      passive: true
+    }});
 
     const isCancelled = (): boolean =>
       generation !== navigationGeneration ||
       userInteracted ||
       Boolean((panel as any).isDisposed) ||
       Boolean((panel as any).isHidden) ||
+      panel.node.classList.contains('lm-mod-hidden') ||
+      panel.node.classList.contains('p-mod-hidden') ||
       !panel.node.isConnected;
 
     try {{
@@ -871,6 +1007,7 @@ export async function navigateToFragment(
         if (currentIndex < 0) {{
           continue;
         }}
+        pendingScrollIndex = currentIndex;
         try {{
           await panel.content.scrollToItem(currentIndex, 'start', 0);
         }} catch {{
@@ -880,6 +1017,8 @@ export async function navigateToFragment(
           if (isCancelled()) {{
             return false;
           }}
+        }} finally {{
+          pendingScrollIndex = null;
         }}
         if (isCancelled()) {{
           return false;
@@ -898,6 +1037,9 @@ export async function navigateToFragment(
           }}
           continue;
         }}
+        const targetCell =
+          panel.content.widgets.find(cell => cell.node.contains(target)) ??
+          candidateCell;
 
         scrollTargetIntoView(target, outer);
         if (options?.updateHistory) {{
@@ -914,7 +1056,7 @@ export async function navigateToFragment(
             return true;
           }}
           if (!currentTarget.isConnected) {{
-            const refreshed = findFragmentTarget(candidateCell.node, fragment);
+            const refreshed = findFragmentTarget(targetCell.node, fragment);
             if (!refreshed || !refreshed.isConnected) {{
               break;
             }}
@@ -933,7 +1075,7 @@ export async function navigateToFragment(
         if (!isCancelled() && outer) {{
           watchTargetAlignment(
             panel,
-            candidateCell,
+            targetCell,
             currentTarget,
             fragment,
             outer,
@@ -948,7 +1090,7 @@ export async function navigateToFragment(
       outer?.removeEventListener('touchstart', onUserScroll);
       ownerDoc?.removeEventListener('pointerdown', onUserScroll, true);
       ownerDoc?.removeEventListener('mousedown', onUserScroll, true);
-      ownerWindow?.removeEventListener('keydown', onKeyDown);
+      ownerWindow?.removeEventListener('keydown', onKeyDown, true);
     }}
   }}
 
