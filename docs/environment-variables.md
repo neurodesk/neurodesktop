@@ -348,6 +348,16 @@ Connect procedures.
 - `NBI_TOUR_CONFIG_PATH`: Notebook Intelligence tour override file; defaults to
   `/opt/jovyan_defaults/.jupyter/nbi/tour_config.json`, which disables the
   first-run tour in Neurodesktop
+- `NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY`: Notebook Intelligence policy
+  for its 3-second open-file disk-change watcher (`user-choice`, `force-on`, or
+  `force-off`); defaults image-wide to `force-off` in `Dockerfile` and
+  `environment_variables.sh` (including when `jupyter-collaboration` is
+  disabled). With `jupyter-collaboration` active, server-side saves advance the
+  on-disk timestamp without updating each tab's `contentsModel.last_modified`,
+  causing the watcher to repeatedly reload open notebooks and show "changed on
+  disk and was reloaded" toasts during cell execution. Set to `user-choice` to
+  return control to the user setting, or `force-on` to lock it on; unrecognized
+  non-empty values raise a `ValueError` in Notebook Intelligence
 
 ## OpenCode
 
