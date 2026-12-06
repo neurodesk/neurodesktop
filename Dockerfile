@@ -1846,6 +1846,10 @@ RUN --mount=type=bind,source=config/jupyter/patch_jupyter_server_mcp.py,target=/
     install -m 0755 -o root -g users /tmp/patch_jupyter_server_mcp.py /opt/neurodesktop/patch_jupyter_server_mcp.py \
     && /opt/conda/bin/python /opt/neurodesktop/patch_jupyter_server_mcp.py
 
+# The MCP extension writes a runtime record alongside Jupyter Server's own.
+RUN --mount=type=bind,source=config/jupyter/patch_docker_healthcheck.py,target=/tmp/patch_docker_healthcheck.py,ro \
+    /opt/conda/bin/python -I /tmp/patch_docker_healthcheck.py /etc/jupyter/docker_healthcheck.py
+
 # jupyter-ai-acp-client logs every streamed chunk and tool-call tick at INFO,
 # flooding the server log during any persona reply. Keep this anchored
 # demotion to DEBUG until a fixed jupyter-ai-acp-client release is pinned.
