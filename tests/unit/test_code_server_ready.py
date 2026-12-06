@@ -377,7 +377,26 @@ def test_socket_publication_records_identity_before_replacing_target(
     publication.publish()
     monkeypatch.setattr(code_server_ready.os, "replace", real_replace)
 
+    real_release = publication._release_published
+    released_under_lock = False
+
+    def release_checking_lock():
+        nonlocal released_under_lock
+        probe_fd = os.open(publication._lock_path, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            with pytest.raises(BlockingIOError):
+                code_server_ready.fcntl.flock(
+                    probe_fd,
+                    code_server_ready.fcntl.LOCK_EX | code_server_ready.fcntl.LOCK_NB,
+                )
+        finally:
+            os.close(probe_fd)
+        released_under_lock = True
+        real_release()
+
+    publication._release_published = release_checking_lock
     publication.cleanup()
+    assert released_under_lock
     assert not target.exists()
 
 

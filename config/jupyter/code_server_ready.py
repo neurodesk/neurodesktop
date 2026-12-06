@@ -137,8 +137,11 @@ class SocketPublication:
             return
         try:
             with self._target_lock():
-                if self._identity(self.target) == self._published_identity:
-                    self.target.unlink()
+                try:
+                    if self._identity(self.target) == self._published_identity:
+                        self.target.unlink()
+                except FileNotFoundError:
+                    pass
                 self._release_published()
         except FileNotFoundError:
             self._release_published()
