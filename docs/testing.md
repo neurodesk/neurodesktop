@@ -855,10 +855,11 @@ runs the launcher against a fake code-server. It covers the hidden socket while
 routes return 404, mode `0600` after the rename, signal forwarding, early exit,
 cleanup of code-server when the launcher is killed, and an orphan from a
 timed-out launch shutting down while the next launch starts. It also covers
-socket-argument validation and `SocketPublication` ownership: preserving
-targets created before publication, replaced or symlinked after publication,
-recreated after an unlink without inode reuse, or published concurrently with
-cleanup, plus retryable cleanup after unlink errors.
+socket-argument validation and `SocketPublication` ownership: `prepare()`
+clearing stale paths and `cleanup()` preserving targets created before
+publication, replaced or symlinked after publication, recreated after an unlink
+without inode reuse, or published concurrently with cleanup, plus retryable
+cleanup after unlink errors.
 
 The desktop tunnel test acts as a Guacamole protocol client: it acknowledges
 `sync` instructions and sends `nop` keepalives while waiting for pixels.

@@ -111,7 +111,7 @@ class SocketPublication:
         with self._target_lock():
             for stale in (self.target, self.staging):
                 stale.unlink(missing_ok=True)
-        self._release_published()
+            self._release_published()
 
     def publish(self) -> None:
         """Move the ready socket into place and remember that exact socket."""
@@ -139,9 +139,9 @@ class SocketPublication:
             with self._target_lock():
                 if self._identity(self.target) == self._published_identity:
                     self.target.unlink()
+                self._release_published()
         except FileNotFoundError:
-            pass
-        self._release_published()
+            self._release_published()
 
 
 def staging_command(command: list[str]) -> tuple[list[str], Path, Path]:

@@ -517,7 +517,21 @@ def test_socket_publication_serializes_cleanup_against_successor_publish(
 
             real_identity = first._identity
             real_flock = code_server_ready.fcntl.flock
+            real_unlink = Path.unlink
             publish_thread_id: list[int | None] = [None]
+            probed_lock_at_unlink = False
+
+            def assert_lock_held():
+                probe_fd = os.open(first._lock_path, os.O_RDWR | os.O_CLOEXEC)
+                try:
+                    with pytest.raises(BlockingIOError):
+                        real_flock(
+                            probe_fd,
+                            code_server_ready.fcntl.LOCK_EX
+                            | code_server_ready.fcntl.LOCK_NB,
+                        )
+                finally:
+                    os.close(probe_fd)
 
             def pausing_identity(path):
                 result = real_identity(path)
@@ -534,8 +548,16 @@ def test_socket_publication_serializes_cleanup_against_successor_publish(
                     successor_attempting_lock.set()
                 return real_flock(fd, operation)
 
+            def instrumented_unlink(path, *args, **kwargs):
+                nonlocal probed_lock_at_unlink
+                if path == target:
+                    assert_lock_held()
+                    probed_lock_at_unlink = True
+                return real_unlink(path, *args, **kwargs)
+
             first._identity = pausing_identity
             monkeypatch.setattr(code_server_ready.fcntl, "flock", instrumented_flock)
+            monkeypatch.setattr(Path, "unlink", instrumented_unlink)
 
             def run_cleanup():
                 try:
@@ -558,15 +580,7 @@ def test_socket_publication_serializes_cleanup_against_successor_publish(
 
             # Confirm cleanup holds the exclusive kernel lock while paused
             # between checking identity and unlinking.
-            probe_fd = os.open(first._lock_path, os.O_RDWR | os.O_CLOEXEC)
-            try:
-                with pytest.raises(BlockingIOError):
-                    code_server_ready.fcntl.flock(
-                        probe_fd,
-                        code_server_ready.fcntl.LOCK_EX | code_server_ready.fcntl.LOCK_NB,
-                    )
-            finally:
-                os.close(probe_fd)
+            assert_lock_held()
 
             # While the older launcher holds the target lock between checking
             # identity and unlinking, the successor must block inside flock()
@@ -581,6 +595,7 @@ def test_socket_publication_serializes_cleanup_against_successor_publish(
             assert not cleanup_thread.is_alive()
             assert not publish_thread.is_alive()
             assert not errors
+            assert probed_lock_at_unlink
             assert successor_finished.is_set()
             assert target.is_socket()
             current_stat = target.lstat()
