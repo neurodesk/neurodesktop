@@ -777,7 +777,7 @@ RUN --mount=type=bind,source=config/jupyter/patch_ipyniivue.py,target=/tmp/patch
     jupyter-ai-acp-client==0.3.4 \
     jupyter-ai-chat-commands==0.0.4 \
     jupyter-ai-persona-manager==0.2.3 \
-    jupyter-ai-router==0.1.1 \
+    jupyter-ai-router==0.1.2 \
     jupyter-ai-tools==0.7.0 \
     # 0.3.2 still ships the issue #271 bug; the anchored build-time patch
     # below verifies its seams against every bump and fails loudly on a fix.
