@@ -139,37 +139,70 @@ def test_root_dockerfile_has_no_untracked_supported_declarations(tmp_path):
     assert not [error for error in report["errors"] if error.startswith("untracked")]
 
 
-def _catalog_keys() -> list[str]:
+def _catalog_entries():
     namespace = {}
     exec(SCRIPT.read_text(encoding="utf-8"), namespace)
-    return sorted({entry.key for entry in namespace["CATALOG"]})
+    return namespace["CATALOG"]
+
+
+def _catalog_keys() -> list[str]:
+    return sorted({entry.key for entry in _catalog_entries()})
 
 
 def test_jupyter_ai_dependencies_keep_compatible_minor_lines(tmp_path):
     dockerfile = tmp_path / "Dockerfile"
     dockerfile.write_text(
-        "RUN pip install jupyter-server-mcp==0.3.0 "
+        "RUN pip install jupyter-ai-acp-client==0.3.4 "
+        "jupyter-ai-chat-commands==0.0.4 "
+        "jupyter-ai-persona-manager==0.2.3 "
+        "jupyter-ai-router==0.1.2 "
+        "jupyter-ai-tools==0.7.0 "
+        "jupyter-server-mcp==0.3.0 "
+        "jupyterlab-chat==0.25.3 "
         "jupyterlab-commands-toolkit==0.2.0\n"
     )
     fixtures = tmp_path / "releases.json"
     fixtures.write_text(json.dumps({
-        "pypi:jupyter-server-mcp": ["0.3.0", "0.4.0"],
-        "pypi:jupyterlab-commands-toolkit": ["0.2.0", "0.3.0"],
+        "pypi:jupyter-ai-acp-client": ["0.3.4", "0.4.0"],
+        "pypi:jupyter-ai-chat-commands": ["0.0.4", "0.1.0"],
+        "pypi:jupyter-ai-persona-manager": ["0.2.3", "0.4.0"],
+        "pypi:jupyter-ai-router": ["0.1.1", "0.1.2", "0.2.0"],
+        "pypi:jupyter-ai-tools": ["0.7.0", "0.8.0"],
+        "pypi:jupyter-server-mcp": ["0.3.0", "0.4.1"],
+        "pypi:jupyterlab-chat": ["0.25.3", "0.26.2"],
+        "pypi:jupyterlab-commands-toolkit": ["0.2.0", "0.3.1"],
     }))
 
     completed = run_audit(dockerfile, fixtures)
 
     assert completed.returncode == 0, completed.stderr
     rows = {row["key"]: row for row in json.loads(completed.stdout)["dependencies"]}
-    assert rows["pypi:jupyter-server-mcp"]["status"] == "held"
-    assert rows["pypi:jupyter-server-mcp"]["latest_compatible"] == "0.3.0"
-    assert rows["pypi:jupyterlab-commands-toolkit"]["status"] == "held"
-    assert rows["pypi:jupyterlab-commands-toolkit"]["latest_compatible"] == "0.2.0"
+    expected_compatible = {
+        "pypi:jupyter-ai-acp-client": "0.3.4",
+        "pypi:jupyter-ai-chat-commands": "0.0.4",
+        "pypi:jupyter-ai-persona-manager": "0.2.3",
+        "pypi:jupyter-ai-router": "0.1.2",
+        "pypi:jupyter-ai-tools": "0.7.0",
+        "pypi:jupyter-server-mcp": "0.3.0",
+        "pypi:jupyterlab-chat": "0.25.3",
+        "pypi:jupyterlab-commands-toolkit": "0.2.0",
+    }
+    for key, version in expected_compatible.items():
+        assert rows[key]["status"] == "held"
+        assert rows[key]["latest_compatible"] == version
 
 
 @pytest.mark.parametrize("name,current,releases", [
+    ("jupyter-ai-acp-client", "0.4.0", ["0.3.4", "0.4.0"]),
+    ("jupyter-ai-chat-commands", "0.1.0", ["0.0.4", "0.1.0"]),
+    ("jupyter-ai-persona-manager", "0.4.0", ["0.2.3", "0.4.0"]),
+    ("jupyter-ai-router", "0.2.0", ["0.1.2", "0.2.0"]),
+    ("jupyter-ai-tools", "0.6.0", ["0.6.0", "0.7.0", "0.8.0"]),
+    ("jupyter-ai-tools", "0.8.0", ["0.7.0", "0.8.0"]),
     ("jupyter-server-mcp", "0.2.1", ["0.2.1", "0.3.0", "0.4.0"]),
     ("jupyter-server-mcp", "0.4.0", ["0.3.0", "0.4.0"]),
+    ("jupyterlab-chat", "0.24.0", ["0.24.0", "0.25.3", "0.26.2"]),
+    ("jupyterlab-chat", "0.26.2", ["0.25.3", "0.26.2"]),
     ("jupyterlab-commands-toolkit", "0.1.0", ["0.1.0", "0.2.0", "0.3.0"]),
     ("jupyterlab-commands-toolkit", "0.3.0", ["0.2.0", "0.3.0"]),
 ])

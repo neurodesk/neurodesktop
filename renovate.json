@@ -143,11 +143,18 @@
       "allowedVersions": "<12"
     },
     {
-      "description": "Hold: Jupyter AI 3.2 requires jupyter-server-mcp>=0.3.0,<0.4.0.",
+      "description": "Hold: Jupyter AI 3.2 requires jupyter-ai-acp-client>=0.3.0,<0.4.0.",
       "matchDepNames": [
-        "jupyter-server-mcp"
+        "jupyter-ai-acp-client"
       ],
       "allowedVersions": "<0.4.0"
+    },
+    {
+      "description": "Hold: Jupyter AI 3.2 requires jupyter-ai-chat-commands>=0.0.4,<0.1.0.",
+      "matchDepNames": [
+        "jupyter-ai-chat-commands"
+      ],
+      "allowedVersions": "<0.1.0"
     },
     {
       "description": "Hold: Jupyter AI 3.2 requires jupyter-ai-persona-manager>=0.2.0,<0.3.0.",
@@ -155,6 +162,34 @@
         "jupyter-ai-persona-manager"
       ],
       "allowedVersions": "<0.3.0"
+    },
+    {
+      "description": "Hold: Jupyter AI 3.2 requires jupyter-ai-router>=0.1.1,<0.2.0.",
+      "matchDepNames": [
+        "jupyter-ai-router"
+      ],
+      "allowedVersions": "<0.2.0"
+    },
+    {
+      "description": "Hold: Jupyter AI 3.2 requires jupyter-ai-tools>=0.7.0,<0.8.0.",
+      "matchDepNames": [
+        "jupyter-ai-tools"
+      ],
+      "allowedVersions": "<0.8.0"
+    },
+    {
+      "description": "Hold: Jupyter AI 3.2 requires jupyter-server-mcp>=0.3.0,<0.4.0.",
+      "matchDepNames": [
+        "jupyter-server-mcp"
+      ],
+      "allowedVersions": "<0.4.0"
+    },
+    {
+      "description": "Hold: Jupyter AI 3.2 requires jupyterlab-chat>=0.25.0,<0.26.0.",
+      "matchDepNames": [
+        "jupyterlab-chat"
+      ],
+      "allowedVersions": "<0.26.0"
     },
     {
       "description": "Hold: Jupyter AI 3.2 requires jupyterlab-commands-toolkit>=0.2.0,<0.3.0.",
