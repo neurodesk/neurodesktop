@@ -754,7 +754,7 @@ RUN --mount=type=bind,source=config/jupyter/patch_ipyniivue.py,target=/tmp/patch
     niwrap \
     nbdev \
     nf-core \
-    pydra==1.0a12 \
+    pydra==1.0a13 \
     nipoppy \
     matplotlib \
     datalad-container \
