@@ -304,3 +304,337 @@ def test_update_validation_rejects_invalid_bash(tmp_path):
     result = run_bash(command)
 
     assert result.returncode != 0
+
+
+def extract_neurodesk_setup_script() -> str:
+    source = SCRIPT.read_text(encoding="utf-8")
+    marker = 'cat > ~/.neurodesk_setup.sh && chmod +x ~/.neurodesk_setup.sh" <<\'EOF\'\n'
+    return source.split(marker, 1)[1].split("\nEOF\n", 1)[0] + "\n"
+
+
+def write_executable(path, content: str):
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def extract_binds(argv: list[str]) -> list[str]:
+    return [
+        argv[index + 1]
+        for index, arg in enumerate(argv)
+        if arg == "--bind" and index + 1 < len(argv)
+    ]
+
+
+def test_neurodesk_setup_script_is_valid_bash(tmp_path):
+    setup_script = tmp_path / "neurodesk_setup.sh"
+    setup_script.write_text(extract_neurodesk_setup_script(), encoding="utf-8")
+
+    result = subprocess.run(
+        ["bash", "-n", setup_script], check=False, capture_output=True, text=True
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_sherlock_setup_binds_scontrol_plugindir_and_stages_plugin_deps(tmp_path):
+    setup_script = tmp_path / "neurodesk_setup.sh"
+    setup_script.write_text(extract_neurodesk_setup_script(), encoding="utf-8")
+
+    fake_home = tmp_path / "home"
+    fake_group_home = tmp_path / "group_home"
+    fake_scratch = tmp_path / "scratch"
+    fake_bin = tmp_path / "bin"
+    fake_libs = tmp_path / "host_libs"
+    conf_cache = tmp_path / "conf-cache"
+    conf_link_dir = tmp_path / "run_slurm_conf"
+    plugin_target = tmp_path / "opt_slurm_plugins"
+    plugin_link = tmp_path / "lib64_slurm"
+    for directory in (
+        fake_home,
+        fake_group_home,
+        fake_scratch,
+        fake_bin,
+        fake_libs,
+        conf_cache,
+        conf_link_dir,
+        plugin_target,
+    ):
+        directory.mkdir(parents=True)
+
+    # Configless-style symlinked slurm.conf omitting PluginDir (matches Sherlock).
+    conf_real = conf_cache / "slurm.conf"
+    conf_real.write_text(
+        "ClusterName=sherlock\nAuthType=auth/slurm\n", encoding="utf-8"
+    )
+    conf_link = conf_link_dir / "slurm.conf"
+    conf_link.symlink_to(conf_real)
+
+    # Symlinked plugin directory with a plugin .so and a sibling libslurmfull.so.
+    (plugin_target / "auth_slurm.so").write_text("plugin", encoding="utf-8")
+    (plugin_target / "libslurmfull.so").write_text("slurmfull", encoding="utf-8")
+    plugin_link.symlink_to(plugin_target)
+
+    # Fake host shared libraries: one app dep + glibc companion libs to skip.
+    for lib_name in ("libjwt.so.2", "libresolv.so.2", "libnss_dns.so.2", "libc.so.6"):
+        (fake_libs / lib_name).write_text(lib_name, encoding="utf-8")
+
+    apptainer_args_file = tmp_path / "apptainer-args"
+    write_executable(
+        fake_bin / "apptainer",
+        f"#!/bin/bash\nprintf '%s\\n' \"$@\" > {shlex.quote(str(apptainer_args_file))}\n",
+    )
+    write_executable(
+        fake_bin / "sinfo",
+        "#!/bin/bash\nexit 0\n",
+    )
+    write_executable(
+        fake_bin / "scontrol",
+        f"""#!/bin/bash
+if [ "$1" = "show" ] && [ "$2" = "config" ]; then
+    printf 'ClusterName             = sherlock\\n'
+    printf 'PluginDir               = %s/\\n' {shlex.quote(str(plugin_link))}
+    exit 0
+fi
+exit 1
+""",
+    )
+    write_executable(
+        fake_bin / "ldd",
+        f"""#!/bin/bash
+case "$1" in
+    *auth_slurm.so)
+        printf '\\tlibjwt.so.2 => %s/libjwt.so.2 (0x0)\\n' {shlex.quote(str(fake_libs))}
+        printf '\\tlibslurmfull.so => not found\\n'
+        printf '\\tlibresolv.so.2 => %s/libresolv.so.2 (0x0)\\n' {shlex.quote(str(fake_libs))}
+        printf '\\tlibnss_dns.so.2 => %s/libnss_dns.so.2 (0x0)\\n' {shlex.quote(str(fake_libs))}
+        printf '\\tlibc.so.6 => %s/libc.so.6 (0x0)\\n' {shlex.quote(str(fake_libs))}
+        ;;
+esac
+""",
+    )
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("SLURM_", "APPTAINER", "SINGULARITY", "NEURODESKTOP_"))
+    }
+    env.update(
+        {
+            "HOME": str(fake_home),
+            "GROUP_HOME": str(fake_group_home),
+            "SCRATCH": str(fake_scratch),
+            "SLURM_CONF": str(conf_link),
+            "NEURODESKTOP_NOTEBOOK_PORT": "46644",
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        }
+    )
+
+    result = subprocess.run(
+        ["bash", str(setup_script)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert f"Host Slurm plugin dirs: {plugin_link}/" in result.stdout
+    assert "Scanning Slurm plugin dependencies..." in result.stdout
+
+    binds = extract_binds(apptainer_args_file.read_text(encoding="utf-8").splitlines())
+    assert f"{conf_cache}:/etc/slurm" in binds
+    assert f"{plugin_link}:{plugin_link}" in binds
+
+    staged_libs = fake_home / "neurodesk" / "slurm" / "libs"
+    assert (staged_libs / "libjwt.so.2").is_file()
+    assert (staged_libs / "libslurmfull.so").is_file()
+    assert not (staged_libs / "libresolv.so.2").exists()
+    assert not (staged_libs / "libnss_dns.so.2").exists()
+    assert not (staged_libs / "libc.so.6").exists()
+
+
+def test_sherlock_setup_parses_plugindir_with_case_quotes_and_comments_when_scontrol_fails(
+    tmp_path,
+):
+    setup_script = tmp_path / "neurodesk_setup.sh"
+    setup_script.write_text(extract_neurodesk_setup_script(), encoding="utf-8")
+
+    fake_home = tmp_path / "home"
+    fake_group_home = tmp_path / "group_home"
+    fake_scratch = tmp_path / "scratch"
+    fake_bin = tmp_path / "bin"
+    conf_dir = tmp_path / "etc_slurm"
+    plugin_a = tmp_path / "plugins_a"
+    plugin_b = tmp_path / "plugins_b"
+    for directory in (
+        fake_home,
+        fake_group_home,
+        fake_scratch,
+        fake_bin,
+        conf_dir,
+        plugin_a,
+        plugin_b,
+    ):
+        directory.mkdir(parents=True)
+
+    conf_file = conf_dir / "slurm.conf"
+    conf_file.write_text(
+        f'ClusterName=sherlock\nPlugindir = "{plugin_a}:{plugin_b}" # site plugins\n',
+        encoding="utf-8",
+    )
+
+    apptainer_args_file = tmp_path / "apptainer-args"
+    write_executable(
+        fake_bin / "apptainer",
+        f"#!/bin/bash\nprintf '%s\\n' \"$@\" > {shlex.quote(str(apptainer_args_file))}\n",
+    )
+    write_executable(fake_bin / "scontrol", "#!/bin/bash\nexit 1\n")
+    write_executable(fake_bin / "sinfo", "#!/bin/bash\nexit 0\n")
+    write_executable(fake_bin / "ldd", "#!/bin/bash\nexit 0\n")
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("SLURM_", "APPTAINER", "SINGULARITY", "NEURODESKTOP_"))
+    }
+    env.update(
+        {
+            "HOME": str(fake_home),
+            "GROUP_HOME": str(fake_group_home),
+            "SCRATCH": str(fake_scratch),
+            "SLURM_CONF": str(conf_file),
+            "NEURODESKTOP_NOTEBOOK_PORT": "46645",
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        }
+    )
+
+    result = subprocess.run(
+        ["bash", str(setup_script)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    binds = extract_binds(apptainer_args_file.read_text(encoding="utf-8").splitlines())
+    assert f"{plugin_a}:{plugin_a}" in binds
+    assert f"{plugin_b}:{plugin_b}" in binds
+
+
+def test_sherlock_setup_infers_plugindir_from_libslurmfull_when_scontrol_and_conf_omit_it(
+    tmp_path,
+):
+    setup_script = tmp_path / "neurodesk_setup.sh"
+    setup_script.write_text(extract_neurodesk_setup_script(), encoding="utf-8")
+
+    fake_home = tmp_path / "home"
+    fake_group_home = tmp_path / "group_home"
+    fake_scratch = tmp_path / "scratch"
+    fake_bin = tmp_path / "bin"
+    conf_dir = tmp_path / "etc_slurm"
+    plugin_dir = tmp_path / "lib64_slurm"
+    for directory in (
+        fake_home,
+        fake_group_home,
+        fake_scratch,
+        fake_bin,
+        conf_dir,
+        plugin_dir,
+    ):
+        directory.mkdir(parents=True)
+
+    conf_file = conf_dir / "slurm.conf"
+    conf_file.write_text("ClusterName=sherlock\n", encoding="utf-8")
+    (plugin_dir / "libslurmfull.so").write_text("slurmfull", encoding="utf-8")
+
+    apptainer_args_file = tmp_path / "apptainer-args"
+    write_executable(
+        fake_bin / "apptainer",
+        f"#!/bin/bash\nprintf '%s\\n' \"$@\" > {shlex.quote(str(apptainer_args_file))}\n",
+    )
+    write_executable(fake_bin / "scontrol", "#!/bin/bash\nexit 1\n")
+    write_executable(fake_bin / "sinfo", "#!/bin/bash\nexit 0\n")
+    write_executable(
+        fake_bin / "ldd",
+        f"""#!/bin/bash
+case "$1" in
+    */sinfo)
+        printf '\\tlibslurmfull.so => %s/libslurmfull.so (0x0)\\n' {shlex.quote(str(plugin_dir))}
+        ;;
+esac
+""",
+    )
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("SLURM_", "APPTAINER", "SINGULARITY", "NEURODESKTOP_"))
+    }
+    env.update(
+        {
+            "HOME": str(fake_home),
+            "GROUP_HOME": str(fake_group_home),
+            "SCRATCH": str(fake_scratch),
+            "SLURM_CONF": str(conf_file),
+            "NEURODESKTOP_NOTEBOOK_PORT": "46646",
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        }
+    )
+
+    result = subprocess.run(
+        ["bash", str(setup_script)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    binds = extract_binds(apptainer_args_file.read_text(encoding="utf-8").splitlines())
+    assert f"{plugin_dir}:{plugin_dir}" in binds
+
+
+def test_sherlock_resolve_slurm_plugin_dirs_falls_back_to_populated_standard_dir(
+    tmp_path,
+):
+    setup_source = extract_neurodesk_setup_script()
+    helpers = setup_source.split("resolve_slurm_cmd_path() {", 1)[1].split(
+        "\nSLURM_PLUGIN_DIRS=()", 1
+    )[0]
+    helpers = "resolve_slurm_cmd_path() {" + helpers
+
+    fake_bin = tmp_path / "bin"
+    empty_dir = tmp_path / "empty_slurm"
+    populated_dir = tmp_path / "populated_slurm"
+    for directory in (fake_bin, empty_dir, populated_dir):
+        directory.mkdir()
+    (populated_dir / "auth_slurm.so").write_text("plugin", encoding="utf-8")
+
+    write_executable(fake_bin / "scontrol", "#!/bin/bash\nexit 1\n")
+    write_executable(fake_bin / "sinfo", "#!/bin/bash\nexit 0\n")
+    write_executable(fake_bin / "ldd", "#!/bin/bash\nexit 0\n")
+
+    conf_file = tmp_path / "slurm.conf"
+    conf_file.write_text("ClusterName=sherlock\n", encoding="utf-8")
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("SLURM_")
+    }
+    env["PATH"] = f"{fake_bin}:{os.environ.get('PATH', '')}"
+
+    command = (
+        f"{helpers}\n"
+        f"resolve_slurm_plugin_dirs {shlex.quote(str(conf_file))} "
+        f"{shlex.quote(f'{empty_dir}:{populated_dir}')}\n"
+    )
+    result = run_bash(command, env=env)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(populated_dir)
