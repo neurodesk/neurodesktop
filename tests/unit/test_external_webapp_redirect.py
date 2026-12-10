@@ -6,10 +6,11 @@
 binds a tiny redirect server that answers ``GET``/``HEAD`` on a proxied path.
 
 The security-relevant behavior is ``validate_url``: it must reject any scheme
-that is not ``http``/``https`` and any URL with no host, so a misconfigured or
-maliciously crafted ``direct_url`` cannot turn the redirect server into an open
-redirect to a ``javascript:`` or ``file:`` target. The handler must then emit a
-``302`` redirecting to the validated target, ignoring the request path.
+that is not ``http``/``https``, any URL with no host, and raw control characters
+that could split the ``Location`` header. A misconfigured or maliciously
+crafted ``direct_url`` therefore cannot turn the fallback into an unsafe
+redirect response. The handler must then emit a ``302`` redirecting to the
+validated target, ignoring the request path.
 """
 
 from types import SimpleNamespace
@@ -76,7 +77,11 @@ def test_validate_url_accepts_absolute_http_urls(url):
         "/relative/path",
         "//example.com/no-scheme",
         "https://",
+        "https://@",
         "http:///path",
+        "https://example.com/\r\nX-Injected: yes",
+        "https://example.com/\tbad-path",
+        "https://example.com/\x7f",
         "",
     ],
 )

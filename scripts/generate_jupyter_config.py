@@ -20,6 +20,19 @@ from urllib.parse import urlparse
 ICONS_DIR = Path("/opt/neurodesk/icons")
 
 
+def valid_http_url(url: object) -> bool:
+    """Return whether *url* is safe to place in an HTTP Location header."""
+    if not isinstance(url, str) or any(
+        ord(character) < 0x20 or ord(character) == 0x7F for character in url
+    ):
+        return False
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+    except ValueError:
+        return False
+
+
 def download_icon(url: str, name: str) -> str:
     """
     Download an icon from a URL and save it locally.
@@ -74,7 +87,7 @@ def generate_server_proxy_entries(webapps: dict[str, Any]) -> str:
         direct_url = config.get('direct_url')
 
         if direct_url:
-            if not direct_url.startswith(('http://', 'https://')):
+            if not valid_http_url(direct_url):
                 raise ValueError(f"direct_url for {name} must be an HTTP(S) URL")
 
             entry = {
