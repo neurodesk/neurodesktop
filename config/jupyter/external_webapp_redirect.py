@@ -38,8 +38,18 @@ def parse_args():
 
 
 def validate_url(url):
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    # BaseHTTPRequestHandler serializes header values verbatim with strict
+    # latin-1 encoding. Restrict targets to printable ASCII so a configured
+    # URL cannot split the Location header or fail header serialization.
+    if any(ord(character) < 0x20 or ord(character) >= 0x7F for character in url):
+        raise SystemExit(f"Invalid redirect URL: {url}")
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port
+        valid = parsed.scheme in {"http", "https"} and bool(parsed.hostname)
+    except ValueError:
+        valid = False
+    if not valid:
         raise SystemExit(f"Invalid redirect URL: {url}")
 
 

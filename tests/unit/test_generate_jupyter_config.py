@@ -228,6 +228,27 @@ def test_rendered_config_preserves_webapp_metadata(tmp_path, external, text):
     assert entry["new_browser_tab"] is True
 
 
+@pytest.mark.parametrize(
+    "direct_url",
+    [
+        "javascript:alert(1)",
+        "https://",
+        "https://@",
+        "https://example.org/\r\nX-Injected: yes",
+        "https://example.org/\tbad-path",
+        "https://example.org/\x7f",
+        "HTTPS://example.org/\u2603",
+        "https://example.org/\u2603",
+        "https://example.org/item-\u00e9",
+        "https://example.org:bad/",
+        "https://example.org:99999/",
+    ],
+)
+def test_rendered_config_rejects_invalid_direct_urls(tmp_path, direct_url):
+    with pytest.raises(ValueError, match="must be an HTTP\\(S\\) URL"):
+        _render_real_config(tmp_path, {"research": {"direct_url": direct_url}})
+
+
 @pytest.mark.parametrize("external", [False, True], ids=["local", "external"])
 @pytest.mark.parametrize("name", ["researcher's-tool", r"research\tool"], ids=["apostrophe", "backslash"])
 def test_rendered_config_preserves_webapp_names(tmp_path, external, name):
