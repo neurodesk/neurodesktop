@@ -717,7 +717,7 @@ RUN retry conda install --solver=libmamba -c conda-forge nb_conda_kernels \
 ARG BUST_CACHE_PIP=6
 ARG PIP_VERSION="26.2.2"
 ARG CERTIFI_VERSION="2026.10.23"
-ARG UV_VERSION="0.13.8"
+ARG UV_VERSION="0.13.13"
 ARG JUPYTER_AI_VERSION="3.2.0"
 ARG JUPYTER_COLLABORATION_VERSION="4.4.2"
 ARG JUPYTER_COLLABORATION_REF="3bf11cb7b271b554998105a11e6c9b8c3e376615"
@@ -754,7 +754,7 @@ RUN --mount=type=bind,source=config/jupyter/patch_ipyniivue.py,target=/tmp/patch
     niwrap \
     nbdev \
     nf-core \
-    pydra==1.0a12 \
+    pydra==1.0a13 \
     nipoppy \
     matplotlib \
     datalad-container \
@@ -777,7 +777,7 @@ RUN --mount=type=bind,source=config/jupyter/patch_ipyniivue.py,target=/tmp/patch
     jupyter-ai-acp-client==0.3.4 \
     jupyter-ai-chat-commands==0.0.4 \
     jupyter-ai-persona-manager==0.2.3 \
-    jupyter-ai-router==0.1.1 \
+    jupyter-ai-router==0.1.2 \
     jupyter-ai-tools==0.7.0 \
     # 0.3.2 still ships the issue #271 bug; the anchored build-time patch
     # below verifies its seams against every bump and fails loudly on a fix.
