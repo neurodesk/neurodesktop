@@ -23,11 +23,12 @@ ICONS_DIR = Path("/opt/neurodesk/icons")
 def valid_http_url(url: object) -> bool:
     """Return whether *url* is safe to place in an HTTP Location header."""
     if not isinstance(url, str) or any(
-        ord(character) < 0x20 or ord(character) == 0x7F for character in url
+        ord(character) < 0x20 or ord(character) >= 0x7F for character in url
     ):
         return False
     try:
         parsed = urlparse(url)
+        _ = parsed.port
         return parsed.scheme in {"http", "https"} and bool(parsed.hostname)
     except ValueError:
         return False

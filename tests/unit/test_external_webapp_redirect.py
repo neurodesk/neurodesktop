@@ -6,13 +6,15 @@
 binds a tiny redirect server that answers ``GET``/``HEAD`` on a proxied path.
 
 The security-relevant behavior is ``validate_url``: it must reject any scheme
-that is not ``http``/``https``, any URL with no host, and raw control characters
-that could split the ``Location`` header. A misconfigured or maliciously
-crafted ``direct_url`` therefore cannot turn the fallback into an unsafe
-redirect response. The handler must then emit a ``302`` redirecting to the
-validated target, ignoring the request path.
+that is not ``http``/``https``, any URL with no host or an invalid port, raw
+control characters that could split the ``Location`` header, and non-ASCII
+characters that ``BaseHTTPRequestHandler.send_header`` cannot serialize safely.
+A misconfigured or maliciously crafted ``direct_url`` therefore cannot turn the
+fallback into an unsafe or broken redirect response. The handler must then emit
+a ``302`` redirecting to the validated target, ignoring the request path.
 """
 
+import io
 from types import SimpleNamespace
 
 import pytest
@@ -59,6 +61,7 @@ def _make_handler(module):
     [
         "https://calmar.neurodesk.org/",
         "http://localhost:8080/path?q=1",
+        "HTTPS://example.org/path",
     ],
 )
 def test_validate_url_accepts_absolute_http_urls(url):
@@ -82,6 +85,11 @@ def test_validate_url_accepts_absolute_http_urls(url):
         "https://example.com/\r\nX-Injected: yes",
         "https://example.com/\tbad-path",
         "https://example.com/\x7f",
+        "HTTPS://example.org/\u2603",
+        "https://example.org/\u2603",
+        "https://example.org/caf\u00e9",
+        "https://example.org:bad/",
+        "https://example.org:99999/",
         "",
     ],
 )
@@ -171,3 +179,29 @@ def test_redirect_uses_whitelisted_target_not_request_path():
 
     locations = [v for (n, v) in handler.headers if n == "Location"]
     assert locations == ["https://calmar.neurodesk.org/"]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://calmar.neurodesk.org/?x=1",
+        "HTTPS://example.org/path",
+    ],
+)
+def test_redirect_serializes_validated_location_header(target):
+    """Exercise BaseHTTPRequestHandler's real strict latin-1 header encoding."""
+    module = _load_redirect_module()
+    module.validate_url(target)
+
+    handler = object.__new__(module.RedirectHandler)
+    handler.request_version = "HTTP/1.1"
+    handler.requestline = "GET / HTTP/1.1"
+    handler.command = "GET"
+    handler.wfile = io.BytesIO()
+    handler.target_url = target
+
+    handler.do_GET()
+
+    raw_response = handler.wfile.getvalue()
+    assert raw_response.startswith(b"HTTP/1.0 302 Found\r\n")
+    assert f"\r\nLocation: {target}\r\n".encode("ascii") in raw_response

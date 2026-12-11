@@ -47,9 +47,10 @@ include backend output, so they are also created mode `0600`; each append
 repairs an older permissive mode and refuses links or non-regular files at the
 predictable `/tmp/{name}_wrapper.log` path. Entries with
 `direct_url` open the hosted application directly from the Neurodesk launcher.
-Direct URLs must be absolute HTTP(S) URLs without raw control characters.
-Config generation rejects invalid targets, and the fallback
-redirect server repeats that validation before writing a `Location` header.
+Direct URLs must be printable-ASCII absolute HTTP(S) URLs (no raw control or
+non-ASCII characters). Config generation rejects invalid targets, and the
+fallback redirect server repeats that validation before writing a `Location`
+header.
 Launcher tile icons for retained container-backed entries are downloaded from
 the URLs in neurocommand's catalog during Jupyter config generation. The local
 catalog entry uses the installed Neurodesk brain icon. The custom Neurodesk

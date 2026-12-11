@@ -237,6 +237,11 @@ def test_rendered_config_preserves_webapp_metadata(tmp_path, external, text):
         "https://example.org/\r\nX-Injected: yes",
         "https://example.org/\tbad-path",
         "https://example.org/\x7f",
+        "HTTPS://example.org/\u2603",
+        "https://example.org/\u2603",
+        "https://example.org/caf\u00e9",
+        "https://example.org:bad/",
+        "https://example.org:99999/",
     ],
 )
 def test_rendered_config_rejects_invalid_direct_urls(tmp_path, direct_url):
