@@ -11,7 +11,6 @@ last-reviewed: "2026-10-14"
 The standard image includes native Xorg, systemd and the Glass clipboard/resize
 helpers. Docker/Podman/HPC startup remains the default. `NEURODESKTOP_RUNTIME=glass`
 selects VM-specific initialization; it does **not** boot a VM or select a hypervisor.
-GPU acceleration is not part of this initial integration.
 
 ## CC deployment
 
@@ -59,6 +58,26 @@ requests preserve the original text.
 Clipboard conversions use direct X11 properties and reject text that exceeds
 the X server's request capacity. Incremental (`INCR`) selection transfers are
 outside this experimental implementation.
+
+## VirGL for nested applications
+
+When the VM negotiates the virtio-gpu VirGL feature, Glass starts an
+unprivileged `virgl_test_server` on the corresponding render node. The bridge
+runs with the desktop service and listens in a private runtime directory. A
+software-only VM skips the bridge.
+
+When the bridge socket is ready, the Apptainer and Singularity launchers
+supply it and the Mesa client settings to `exec`, `run`, and `shell`
+commands. These settings apply to the individual invocation, including
+launches with `--cleanenv` or a custom temporary directory. Application
+compatibility depends on the graphics libraries in the image. Selecting
+software mode in NeurodeskAppX uses the image's normal graphics settings.
+The empty `/etc/neurodesktop/gpu-containers.tsv` file satisfies a startup
+check in older NeurodeskAppX binaries.
+
+VirGL acceptance requires a known release launched through its usual
+Neurodesk entry point. Check the renderer from within that application and
+verify actual rendering with a dataset on each supported architecture.
 
 ## Jupyter and security
 
