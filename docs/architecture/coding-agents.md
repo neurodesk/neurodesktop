@@ -4,7 +4,7 @@ description: Claude Code and Codex installation, the OpenCode terminal wrapper,
   and OpenCode session pruning
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-11-01"
+last-reviewed: "2026-12-08"
 ---
 
 # Coding agents
@@ -117,7 +117,10 @@ interactively prompts for `NEURODESK_API_KEY` and persists it to `~/.bashrc`,
 rewrites `~/.config/opencode/opencode.json`, optionally sets up the Brain
 Researcher MCP token, and mirrors provider settings into Notebook
 Intelligence via [nbi_setup.sh](../../config/agents/nbi_setup.sh) before
-exec-ing the real binary as a TUI. Its Lightcone reproduction skills and the
+exec-ing the real binary as a TUI. Before writing either credential, the
+wrapper makes `.bashrc` owner-only; a permissive file from an earlier image is
+tightened on the next credential update while unrelated shell settings remain
+intact. Its Lightcone reproduction skills and the
 native adapter for their ASTRA hooks are described in
 [ASTRA integration](astra.md#lightcone-agent-skills).
 

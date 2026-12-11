@@ -1702,9 +1702,18 @@ def test_codex_update_installs_into_home_prefix(tmp_path):
     assert result.stdout.rstrip().endswith(":update")
 
 
-def test_opencode_brain_researcher_mcp_setup_accept(tmp_path):
+@pytest.mark.parametrize(
+    "existing_bashrc",
+    [False, True],
+    ids=["new-file", "permissive-existing-file"],
+)
+def test_opencode_brain_researcher_mcp_setup_accept(tmp_path, existing_bashrc):
     """Verify the OpenCode wrapper prompts for and persists a Brain Researcher MCP token."""
     test_wrapper, home_dir, env = make_opencode_litellm_wrapper(tmp_path)
+    bashrc_path = home_dir / ".bashrc"
+    if existing_bashrc:
+        bashrc_path.write_text("export USER_SETTING=keep-me\n", encoding="utf-8")
+        bashrc_path.chmod(0o644)
 
     returncode, output = run_pty_command(
         [str(test_wrapper)],
@@ -1727,7 +1736,10 @@ def test_opencode_brain_researcher_mcp_setup_accept(tmp_path):
     assert "Brain Researcher MCP token received (input hidden)." in output
     assert "Saved BR_MCP_TOKEN" in output
 
-    bashrc = (home_dir / ".bashrc").read_text(encoding="utf-8")
+    bashrc = bashrc_path.read_text(encoding="utf-8")
+    assert bashrc_path.stat().st_mode & 0o777 == 0o600
+    if existing_bashrc:
+        assert "USER_SETTING=keep-me" in bashrc
     assert "BR_MCP_TOKEN='br-mcp-test-token'" in bashrc
     assert "BR_MCP_DECLINED" not in bashrc
 

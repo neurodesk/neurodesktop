@@ -504,6 +504,18 @@ write_bashrc_from_temp() {
     local bashrc_file="$1"
     local tmp_bashrc="$2"
 
+    # This writer also records non-sensitive setup state, so tighten the shell
+    # file only when its replacement actually contains a credential managed by
+    # this wrapper. Set the destination mode before copying: chmod-after-copy
+    # would briefly expose a new key through an existing permissive .bashrc and
+    # would leave it exposed if chmod failed.
+    if grep -qE '^[[:space:]]*export[[:space:]]+(NEURODESK_API_KEY|BR_MCP_TOKEN)=' "${tmp_bashrc}"; then
+        if ! chmod 600 "${bashrc_file}"; then
+            rm -f "${tmp_bashrc}"
+            return 1
+        fi
+    fi
+
     if cp "${tmp_bashrc}" "${bashrc_file}"; then
         rm -f "${tmp_bashrc}"
         return 0
