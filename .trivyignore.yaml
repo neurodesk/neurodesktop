@@ -8,7 +8,7 @@
 # package that CVMFS pulls in through uuid-dev. On 2026-11-19, and again on
 # 2026-11-21 after Ubuntu published headers 7.0.0-44.44, the Ubuntu CVE tracker
 # listed the first three as "needed" for linux in Ubuntu 26.04. Scans from
-# 2026-11-24 through 2026-12-09 reported the remaining findings against
+# 2026-11-24 through 2026-12-11 reported the remaining findings against
 # 7.0.0-44.44, with no fix published yet for that installed header version.
 # Remove each entry once a rebuild installs fixed headers. Every exception
 # applies only to the listed package versions.
@@ -339,3 +339,19 @@ vulnerabilities:
       Denial of service via improper RX state management in the kernel stmmac
       network driver. linux-libc-dev only installs kernel headers; containers
       run the host kernel, so the image ships none of the affected driver code.
+  - id: CVE-2026-139281
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Firewall bypass via IPv6 fragment header offset truncation in the kernel.
+      linux-libc-dev only installs kernel headers; containers run the host
+      kernel, so the image ships none of the affected networking code.
+  - id: CVE-2026-143490
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Denial of service via missing batch size validation in the kernel vhost
+      subsystem. linux-libc-dev only installs kernel headers; containers run the
+      host kernel, so the image ships none of the affected virtualization code.
