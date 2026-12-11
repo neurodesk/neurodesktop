@@ -87,7 +87,7 @@ def test_validate_url_accepts_absolute_http_urls(url):
         "https://example.com/\x7f",
         "HTTPS://example.org/\u2603",
         "https://example.org/\u2603",
-        "https://example.org/caf\u00e9",
+        "https://example.org/item-\u00e9",
         "https://example.org:bad/",
         "https://example.org:99999/",
         "",

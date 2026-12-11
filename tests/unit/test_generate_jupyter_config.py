@@ -239,7 +239,7 @@ def test_rendered_config_preserves_webapp_metadata(tmp_path, external, text):
         "https://example.org/\x7f",
         "HTTPS://example.org/\u2603",
         "https://example.org/\u2603",
-        "https://example.org/caf\u00e9",
+        "https://example.org/item-\u00e9",
         "https://example.org:bad/",
         "https://example.org:99999/",
     ],
