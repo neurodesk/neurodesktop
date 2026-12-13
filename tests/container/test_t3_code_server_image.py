@@ -25,7 +25,7 @@ T3_HOME = Path("/opt/t3-code")
 
 
 def test_t3_code_runtime_and_native_terminal_support_are_installed():
-    assert subprocess.check_output(["t3", "--version"], text=True).strip() == "t3 v0.1.5"
+    assert subprocess.check_output(["t3", "--version"], text=True).strip() == "t3 v0.1.16"
     assert Path(shutil.which("t3")).resolve() == T3_HOME / "t3"
     major, minor, *_ = map(int, subprocess.check_output(["node", "--version"], text=True).strip()[1:].split("."))
     assert (major, minor) >= (24, 10)
@@ -65,6 +65,22 @@ def test_t3_code_image_ships_the_release_build_without_per_user_downloads():
     assert os.access("/opt/neurodesktop/t3-provider-bin/codex", os.X_OK)
     assert os.access("/opt/neurodesktop/t3-provider-bin/claude", os.X_OK)
     assert os.access("/opt/neurodesktop/t3-provider-bin/opencode", os.X_OK)
+
+
+@pytest.mark.parametrize("bundle", ["main", "preload-helper", "diffRendering"])
+def test_installed_t3_client_supports_the_jupyterhub_base_path(bundle):
+    from neurodesk_t3_code.web import rewrite_client
+
+    asset, = (T3_HOME / "client/assets").glob(f"{bundle}-*.js")
+    body = asset.read_bytes()
+    prefix = "/user/test/neurodesk-t3/"
+    result = rewrite_client(body, "application/javascript", f"/assets/{asset.name}", prefix)
+    expected = {
+        "main": f'basepath:"{prefix[:-1]}"',
+        "preload-helper": f'return"{prefix}"+e',
+        "diffRendering": "window.__neurodeskT3Target(new URL(t,e).toString()).url",
+    }
+    assert expected[bundle].encode() in result
 
 
 @pytest.mark.parametrize("previous_default", ["fresh", "legacy", "instance"])
@@ -108,10 +124,13 @@ def test_real_t3_server_starts_on_loopback_with_private_state(tmp_path, previous
         base_dir=tmp_path / ".t3", provider_bin=Path("/opt/neurodesktop/t3-provider-bin")
     ))
     settings = json.loads(settings_path.read_text())
-    assert settings["enableProviderUpdateChecks"] is False
+    assert "enableProviderUpdateChecks" not in settings
     seeded = settings["providerInstances"]
     assert seeded["codex"] == {
         "driver": "codex", "config": {**codex_binary, "setupMode": "existing"}}
+    assert seeded["antigravity"] == {"driver": "antigravity", "enabled": True, "config": {}}
+    assert seeded["claudeAgent"] == {
+        "driver": "claudeAgent", "config": {"binaryPath": "/opt/neurodesktop/t3-provider-bin/claude"}}
     assert seeded["opencode"] == {
         "driver": "opencode", "enabled": True,
         "config": {"binaryPath": "/opt/neurodesktop/t3-provider-bin/opencode"}}
@@ -170,6 +189,9 @@ def test_real_t3_server_starts_on_loopback_with_private_state(tmp_path, previous
         # interactive Codex wrapper ahead of the quiet provider directory.
         # A listening port alone misses protocol-breaking wrapper banners.
         cache = tmp_path / ".t3/caches/codex.json"
+        image_codex_version = subprocess.check_output(
+            ["/usr/bin/codex", "--version"], env=environment, text=True, timeout=20,
+        ).strip().removeprefix("codex-cli ")
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             assert process.poll() is None, "T3 exited before its provider probe completed"
@@ -177,12 +199,13 @@ def test_real_t3_server_starts_on_loopback_with_private_state(tmp_path, previous
                 snapshot = json.loads(cache.read_text())
                 if snapshot.get("version") or snapshot.get("status") == "error":
                     assert snapshot["installed"] is True, snapshot.get("message")
-                    assert snapshot["version"] is not None, snapshot.get("message")
+                    assert snapshot["version"] == image_codex_version, snapshot.get("message")
                     # The temporary home has no saved login. T3 marks that as
                     # an error after a successful app-server initialization.
                     if snapshot["status"] == "error":
                         assert snapshot["message"] == (
-                            "Codex CLI is not authenticated. Run `codex login` and try again."
+                            "Codex CLI is not signed in. Sign in from Codex's provider settings, "
+                            "or run `codex login`."
                         ), snapshot
                     assert "decode-wire-message" not in (snapshot.get("message") or "")
                     assert "decode-payload" not in (snapshot.get("message") or ""), snapshot
@@ -208,7 +231,8 @@ def test_real_t3_server_starts_on_loopback_with_private_state(tmp_path, previous
                     assert snapshot["installed"] is True
                     assert snapshot["version"] == image_claude_version, snapshot
                     assert snapshot["status"] == "ready" or snapshot["message"] == (
-                        "Claude Code is not authenticated. Run `claude auth login` and try again."
+                        "Claude Code is not signed in. Sign in to Claude Code in this provider's "
+                        "settings, or run `claude auth login`, then try again."
                     ), snapshot
                     break
             time.sleep(0.1)
@@ -234,6 +258,19 @@ def test_real_t3_server_starts_on_loopback_with_private_state(tmp_path, previous
             time.sleep(0.1)
         else:
             raise AssertionError("T3 did not report OpenCode provider status within 30 seconds")
+
+        antigravity = tmp_path / ".t3/caches/antigravity.json"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if antigravity.exists():
+                snapshot = json.loads(antigravity.read_text())
+                if snapshot.get("setup", {}).get("canInstall"):
+                    assert snapshot["enabled"] is True
+                    assert snapshot["setup"]["canAuthenticate"] is True
+                    break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("T3 did not offer Antigravity installation in a fresh home")
     finally:
         os.killpg(process.pid, signal.SIGTERM)
         try:

@@ -4,7 +4,7 @@ description: T3 Code in JupyterLab, server lifecycle, provider paths, persistent
   state, and desktop connection procedures
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-03"
+last-reviewed: "2026-12-13"
 ---
 
 # T3 Code remote access
@@ -59,8 +59,11 @@ WebSockets to its supervised process. It strips Jupyter credentials before
 forwarding requests and scopes T3 session cookies to that route. The pinned
 T3 client assumes root-relative URLs, so the proxy adapts its router, asset
 loader and file URLs, with a transport adapter running only inside the T3
-frame. Upstream anchor changes fail explicitly. Adapted assets are not cached
-as immutable files. Desktop access continues to use the unmodified client.
+frame. T3 blocks framing by default. For the adapted application shell the
+proxy changes the pinned frame policy to allow only the same origin. File
+previews, sign-in callbacks and unfamiliar policies retain their original
+restrictions. Upstream anchor changes fail explicitly. Adapted assets are
+not cached as immutable files. Desktop access uses the unmodified client.
 
 JupyterHub 6 applies XSRF checks to CORS-mode GET requests, including native
 JavaScript module imports. These imports cannot attach the fetch adapter's
@@ -361,24 +364,56 @@ that expires automatically.
 
 ## Providers
 
+### Codex turn startup
+
+If Codex is signed in but T3 reports that the provider could not start the
+turn, check the chat's permission selector. A managed account can allow
+workspace writes while rejecting **Full access**. Choose **Auto-accept edits**
+and retry the turn. This requests workspace write access and asks for approvals
+on request. The account's policy still applies.
+
+When setting up the bundled Codex provider or migrating earlier defaults,
+Neurodesktop seeds **Auto-accept edits** as T3's shared default for new chats
+if the profile has no explicit default. This affects new chats across providers.
+Existing chats retain their permission mode. User and project overrides take
+precedence.
+
+### Updating providers in SciGent
+
+Run `codex update` or `claude update` in a Neurodesktop terminal. Both commands
+install into the user's persistent home without sudo. Refresh the provider in
+**Settings → Providers** and start a new chat. Running processes keep their
+current version. The bundled T3 launchers use a home CLI only when it reports
+a newer stable version than the image copy. A failed or timed-out version
+probe, a prerelease, or an older version falls back to the image automatically.
+To undo an incompatible update, remove the user installation or set the
+provider's binary path to `/usr/bin/codex` or
+`/opt/jovyan_defaults/.local/bin/claude`.
+
+For Gemini, open **Settings → Providers → Antigravity**. Enable the provider
+if it was previously disabled. Install or update the runtime there, sign in
+with Google or configure a Gemini API key, and refresh models. T3 uses a
+compatible `agy` on the server's PATH when available. For
+a standalone user installation, run `agy update` in the terminal. Leave the
+binary path empty for automatic discovery and T3-managed installation.
+If a previous profile names the old ACP helper, clear that custom path
+before installing. T3 keeps provider credentials in the user's profile.
+A separate terminal login may use a different profile.
+
+Earlier images disabled provider update checks. Turn on **Settings →
+Maintenance → Provider update checks** to check for new versions and refresh
+model catalogs. The supervisor preserves this preference across restarts.
+
+### Provider defaults
+
 The supervisor prepares `userdata/settings.json` before startup with one JSON
-read and at most one atomic replacement. If both policies are already satisfied,
-it preserves the file bytes. Malformed JSON, invalid UTF-8, and a non-object root
-remain untouched. Malformed provider data skips only provider seeding; update
-notice suppression still applies to a valid settings object.
+read and at most one atomic replacement. It preserves the file bytes when no
+provider needs seeding. Malformed documents and provider data remain untouched.
 
-The supervisor sets `enableProviderUpdateChecks` to `false`, including
-for existing profiles, to suppress automatic provider update notices in the
-image-managed T3 environment. Upgrades are delivered through image releases.
-T3's desktop-app update controls are not rendered in its embedded web mode;
-this policy does not change a separately installed desktop app.
-
-Before startup, the supervisor seeds one provider instance per agent it owns,
-each naming the image's quiet launcher in `config.binaryPath`. T3 enables the
-Codex and Claude drivers by default and ships the Cursor, Grok, OpenCode, and
-Antigravity drivers disabled, so the OpenCode instance carries an explicit
-`enabled` flag. That flag belongs on the instance envelope, because T3 folds an
-in-config flag into the envelope on every load.
+Codex, Claude Code and OpenCode use quiet launchers set in `config.binaryPath`.
+Antigravity uses T3's own runtime discovery. T3 enables Codex and Claude by
+default. OpenCode and Antigravity ship disabled, so their instances carry
+`enabled: true` on the instance envelope.
 
 The bundled Codex instance uses `config.setupMode: "existing"` so T3 probes
 the installed CLI and reuses its login under the notebook user's home. The
@@ -404,7 +439,7 @@ CLI version.
 
 T3 discovers provider commands through
 [`config/agents/t3-provider-bin`](../../config/agents/t3-provider-bin/). These
-quiet launchers call the image-owned Codex, Claude, and OpenCode binaries
+quiet launchers call the selected Codex, Claude, and OpenCode binaries
 without the interactive Neurodesktop wrapper output. The Codex launcher still
 copies `/opt/AGENTS.md` into a project when `AGENTS.md` is absent. The OpenCode
 launcher exports `NEURODESK_API_KEY` from `~/.bashrc` when the environment
@@ -419,8 +454,8 @@ describes deadlines, custom configuration, offline behavior, and process-local
 configuration. Discovery runs only when starting a new OpenCode server or ACP
 process. A native model-transform plugin applies the observation separately
 after each project's settings resolve, including projects opened later in the
-same server. T3 0.1.5 drives OpenCode 2 through its own OpenCode 2 client: it
-supplies `OPENCODE_PASSWORD`, which the quiet launcher passes through.
+same server. T3 drives OpenCode 2 through its own client and supplies
+`OPENCODE_PASSWORD`, which the quiet launcher passes through.
 Existing chats keep their running server and selected model.
 
 T3 reloads the login-shell `PATH` at startup, which can put the interactive

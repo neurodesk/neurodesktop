@@ -11,6 +11,7 @@ import asyncio
 import json
 import signal
 import shlex
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,11 @@ def test_codex_executable_reports_the_installed_package_version():
 
     assert code == 0, diagnostics or output
     assert output == f"codex-cli {package['version']}", diagnostics
+    # A probe run as root at image build time used to leave this directory
+    # unwritable. Codex could print its version but app-server exited at startup.
+    profile = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    with tempfile.TemporaryFile(dir=profile):
+        pass
 
 
 @pytest.mark.parametrize("command,selector,image_cli,expected_argument", [

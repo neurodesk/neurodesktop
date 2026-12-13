@@ -77,23 +77,28 @@ def test_dockerfiles_verify_the_installed_codex_version(
     check = " && ".join(
         line.strip().removeprefix("&& ").removesuffix(" \\")
         for line in dockerfile.splitlines()
-        if "$(codex --version)" in line or 'test "$codex_installed_version"' in line
+        if "codex_installed_version=" in line or 'test "$codex_installed_version"' in line
     )
     binary = tmp_path / "codex"
     binary.write_text(
-        f"#!/bin/sh\nprintf '%s\\n' 'codex-cli {reported_version or version}'\n"
+        "#!/bin/sh\n"
+        'printf "%s" "${CODEX_HOME:-$HOME/.codex}" > "$PROBE_HOME"\n'
+        f"printf '%s\\n' 'codex-cli {reported_version or version}'\n"
         f"exit {exit_code}\n"
     )
     binary.chmod(0o755)
 
     result = subprocess.run(
         ["/bin/sh", "-c", check],
-        env={"PATH": str(tmp_path), "CODEX_CLI_VERSION": version},
+        env={"PATH": str(tmp_path), "CODEX_CLI_VERSION": version,
+             "HOME": "/home/jovyan", "PROBE_HOME": str(tmp_path / "probe-home")},
         capture_output=True,
         text=True,
     )
 
     assert (result.returncode == 0) is accepted, result.stderr
+    if dockerfile_path == "Dockerfile":
+        assert (tmp_path / "probe-home").read_text() == "/root/.codex"
 
 
 def test_codex_version_probe_keeps_stderr_diagnostics_separate(tmp_path):

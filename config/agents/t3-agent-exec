@@ -1,0 +1,31 @@
+#!/bin/sh
+# A persistent home may predate the app-server protocol that this T3 expects.
+# Keep the image version as a floor while allowing explicit per-user upgrades.
+set -eu
+agent=$1
+image=$2
+shift 2
+candidate=${HOME:+$HOME/.local/bin/$agent}
+
+release() {
+    output=$(timeout -k 1 5 "$1" --version </dev/null 2>/dev/null) || return 1
+    case "$agent:$output" in
+        "codex:codex-cli "*) output=${output#codex-cli } ;;
+        claude:*" (Claude Code)") output=${output% (Claude Code)} ;;
+        *) return 1 ;;
+    esac
+    case "$output" in *[!0-9.]*) return 1 ;; esac
+    printf '%s\n' "$output" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || return 1
+    printf '%s\n' "$output"
+}
+
+if [ -f "$candidate" ] && [ -x "$candidate" ] &&
+    [ ! "$candidate" -ef "$image" ] &&
+    [ ! "$candidate" -ef "/usr/local/sbin/$agent" ] &&
+    [ ! "$candidate" -ef "/opt/neurodesktop/$agent-exec" ] &&
+    [ ! "$candidate" -ef "/opt/neurodesktop/t3-provider-bin/$agent" ] &&
+    user_version=$(release "$candidate") && image_version=$(release "$image") &&
+    dpkg --compare-versions "$user_version" gt "$image_version"; then
+    exec "$candidate" "$@"
+fi
+exec "$image" "$@"

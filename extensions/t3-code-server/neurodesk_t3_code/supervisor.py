@@ -251,11 +251,12 @@ def server_command(policy: Policy) -> list[str]:
 class ProviderSeed:
     """A provider instance the image seeds into T3's settings.
 
-    The driver name doubles as the instance id and as the quiet launcher's
-    file name inside the image's provider directory.
+    The driver name doubles as the instance id. A missing launcher lets T3
+    install and update its own runtime in the user profile.
     """
 
     driver: str
+    launcher: str | None
     # T3 ships some drivers disabled, so their instances need an explicit flag.
     disabled_by_default: bool = False
     # Legacy ``providers.<driver>`` blobs that hold no user configuration.
@@ -268,7 +269,9 @@ class ProviderSeed:
     setup_mode: str | None = None
 
     def binary_config(self, provider_bin: Path) -> dict[str, str]:
-        return {"binaryPath": str(provider_bin / self.driver)}
+        return (
+            {"binaryPath": str(provider_bin / self.launcher)} if self.launcher else {}
+        )
 
     def instance(self, provider_bin: Path) -> dict[str, object]:
         config = self.binary_config(provider_bin)
@@ -322,16 +325,24 @@ class ProviderSeed:
         return legacy not in self.inert_legacy
 
 
+CODEX_SEED = ProviderSeed(
+    "codex", "codex", promotes_image_default=True, setup_mode="existing"
+)
 PROVIDER_SEEDS = (
-    ProviderSeed("codex", promotes_image_default=True, setup_mode="existing"),
+    CODEX_SEED,
+    ProviderSeed("claudeAgent", "claude"),
+    ProviderSeed("antigravity", None, disabled_by_default=True),
     ProviderSeed(
-        "opencode", disabled_by_default=True, inert_legacy=({}, {"enabled": False})
+        "opencode",
+        "opencode",
+        disabled_by_default=True,
+        inert_legacy=({}, {"enabled": False}),
     ),
 )
 
 
 def prepare_startup_settings(policy: Policy) -> None:
-    """Apply provider and update policies with at most one atomic replacement."""
+    """Seed absent providers without overriding user settings or update preferences."""
     directory = policy.base_dir / "userdata"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = directory / "settings.json"
@@ -344,7 +355,6 @@ def prepare_startup_settings(policy: Policy) -> None:
         return  # Let T3 report malformed user settings without replacing them.
     if not isinstance(settings, dict):
         return
-    changed = False
     instances = settings.get("providerInstances", {})
     providers = settings.get("providers", {})
     if (
@@ -358,13 +368,20 @@ def prepare_startup_settings(policy: Policy) -> None:
             if instance is not None:
                 seeded[seed.driver] = instance
         if seeded:
-            settings["providerInstances"] = {**instances, **seeded}
-            changed = True
-    if settings.get("enableProviderUpdateChecks") is not False:
-        settings["enableProviderUpdateChecks"] = False
-        changed = True
-    if changed:
-        _write_settings(directory, settings)
+            updated = {**instances, **seeded}
+            settings["providerInstances"] = updated
+            # Managed Codex accounts can reject T3's full-access turn even
+            # after a successful probe. Seed the shared new-chat default only
+            # during setup or migration, preserving later resets in T3.
+            codex = updated.get("codex", {})
+            if (
+                codex.get("driver") == "codex"
+                and codex.get("enabled", True)
+                and codex.get("config")
+                == CODEX_SEED.instance(policy.provider_bin)["config"]
+            ):
+                settings.setdefault("defaultRuntimeMode", "auto-accept-edits")
+            _write_settings(directory, settings)
 
 
 def _write_settings(directory: Path, settings: Mapping[str, object]) -> None:
@@ -398,9 +415,9 @@ def server_environment(policy: Policy, environ: Mapping[str, str]) -> dict[str, 
             "HOME": str(policy.home),
             "PATH": str(policy.provider_bin)
             + (os.pathsep + current_path if current_path else ""),
-            "CODEX_PATH": "/usr/bin/codex",
+            "CODEX_PATH": str(policy.provider_bin / "codex"),
             "T3CODE_CLOUDFLARED_PATH": "/usr/local/bin/cloudflared",
-            "CLAUDE_CODE_EXECUTABLE": "/opt/jovyan_defaults/.local/bin/claude",
+            "CLAUDE_CODE_EXECUTABLE": str(policy.provider_bin / "claude"),
             "T3CODE_HOME": str(policy.base_dir),
             "T3CODE_HOST": policy.host,
             "T3CODE_PORT": str(policy.port),
