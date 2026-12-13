@@ -4,7 +4,7 @@ description: Two-tier test suite, per-area focused test commands, container
   build/run modes, and the negative-test convention
 parent: index.md
 status: current
-last-reviewed: "2026-12-04"
+last-reviewed: "2026-12-13"
 ---
 
 # Testing
@@ -756,13 +756,24 @@ reporting readiness. A TCP listener alone is insufficient: T3 can accept an
 early request without answering it. The image probe retries short HTTP requests
 within a 20-second deadline and verifies the environment label.
 
-The real-server image test checks both startup settings policies for fresh
-profiles and exact legacy defaults, then waits for the Codex provider probe
-to report its CLI version. This exercises T3's login-shell PATH reload and catches
+The real-server image test starts T3 with a fresh profile, the legacy provider
+default, and the earlier bundled instance. In each case, the Codex provider
+must report the version returned by `/usr/bin/codex --version`.
+This exercises T3's login-shell PATH reload and catches
 interactive wrapper banners that corrupt the app-server JSON stream. An
 unauthenticated Codex account is acceptable; a protocol decoding error is not.
 
-The same test checks that the seeded OpenCode instance reports enabled, which
+The installed server must also offer Antigravity installation and sign-in
+without an explicit binary path. `tests/container/test_t3_codex.py` launches a
+real Codex turn through the authenticated T3 WebSocket using the server's
+new-chat permission mode and verifies a completed reply from a local Responses
+API fixture. To exercise a managed account's constraints offline, mount an
+`/etc/codex/requirements.toml` allowing only `on-request` and `untrusted`
+approvals and `workspace-write` and `read-only` sandboxes. Testing a real
+Gemini completion requires a Google login
+or a Gemini API key in the selected Antigravity profile.
+
+The same startup test checks that the seeded OpenCode instance reports enabled, which
 is the state T3 withholds from a driver it ships disabled. T3 probes OpenCode
 lazily, so that record can still be the unchecked placeholder; a separate image
 test covers the start contract instead. T3 reads a semantic version from
@@ -776,12 +787,12 @@ T3's driver speaks the OpenCode SDK rather than ACP.
 The checkout test drives the process supervisor with a real temporary child
 process. It also checks the pinned package, image cleanup, server extension,
 provider launchers, and direct Docker port settings. Startup settings preparation
-checks provider ownership and update notice suppression together.
+checks provider ownership and preserves the user’s update preference.
 `tests/unit/test_t3_startup_settings.py` covers one JSON read, at most one atomic
-replacement, unchanged bytes on a no-op, and independent update suppression
-when provider data is malformed. The image test starts the
-installed T3 server, loads its native PTY module, and verifies that the build
-removed foreign native payloads and the duplicate Claude binary.
+replacement and unchanged bytes on a no-op or malformed input. The image test
+starts the installed T3 server, loads its native PTY module, and verifies that the build
+removed foreign native payloads and the duplicate Claude binary. It also
+exercises the JupyterHub path adapter against the installed web bundles.
 
 After an image build, pair the matching T3 Code desktop release through port
 3773. Start a harmless provider thread, restart the container with the same

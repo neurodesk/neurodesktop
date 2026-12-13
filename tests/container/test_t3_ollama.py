@@ -147,6 +147,13 @@ def running_t3(home, ollama_host, *, inline=None):
             }
         )
     )
+    with running_t3_rpc(home, environment) as rpc:
+        yield rpc
+    assert config.read_bytes() == saved_config
+
+
+@contextmanager
+def running_t3_rpc(home, environment):
     port = free_port()
     origin = f"http://127.0.0.1:{port}"
     log = home / "t3.log"
@@ -175,7 +182,7 @@ def running_t3(home, ollama_host, *, inline=None):
     try:
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
-            assert process.poll() is None, log.read_text()[-2000:]
+            assert process.poll() is None, "T3 exited during startup"
             try:
                 with urllib.request.urlopen(
                     origin + "/.well-known/t3/environment", timeout=0.5
@@ -186,7 +193,7 @@ def running_t3(home, ollama_host, *, inline=None):
                 time.sleep(0.1)
         else:
             pytest.fail("T3 did not answer its environment endpoint")
-        assert descriptor["serverVersion"] == "0.1.5"
+        assert descriptor["serverVersion"] == "0.1.16"
         credential = subprocess.check_output(
             [
                 T3,
@@ -209,7 +216,6 @@ def running_t3(home, ollama_host, *, inline=None):
             timeout=90,
         )
         yield T3Rpc(connection)
-        assert config.read_bytes() == saved_config
     finally:
         if connection is not None:
             connection.close()
@@ -353,6 +359,10 @@ def complete_through_t3(rpc, home, model, expected, *, timeout=60):
     slugs = [item["slug"] for item in provider["models"]]
     assert model in slugs, provider
     assert "ollama/devstral-16k:latest" not in slugs, slugs
+    return run_turn(rpc, home, "opencode", model, expected, timeout=timeout)
+
+
+def run_turn(rpc, home, instance, model, expected, *, runtime_mode="full-access", timeout=60):
     project_id, thread_id = str(uuid.uuid4()), str(uuid.uuid4())
     rpc.call(
         "projects.mutate",
@@ -360,7 +370,7 @@ def complete_through_t3(rpc, home, model, expected, *, timeout=60):
             "type": "project.create",
             "commandId": str(uuid.uuid4()),
             "projectId": project_id,
-            "title": "Ollama acceptance",
+            "title": f"{instance} acceptance",
             "workspaceRoot": str(home),
         },
     )
@@ -370,10 +380,10 @@ def complete_through_t3(rpc, home, model, expected, *, timeout=60):
             "commandId": str(uuid.uuid4()),
             "threadId": thread_id,
             "projectId": project_id,
-            "title": "Ollama completion",
+            "title": f"{instance} completion",
             "generateTitle": False,
-            "modelSelection": {"instanceId": "opencode", "model": model},
-            "runtimeMode": "full-access",
+            "modelSelection": {"instanceId": instance, "model": model},
+            "runtimeMode": runtime_mode,
             "interactionMode": "default",
             "workspaceStrategy": {"type": "root"},
             "initialMessage": {
@@ -403,7 +413,7 @@ def complete_through_t3(rpc, home, model, expected, *, timeout=60):
         if '"status": "failed"' in serialized:
             pytest.fail(serialized[-6000:])
         time.sleep(0.2)
-    pytest.fail("T3 did not finish the Ollama turn: " + serialized[-6000:])
+    pytest.fail(f"T3 did not finish the {instance} turn: " + serialized[-6000:])
 
 
 def test_t3_first_use_discovers_and_completes_without_interactive_warmup(tmp_path):

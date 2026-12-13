@@ -4,7 +4,7 @@ description: Claude Code and Codex installation, the OpenCode terminal wrapper,
   and OpenCode session pruning
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-11-01"
+last-reviewed: "2026-12-13"
 ---
 
 # Coding agents
@@ -83,8 +83,8 @@ use the image binary without a download or a copy into the home.
 
 Background updates remain disabled. Users can run `claude update` explicitly.
 The updated executable takes effect on the next terminal or Jupyter AI Claude
-process. A home installation stays authoritative across image upgrades. Remove
-the native home installation to return to the version supplied by the image.
+process. Both prefer the home installation across image upgrades. Remove the
+native home installation to return to the version supplied by the image.
 
 The image seeds a user-level `~/.claude/settings.json` (from
 [`config/agents/claude_settings.json`](../../config/agents/claude_settings.json))
@@ -95,8 +95,12 @@ Neurodesktop tool allowlist on top.
 
 ## Codex CLI
 
-The image installs its tested Codex version at `/usr/bin/codex`. The terminal
-wrapper sets `NPM_CONFIG_PREFIX=~/.local` for `codex update`, so npm installs
+The image installs its tested Codex version at `/usr/bin/codex`. The root
+build probe uses a private `CODEX_HOME` because even `codex --version` creates
+state. The notebook user must be able to write `~/.codex` for the T3 app
+server to start.
+
+The terminal wrapper sets `NPM_CONFIG_PREFIX=~/.local` for `codex update`, so npm installs
 the new version into the persistent home without root access. The quiet
 `/opt/neurodesktop/codex-exec` selector prefers `~/.local/bin/codex` and uses
 `/usr/bin/codex` as its fallback. New terminal and Jupyter AI Codex processes
@@ -106,6 +110,14 @@ Codex defaults to `model_reasoning_effort = "high"` in its seeded
 `~/.codex/config.toml`. A user-installed version can move outside the version
 range tested with the image's pinned `codex-acp`; removing the home installation
 restores the tested image version.
+
+## T3 Code and Gemini
+
+[Updating providers in SciGent](t3-code.md#updating-providers-in-scigent)
+covers the T3 launchers for Codex and Claude Code, which accept newer stable
+home releases and retain the image version as a fallback. The same guide
+describes installing or updating Antigravity (`agy`) for Gemini. Each user
+can manage these CLIs without changing the shared image.
 
 ## OpenCode terminal wrapper
 

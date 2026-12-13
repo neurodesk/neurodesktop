@@ -258,7 +258,8 @@ def test_server_command_and_environment_use_protocol_safe_provider_binaries(tmp_
         str(tmp_path),
     ]
     assert environment["PATH"].split(os.pathsep)[0] == str(provider_bin)
-    assert environment["CODEX_PATH"] == "/usr/bin/codex"
+    assert environment["CODEX_PATH"] == str(provider_bin / "codex")
+    assert environment["CLAUDE_CODE_EXECUTABLE"] == str(provider_bin / "claude")
     assert environment["T3CODE_CLOUDFLARED_PATH"] == "/usr/local/bin/cloudflared"
     assert environment["T3CODE_LOG_LEVEL"] == "Warn"
     assert environment["T3CODE_TRACE_MIN_LEVEL"] == "Warn"
@@ -368,7 +369,7 @@ def test_extension_package_and_image_install_contract():
         "# Expose the installed agent families"
     )[0]
 
-    assert 'ARG T3_CODE_VERSION="0.1.5"' in dockerfile
+    assert 'ARG T3_CODE_VERSION="0.1.16"' in dockerfile
     # The npm `t3` package only downloads this archive per user at first run,
     # so the image installs the checksum-pinned release archive itself.
     assert re.search(r'ARG T3_CODE_AMD64_SHA256="[0-9a-f]{64}"', dockerfile)
@@ -437,7 +438,7 @@ def test_login_path_codex_wrapper_keeps_t3_app_server_stdout_clean(tmp_path):
 
 
 def test_t3_codex_provider_starts_from_a_read_only_directory(tmp_path):
-    """T3 0.1.5 probes Codex from the server's working directory."""
+    """T3 probes Codex from the server's working directory."""
     import subprocess
 
     guidance = tmp_path / "AGENTS.md"
@@ -449,11 +450,15 @@ def test_t3_codex_provider_starts_from_a_read_only_directory(tmp_path):
         "print(json.dumps({'argv': sys.argv[1:]}))\n"
     )
     quiet.chmod(0o755)
+    selector = tmp_path / "selector"
+    selector.write_text(repo_path("config/agents/t3-agent-exec").read_text())
+    selector.chmod(0o755)
     wrapper = tmp_path / "codex"
     wrapper.write_text(
         repo_path("config/agents/t3-provider-bin/codex").read_text()
         .replace("/opt/neurodesktop/agent_shell_setup.sh", str(tmp_path / "absent.sh"))
         .replace("/opt/AGENTS.md", str(guidance))
+        .replace("/opt/neurodesktop/t3-agent-exec", str(selector))
         .replace("/usr/bin/codex", str(quiet))
     )
     wrapper.chmod(0o755)
@@ -464,7 +469,7 @@ def test_t3_codex_provider_starts_from_a_read_only_directory(tmp_path):
         pytest.skip("directory permissions are not enforced for this user")
     try:
         result = subprocess.run(
-            [str(wrapper), "app-server"], cwd=read_only,
+            [str(wrapper), "app-server"], cwd=read_only, env={**os.environ, "HOME": str(tmp_path)},
             capture_output=True, text=True, timeout=10,
         )
     finally:
@@ -571,8 +576,12 @@ def test_opencode_is_seeded_enabled_because_t3_ships_that_driver_off(tmp_path):
     prepare_startup_settings(policy)
     path = tmp_path / "userdata/settings.json"
     settings = json.loads(path.read_text())
-    assert settings["enableProviderUpdateChecks"] is False
+    assert "enableProviderUpdateChecks" not in settings
     instances = settings["providerInstances"]
+    assert instances["antigravity"] == {"driver": "antigravity", "enabled": True, "config": {}}
+    assert instances["claudeAgent"] == {
+        "driver": "claudeAgent", "config": {"binaryPath": str(policy.provider_bin / "claude")},
+    }
     assert instances["opencode"] == {
         "driver": "opencode",
         "enabled": True,
@@ -631,6 +640,9 @@ def test_opencode_seed_leaves_a_configured_opencode_alone(tmp_path, existing):
     assert settings.get("providers", {}) == existing.get("providers", {})
     assert settings["providerInstances"] == {
         **existing.get("providerInstances", {}),
+        "antigravity": {"driver": "antigravity", "enabled": True, "config": {}},
+        "claudeAgent": {"driver": "claudeAgent",
+                        "config": {"binaryPath": str(policy.provider_bin / "claude")}},
         "codex": {"driver": "codex",
                   "config": {"binaryPath": str(policy.provider_bin / "codex"), "setupMode": "existing"}},
     }
@@ -657,6 +669,9 @@ def test_provider_seed_preserves_user_configuration(tmp_path, existing):
     assert settings.get("providers", {}) == existing.get("providers", {})
     assert settings["providerInstances"] == {
         **existing.get("providerInstances", {}),
+        "antigravity": {"driver": "antigravity", "enabled": True, "config": {}},
+        "claudeAgent": {"driver": "claudeAgent",
+                        "config": {"binaryPath": str(policy.provider_bin / "claude")}},
         "opencode": {"driver": "opencode", "enabled": True,
                      "config": {"binaryPath": str(policy.provider_bin / "opencode")}},
     }
@@ -695,7 +710,8 @@ def test_provider_seed_promotes_only_exact_previous_default(tmp_path):
     path.write_text(json.dumps(settings))
     prepare_startup_settings(policy)
     actual = json.loads(path.read_text())
-    assert actual == {**settings, "enableProviderUpdateChecks": False, "providerInstances": {
+    assert actual == {**settings, "defaultRuntimeMode": "auto-accept-edits", "providerInstances": {
+        "antigravity": {"driver": "antigravity", "enabled": True, "config": {}},
         "claudeAgent": other, "codex": {"driver": "codex", "config": {**default, "setupMode": "existing"}},
         "opencode": opencode}}
     assert path.stat().st_mode & 0o077 == 0
@@ -706,6 +722,7 @@ def test_provider_seed_promotes_only_exact_previous_default(tmp_path):
     settings["enableProviderUpdateChecks"] = False
     settings["providers"]["codex"]["enabled"] = False
     settings["providerInstances"]["opencode"] = opencode
+    settings["providerInstances"]["antigravity"] = actual["providerInstances"]["antigravity"]
     path.write_text(json.dumps(settings))
     before = path.read_bytes()
     prepare_startup_settings(policy)
@@ -714,42 +731,23 @@ def test_provider_seed_promotes_only_exact_previous_default(tmp_path):
 
 @pytest.mark.parametrize("original", [{}, {"enableProviderUpdateChecks": True},
                                      {"enableProviderUpdateChecks": False}])
-def test_update_notices_disabled_without_changing_provider_settings(tmp_path, original):
+def test_user_update_preference_is_preserved_alongside_custom_providers(tmp_path, original):
     from neurodesk_t3_code.supervisor import prepare_startup_settings
     policy = SimpleNamespace(base_dir=tmp_path, provider_bin=tmp_path / "providers")
     path = tmp_path / "userdata/settings.json"
     path.parent.mkdir()
     original = {**original, "providerInstances": {
         "custom": {"driver": "codex", "enabled": False},
+        "google": {"driver": "antigravity", "enabled": False},
+        "work": {"driver": "claudeAgent", "config": {"binaryPath": "/custom/claude"}},
         "custom-opencode": {"driver": "opencode", "config": {"binaryPath": "/custom/opencode"}},
     }}
     path.write_text(json.dumps(original))
     prepare_startup_settings(policy)
-    assert json.loads(path.read_text()) == {**original, "enableProviderUpdateChecks": False}
+    assert json.loads(path.read_text()) == original
     before = path.read_bytes()
     prepare_startup_settings(policy)
     assert path.read_bytes() == before
-
-
-def test_update_notice_policy_preserves_malformed_settings(tmp_path):
-    from neurodesk_t3_code.supervisor import prepare_startup_settings
-    policy = SimpleNamespace(base_dir=tmp_path, provider_bin=tmp_path / "providers")
-    prepare_startup_settings(policy)
-    path = tmp_path / "userdata/settings.json"
-    assert json.loads(path.read_text()) == {
-        "enableProviderUpdateChecks": False,
-        "providerInstances": {
-            "codex": {"driver": "codex",
-                      "config": {"binaryPath": str(policy.provider_bin / "codex"), "setupMode": "existing"}},
-            "opencode": {"driver": "opencode", "enabled": True,
-                         "config": {"binaryPath": str(policy.provider_bin / "opencode")}},
-        },
-    }
-    assert path.stat().st_mode & 0o077 == 0
-    for content in ("{invalid", "[]"):
-        path.write_text(content)
-        prepare_startup_settings(policy)
-        assert path.read_text() == content
 
 
 def test_readiness_waits_for_http_after_tcp_listener_opens(tmp_path):

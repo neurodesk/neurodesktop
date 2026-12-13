@@ -104,6 +104,8 @@
   protection, expired authorization, and delayed relay routing. T3 provider tests
   must exercise the initialization probe with the image-owned provider path
   for both fresh modern defaults and migration of the exact legacy default.
+  Exercise a complete Codex turn with the default permissions served by T3.
+  Preserve explicit permission choices and provider update preferences.
 
 - Seeded T3 provider instances must keep the user's own instances and configured
   `providers.<driver>` entries intact, and must carry an explicit envelope

@@ -1079,10 +1079,13 @@ RUN echo "Installing neurocommand ref ${NEUROCOMMAND_REF}" \
 # drives this install via CODEX_PATH. Validate CLI upgrades with the actual T3
 # and ACP initialization probes; the adapter layer also enforces its declared
 # Codex dependency range.
-ARG CODEX_CLI_VERSION="0.172.0"
+ARG CODEX_CLI_VERSION="0.177.4"
 ARG CLAUDE_CODE_VERSION="2.1.316"
-RUN npm_config_cache=/tmp/npm-root-cache npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
-    && codex_installed_version="$(codex --version)" \
+# Even --version creates .codex/tmp. Keep the root build probe out of the
+# notebook user's profile so app-server can create its private state.
+RUN --mount=type=tmpfs,target=/root/.codex \
+    npm_config_cache=/tmp/npm-root-cache npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
+    && codex_installed_version="$(CODEX_HOME=/root/.codex codex --version)" \
     && test "$codex_installed_version" = "codex-cli ${CODEX_CLI_VERSION}" \
     && find "$(npm root -g)/@openai" -type f \( -name "*.js.map" -o -name "*.css.map" \) -delete \
     && rm -rf /root/.npm /tmp/npm-root-cache /home/${NB_USER}/.npm \
@@ -1155,9 +1158,9 @@ RUN set -eu; \
     cloudflared --version; \
     rm /tmp/t3-cloudflared
 
-ARG T3_CODE_VERSION="0.1.5"
-ARG T3_CODE_AMD64_SHA256="21d50dcc9c634221b11b58d6a94350d2c6ee36905737b054b11fa4eba295a98b"
-ARG T3_CODE_ARM64_SHA256="389362e2a349ea62b38d9bc708f4fca2381936cccb2d326b5fc5d074b072aef1"
+ARG T3_CODE_VERSION="0.1.16"
+ARG T3_CODE_AMD64_SHA256="f1ba7ef3a640126cfdffd328e2ddbc3d634aa251189889f10b2242a481d413ca"
+ARG T3_CODE_ARM64_SHA256="44663d582c950774ef9fb1507349d96102dd3e71f5b728a88e20acf67b447c04"
 RUN --mount=type=bind,source=config/agents/t3-provider-bin,target=/tmp/t3-provider-bin,ro \
     set -eux; \
     node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 24 || (major === 24 && minor < 10)) process.exit(1)'; \
@@ -1200,7 +1203,7 @@ RUN --mount=type=bind,source=config/agents/t3-provider-bin,target=/tmp/t3-provid
 # CODEX_CLI_VERSION rather than its bundled dependency. The
 # size assertion fails the build if a future adapter release relocates its
 # vendored binary and reintroduces the duplicate.
-ARG CODEX_ACP_VERSION="2.12.1"
+ARG CODEX_ACP_VERSION="2.14.1"
 # Set to the exact CODEX_CLI_VERSION only for a deliberate out-of-range
 # pairing validated by the installed ACP and T3 initialization probes.
 ARG CODEX_ACP_RANGE_EXCEPTION=""
@@ -1612,6 +1615,7 @@ RUN --mount=type=bind,source=config/jupyter/restore_home_defaults.sh,target=/tmp
     --mount=type=bind,source=config/agents/agent_profile.sh,target=/tmp/agents/agent_profile.sh,ro \
     --mount=type=bind,source=config/agents/neurodesk-agent-preflight,target=/tmp/agents/neurodesk-agent-preflight,ro \
     --mount=type=bind,source=config/agents/neurodesk-astra-provenance,target=/tmp/agents/neurodesk-astra-provenance,ro \
+    --mount=type=bind,source=config/agents/t3-agent-exec,target=/tmp/agents/t3-agent-exec,ro \
     --mount=type=bind,source=config/agents/codex,target=/tmp/agents/codex,ro \
     --mount=type=bind,source=config/agents/codex_exec,target=/tmp/agents/codex_exec,ro \
     --mount=type=bind,source=config/agents/opencode_prune_sessions.py,target=/tmp/agents/opencode_prune_sessions.py,ro \
@@ -1634,6 +1638,7 @@ RUN --mount=type=bind,source=config/jupyter/restore_home_defaults.sh,target=/tmp
     # compares a spec's container: with anything that ran, so publishing
     # through this helper is what makes the declaration checkable.
     && install -m 0755 -o root -g users /tmp/agents/neurodesk-astra-provenance /usr/local/bin/neurodesk-astra-provenance \
+    && install -m 0755 -o root -g root /tmp/agents/t3-agent-exec /opt/neurodesktop/t3-agent-exec \
     && install -m 0755 -o root -g root /tmp/agents/codex /usr/local/sbin/codex \
     && install -m 0755 -o root -g root /tmp/agents/codex_exec /opt/neurodesktop/codex-exec \
     && install -m 0755 -o root -g users /tmp/t3_neurodesk_setup.py /opt/neurodesktop/t3_neurodesk_setup.py \

@@ -15,6 +15,7 @@ def image(tmp_path):
         path: tmp_path / str(index)
         for index, path in enumerate([
             "/opt/neurodesktop/agent_shell_setup.sh",
+            "/opt/neurodesktop/t3-agent-exec",
             "/opt/neurodesktop/agent_bash_env.sh",
             "/opt/neurodesktop/opencode_update_config.py",
             "/opt/neurodesktop/environment_variables.sh",
@@ -38,6 +39,7 @@ def image(tmp_path):
 
     for name in ("agent_shell_setup.sh", "agent_bash_env.sh"):
         install(f"config/agents/{name}", paths[f"/opt/neurodesktop/{name}"])
+    install("config/agents/t3-agent-exec", paths["/opt/neurodesktop/t3-agent-exec"])
     install("config/agents/opencode_update_config.py", paths["/opt/neurodesktop/opencode_update_config.py"])
     paths["/opt/neurodesktop/environment_variables.sh"].write_text(
         'echo environment-banner\n: "$UNSET_ENVIRONMENT_VARIABLE"\n'
@@ -233,6 +235,7 @@ def test_shared_shell_assets_ship_in_image():
     dockerfile = repo_path("Dockerfile").read_text()
     assets = {
         "agent_shell_setup.sh": "/opt/neurodesktop/agent_shell_setup.sh",
+        "t3-agent-exec": "/opt/neurodesktop/t3-agent-exec",
         "agent_bash_env.sh": "/opt/neurodesktop/agent_bash_env.sh",
         "agent_profile.sh": "/etc/profile.d/zz-neurodesk-agent.sh",
         "neurodesk-agent-preflight": "/usr/local/bin/neurodesk-agent-preflight",
@@ -240,3 +243,28 @@ def test_shared_shell_assets_ship_in_image():
     for name, target in assets.items():
         assert f"source=config/agents/{name}," in dockerfile
         assert f"/tmp/agents/{name} {target}" in dockerfile
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+@pytest.mark.parametrize("version,expected", [
+    ("2.10.0", "user"), ("2.9.0", "image"), ("2.8.9", "image"),
+    ("broken", "image"), ("2.10.0-beta", "image"), (None, "image"),
+])
+def test_t3_uses_only_a_newer_working_user_cli(image, tmp_path, agent, version, expected):
+    paths, install = image
+    binary = paths["/usr/bin/codex" if agent == "codex" else "/opt/jovyan_defaults/.local/bin/claude"]
+    home_bin = tmp_path / ".local/bin" / agent
+    home_bin.parent.mkdir(parents=True)
+    for path, label, release in [(binary, "image", "2.9.0"), (home_bin, "user", version)]:
+        report = f"codex-cli {release}" if agent == "codex" else f"{release} (Claude Code)"
+        probe = f"echo '{report}'" if release else "echo '9.9.9'; exit 1"
+        path.write_text(
+            f'#!/bin/sh\nif [ "$1" = --version ]; then {probe}; exit 0; fi\n'
+            f'echo "{label}:$1:$2"\ncat\n'
+        )
+        path.chmod(0o755)
+    wrapper = install(f"config/agents/t3-provider-bin/{agent}", tmp_path / agent)
+    result = run(f"echo protocol-input | {wrapper} app-server 'two words'", tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{expected}:app-server:two words\nprotocol-input\n"
+    assert not result.stderr
