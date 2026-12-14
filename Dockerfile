@@ -716,7 +716,7 @@ RUN retry conda install --solver=libmamba -c conda-forge nb_conda_kernels \
 # jupyterlab-slurm source build needs jlpm and node on PATH).
 ARG BUST_CACHE_PIP=6
 ARG PIP_VERSION="26.2.2"
-ARG CERTIFI_VERSION="2026.10.23"
+ARG CERTIFI_VERSION="2026.11.20"
 ARG UV_VERSION="0.13.14"
 ARG JUPYTER_AI_VERSION="3.2.0"
 ARG JUPYTER_COLLABORATION_VERSION="4.4.2"
