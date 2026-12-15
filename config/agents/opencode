@@ -500,17 +500,73 @@ load_neurodesk_api_key_from_bashrc() {
     fi
 }
 
+prepare_bashrc_temp() {
+    local bashrc_file="$1"
+    local exclude_pattern="$2"
+    local tmp_bashrc
+    local grep_status=0
+
+    # Reject non-regular destinations (directories, FIFOs, devices) before
+    # touching or reading them; regular files and symlinks to regular files pass.
+    if [ -e "${bashrc_file}" ] && [ ! -f "${bashrc_file}" ]; then
+        return 1
+    fi
+
+    touch "${bashrc_file}" || return 1
+    if [ ! -f "${bashrc_file}" ]; then
+        return 1
+    fi
+
+    tmp_bashrc=$(mktemp) || return 1
+    grep -avE "${exclude_pattern}" "${bashrc_file}" > "${tmp_bashrc}" || grep_status=$?
+    if [ "${grep_status}" -gt 1 ]; then
+        rm -f "${tmp_bashrc}"
+        return 1
+    fi
+
+    printf "%s\n" "${tmp_bashrc}"
+}
+
 write_bashrc_from_temp() {
     local bashrc_file="$1"
     local tmp_bashrc="$2"
+    local write_kind="${3:-credential}"
+    local need_private=0
+    local grep_status=0
+    local status=1
 
-    if cp "${tmp_bashrc}" "${bashrc_file}"; then
-        rm -f "${tmp_bashrc}"
-        return 0
+    if [ -f "${bashrc_file}" ]; then
+        case "${write_kind}" in
+            credential)
+                need_private=1
+                status=0
+                ;;
+            decline)
+                grep -aqE '^[[:space:]]*(export[[:space:]]+)?(NEURODESK_API_KEY|BR_MCP_TOKEN)=' "${tmp_bashrc}" || grep_status=$?
+                if [ "${grep_status}" -eq 0 ]; then
+                    need_private=1
+                    status=0
+                elif [ "${grep_status}" -eq 1 ]; then
+                    status=0
+                fi
+                ;;
+        esac
+    fi
+
+    # Set the destination mode before copying: chmod-after-copy would briefly
+    # expose a new credential through an existing permissive .bashrc and would
+    # leave it exposed if chmod failed. Note that chmod 600 also restores owner
+    # write permission on a read-only (0400) file so credential updates succeed.
+    if [ "${status}" -eq 0 ] && [ "${need_private}" -eq 1 ]; then
+        chmod 600 "${bashrc_file}" || status=1
+    fi
+
+    if [ "${status}" -eq 0 ]; then
+        cp "${tmp_bashrc}" "${bashrc_file}" || status=1
     fi
 
     rm -f "${tmp_bashrc}"
-    return 1
+    return "${status}"
 }
 
 persist_neurodesk_api_key_to_bashrc() {
@@ -521,17 +577,17 @@ persist_neurodesk_api_key_to_bashrc() {
 
     escaped_key=$(printf "%s" "${key}" | sed "s/'/'\"'\"'/g")
 
-    touch "${bashrc_file}" || return 1
-    tmp_bashrc=$(mktemp) || return 1
-
-    grep -vE '^[[:space:]]*export[[:space:]]+NEURODESK_API_KEY=|^[[:space:]]*#[[:space:]]*Neurodesk API key for OpenCode[[:space:]]*$' "${bashrc_file}" > "${tmp_bashrc}" || true
-    {
+    tmp_bashrc=$(prepare_bashrc_temp "${bashrc_file}" '^[[:space:]]*export[[:space:]]+NEURODESK_API_KEY=|^[[:space:]]*#[[:space:]]*Neurodesk API key for OpenCode[[:space:]]*$') || return 1
+    if ! {
         echo ""
         echo "# Neurodesk API key for OpenCode"
         printf "export NEURODESK_API_KEY='%s'\n" "${escaped_key}"
-    } >> "${tmp_bashrc}"
+    } >> "${tmp_bashrc}"; then
+        rm -f "${tmp_bashrc}"
+        return 1
+    fi
 
-    write_bashrc_from_temp "${bashrc_file}" "${tmp_bashrc}"
+    write_bashrc_from_temp "${bashrc_file}" "${tmp_bashrc}" credential
 }
 
 sanitize_br_mcp_token() {
@@ -591,33 +647,33 @@ persist_br_mcp_token_to_bashrc() {
 
     escaped_token=$(printf "%s" "${token}" | sed "s/'/'\"'\"'/g")
 
-    touch "${bashrc_file}" || return 1
-    tmp_bashrc=$(mktemp) || return 1
-
-    grep -vE '^[[:space:]]*export[[:space:]]+BR_MCP_TOKEN=|^[[:space:]]*#[[:space:]]*BR_MCP_DECLINED[[:space:]]*$|^[[:space:]]*#[[:space:]]*Brain Researcher MCP token[[:space:]]*$' "${bashrc_file}" > "${tmp_bashrc}" || true
-    {
+    tmp_bashrc=$(prepare_bashrc_temp "${bashrc_file}" '^[[:space:]]*export[[:space:]]+BR_MCP_TOKEN=|^[[:space:]]*#[[:space:]]*BR_MCP_DECLINED[[:space:]]*$|^[[:space:]]*#[[:space:]]*Brain Researcher MCP token[[:space:]]*$') || return 1
+    if ! {
         echo ""
         echo "# Brain Researcher MCP token"
         printf "export BR_MCP_TOKEN='%s'\n" "${escaped_token}"
-    } >> "${tmp_bashrc}"
+    } >> "${tmp_bashrc}"; then
+        rm -f "${tmp_bashrc}"
+        return 1
+    fi
 
-    write_bashrc_from_temp "${bashrc_file}" "${tmp_bashrc}"
+    write_bashrc_from_temp "${bashrc_file}" "${tmp_bashrc}" credential
 }
 
 persist_br_mcp_decline_to_bashrc() {
     local bashrc_file="${HOME}/.bashrc"
     local tmp_bashrc
 
-    touch "${bashrc_file}" || return 1
-    tmp_bashrc=$(mktemp) || return 1
-
-    grep -vE '^[[:space:]]*#[[:space:]]*BR_MCP_DECLINED[[:space:]]*$' "${bashrc_file}" > "${tmp_bashrc}" || true
-    {
+    tmp_bashrc=$(prepare_bashrc_temp "${bashrc_file}" '^[[:space:]]*#[[:space:]]*BR_MCP_DECLINED[[:space:]]*$') || return 1
+    if ! {
         echo ""
         echo "# BR_MCP_DECLINED"
-    } >> "${tmp_bashrc}"
+    } >> "${tmp_bashrc}"; then
+        rm -f "${tmp_bashrc}"
+        return 1
+    fi
 
-    write_bashrc_from_temp "${bashrc_file}" "${tmp_bashrc}"
+    write_bashrc_from_temp "${bashrc_file}" "${tmp_bashrc}" decline
 }
 
 # Step 1: Check if Jetstream's gpt-oss-120b model API call works.
