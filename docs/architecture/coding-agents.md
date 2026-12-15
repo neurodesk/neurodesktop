@@ -4,7 +4,7 @@ description: Claude Code and Codex installation, the OpenCode terminal wrapper,
   and OpenCode session pruning
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-13"
+last-reviewed: "2026-12-15"
 ---
 
 # Coding agents
@@ -132,6 +132,13 @@ Intelligence via [nbi_setup.sh](../../config/agents/nbi_setup.sh) before
 exec-ing the real binary as a TUI. Its Lightcone reproduction skills and the
 native adapter for their ASTRA hooks are described in
 [ASTRA integration](astra.md#lightcone-agent-skills).
+
+Before saving `NEURODESK_API_KEY` or `BR_MCP_TOKEN`, the wrapper sets
+`~/.bashrc` to owner-only permissions (`0600`). Recording a Brain Researcher
+decline preserves the existing permissions unless the file already contains
+either credential. If permissions cannot be restricted when saving a new
+credential, the wrapper skips the write and warns the user. A newly entered
+credential remains available to the current OpenCode session.
 
 OpenCode 2 clients attach to a shared background server by default. That
 server outlives the TUI and keeps the environment of whichever command
