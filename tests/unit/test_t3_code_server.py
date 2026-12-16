@@ -61,6 +61,99 @@ def test_automatic_policy_is_user_owned_and_has_safe_defaults(tmp_path, retired_
     assert policy.base_dir == tmp_path / ".t3"
     assert policy.workdir == tmp_path
     assert policy.startup_timeout == 120
+    assert policy.startup_mode == "lazy"
+
+
+@pytest.mark.parametrize("raw,expected", [("lazy", "lazy"), ("eager", "eager"), (" EAGER ", "eager")])
+def test_startup_mode_is_configurable(tmp_path, raw, expected):
+    supervisor = _supervisor_module()
+    policy = supervisor.policy_from_environment(
+        {**_policy_environment(tmp_path), "NEURODESKTOP_T3_CODE_STARTUP_MODE": raw},
+        euid=os.geteuid(),
+    )
+    assert policy.startup_mode == expected
+
+
+@pytest.mark.parametrize("raw", ["", "auto", "always", "never", "1"])
+def test_unusable_startup_mode_is_rejected(tmp_path, raw):
+    supervisor = _supervisor_module()
+    with pytest.raises(supervisor.ConfigError, match="STARTUP_MODE"):
+        supervisor.policy_from_environment(
+            {**_policy_environment(tmp_path), "NEURODESKTOP_T3_CODE_STARTUP_MODE": raw},
+            euid=os.geteuid(),
+        )
+
+
+@pytest.mark.parametrize(
+    "host,expected",
+    [
+        ("127.0.0.1", True),
+        ("127.0.0.2", True),
+        ("::1", True),
+        ("localhost", True),
+        ("LOCALHOST", True),
+        ("0.0.0.0", False),
+        ("::", False),
+        ("10.0.0.1", False),
+    ],
+)
+def test_loopback_host_detection(host, expected):
+    supervisor = _supervisor_module()
+    assert supervisor.is_loopback_host(host) is expected
+
+
+def test_saved_connect_link_detection_distinguishes_linked_and_unlinked_homes(tmp_path):
+    supervisor = _supervisor_module()
+    base_dir = tmp_path / ".t3"
+    secrets = base_dir / "userdata/secrets"
+
+    assert not supervisor.has_saved_connect_link(base_dir)
+
+    # Unlink retains the OAuth token while removing desired-link; must stay lazy.
+    secrets.mkdir(parents=True)
+    (secrets / "cloud-cli-oauth-token.bin").write_bytes(b"token")
+    assert not supervisor.has_saved_connect_link(base_dir)
+
+    # Panel/CLI desired link marker triggers autostart.
+    desired = secrets / "cloud-cli-desired-link.bin"
+    desired.write_bytes(b"managed")
+    assert supervisor.has_saved_connect_link(base_dir)
+    desired.unlink()
+    assert not supervisor.has_saved_connect_link(base_dir)
+
+    # Native provisioned link requires all four files and no revocation marker.
+    native = (
+        "cloud-endpoint-runtime-config.bin",
+        "cloud-relay-url.bin",
+        "cloud-linked-user-id.bin",
+        "cloud-relay-environment-credential.bin",
+    )
+    for name in native[:-1]:
+        (secrets / name).write_bytes(b"1")
+    assert not supervisor.has_saved_connect_link(base_dir)
+    (secrets / native[-1]).write_bytes(b"1")
+    assert supervisor.has_saved_connect_link(base_dir)
+
+    revoked = secrets / "cloud-link-revoked.bin"
+    revoked.write_bytes(b"1")
+    assert not supervisor.has_saved_connect_link(base_dir)
+    revoked.unlink()
+    assert supervisor.has_saved_connect_link(base_dir)
+
+
+def test_saved_connect_link_fails_open_on_unreadable_secrets_dir(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses chmod 000 permission checks")
+    supervisor = _supervisor_module()
+    base_dir = tmp_path / ".t3"
+    secrets = base_dir / "userdata/secrets"
+    secrets.mkdir(parents=True)
+    (secrets / "cloud-cli-desired-link.bin").write_bytes(b"managed")
+    secrets.chmod(0o000)
+    try:
+        assert supervisor.has_saved_connect_link(base_dir) is True
+    finally:
+        secrets.chmod(0o700)
 
 
 @pytest.mark.parametrize("raw,expected", [("45", 45), ("2.5", 2.5), ("3600", 3600)])
@@ -165,7 +258,8 @@ def test_server_command_and_environment_use_protocol_safe_provider_binaries(tmp_
         str(tmp_path),
     ]
     assert environment["PATH"].split(os.pathsep)[0] == str(provider_bin)
-    assert environment["CODEX_PATH"] == "/usr/bin/codex"
+    assert environment["CODEX_PATH"] == str(provider_bin / "codex")
+    assert environment["CLAUDE_CODE_EXECUTABLE"] == str(provider_bin / "claude")
     assert environment["T3CODE_CLOUDFLARED_PATH"] == "/usr/local/bin/cloudflared"
     assert environment["T3CODE_LOG_LEVEL"] == "Warn"
     assert environment["T3CODE_TRACE_MIN_LEVEL"] == "Warn"
@@ -275,7 +369,7 @@ def test_extension_package_and_image_install_contract():
         "# Expose the installed agent families"
     )[0]
 
-    assert 'ARG T3_CODE_VERSION="0.1.5"' in dockerfile
+    assert 'ARG T3_CODE_VERSION="0.1.16"' in dockerfile
     # The npm `t3` package only downloads this archive per user at first run,
     # so the image installs the checksum-pinned release archive itself.
     assert re.search(r'ARG T3_CODE_AMD64_SHA256="[0-9a-f]{64}"', dockerfile)
@@ -344,7 +438,7 @@ def test_login_path_codex_wrapper_keeps_t3_app_server_stdout_clean(tmp_path):
 
 
 def test_t3_codex_provider_starts_from_a_read_only_directory(tmp_path):
-    """T3 0.1.5 probes Codex from the server's working directory."""
+    """T3 probes Codex from the server's working directory."""
     import subprocess
 
     guidance = tmp_path / "AGENTS.md"
@@ -356,11 +450,15 @@ def test_t3_codex_provider_starts_from_a_read_only_directory(tmp_path):
         "print(json.dumps({'argv': sys.argv[1:]}))\n"
     )
     quiet.chmod(0o755)
+    selector = tmp_path / "selector"
+    selector.write_text(repo_path("config/agents/t3-agent-exec").read_text())
+    selector.chmod(0o755)
     wrapper = tmp_path / "codex"
     wrapper.write_text(
         repo_path("config/agents/t3-provider-bin/codex").read_text()
         .replace("/opt/neurodesktop/agent_shell_setup.sh", str(tmp_path / "absent.sh"))
         .replace("/opt/AGENTS.md", str(guidance))
+        .replace("/opt/neurodesktop/t3-agent-exec", str(selector))
         .replace("/usr/bin/codex", str(quiet))
     )
     wrapper.chmod(0o755)
@@ -371,7 +469,7 @@ def test_t3_codex_provider_starts_from_a_read_only_directory(tmp_path):
         pytest.skip("directory permissions are not enforced for this user")
     try:
         result = subprocess.run(
-            [str(wrapper), "app-server"], cwd=read_only,
+            [str(wrapper), "app-server"], cwd=read_only, env={**os.environ, "HOME": str(tmp_path)},
             capture_output=True, text=True, timeout=10,
         )
     finally:
@@ -478,8 +576,12 @@ def test_opencode_is_seeded_enabled_because_t3_ships_that_driver_off(tmp_path):
     prepare_startup_settings(policy)
     path = tmp_path / "userdata/settings.json"
     settings = json.loads(path.read_text())
-    assert settings["enableProviderUpdateChecks"] is False
+    assert "enableProviderUpdateChecks" not in settings
     instances = settings["providerInstances"]
+    assert instances["antigravity"] == {"driver": "antigravity", "enabled": True, "config": {}}
+    assert instances["claudeAgent"] == {
+        "driver": "claudeAgent", "config": {"binaryPath": str(policy.provider_bin / "claude")},
+    }
     assert instances["opencode"] == {
         "driver": "opencode",
         "enabled": True,
@@ -538,6 +640,9 @@ def test_opencode_seed_leaves_a_configured_opencode_alone(tmp_path, existing):
     assert settings.get("providers", {}) == existing.get("providers", {})
     assert settings["providerInstances"] == {
         **existing.get("providerInstances", {}),
+        "antigravity": {"driver": "antigravity", "enabled": True, "config": {}},
+        "claudeAgent": {"driver": "claudeAgent",
+                        "config": {"binaryPath": str(policy.provider_bin / "claude")}},
         "codex": {"driver": "codex",
                   "config": {"binaryPath": str(policy.provider_bin / "codex"), "setupMode": "existing"}},
     }
@@ -564,6 +669,9 @@ def test_provider_seed_preserves_user_configuration(tmp_path, existing):
     assert settings.get("providers", {}) == existing.get("providers", {})
     assert settings["providerInstances"] == {
         **existing.get("providerInstances", {}),
+        "antigravity": {"driver": "antigravity", "enabled": True, "config": {}},
+        "claudeAgent": {"driver": "claudeAgent",
+                        "config": {"binaryPath": str(policy.provider_bin / "claude")}},
         "opencode": {"driver": "opencode", "enabled": True,
                      "config": {"binaryPath": str(policy.provider_bin / "opencode")}},
     }
@@ -602,7 +710,8 @@ def test_provider_seed_promotes_only_exact_previous_default(tmp_path):
     path.write_text(json.dumps(settings))
     prepare_startup_settings(policy)
     actual = json.loads(path.read_text())
-    assert actual == {**settings, "enableProviderUpdateChecks": False, "providerInstances": {
+    assert actual == {**settings, "defaultRuntimeMode": "auto-accept-edits", "providerInstances": {
+        "antigravity": {"driver": "antigravity", "enabled": True, "config": {}},
         "claudeAgent": other, "codex": {"driver": "codex", "config": {**default, "setupMode": "existing"}},
         "opencode": opencode}}
     assert path.stat().st_mode & 0o077 == 0
@@ -613,6 +722,7 @@ def test_provider_seed_promotes_only_exact_previous_default(tmp_path):
     settings["enableProviderUpdateChecks"] = False
     settings["providers"]["codex"]["enabled"] = False
     settings["providerInstances"]["opencode"] = opencode
+    settings["providerInstances"]["antigravity"] = actual["providerInstances"]["antigravity"]
     path.write_text(json.dumps(settings))
     before = path.read_bytes()
     prepare_startup_settings(policy)
@@ -621,42 +731,23 @@ def test_provider_seed_promotes_only_exact_previous_default(tmp_path):
 
 @pytest.mark.parametrize("original", [{}, {"enableProviderUpdateChecks": True},
                                      {"enableProviderUpdateChecks": False}])
-def test_update_notices_disabled_without_changing_provider_settings(tmp_path, original):
+def test_user_update_preference_is_preserved_alongside_custom_providers(tmp_path, original):
     from neurodesk_t3_code.supervisor import prepare_startup_settings
     policy = SimpleNamespace(base_dir=tmp_path, provider_bin=tmp_path / "providers")
     path = tmp_path / "userdata/settings.json"
     path.parent.mkdir()
     original = {**original, "providerInstances": {
         "custom": {"driver": "codex", "enabled": False},
+        "google": {"driver": "antigravity", "enabled": False},
+        "work": {"driver": "claudeAgent", "config": {"binaryPath": "/custom/claude"}},
         "custom-opencode": {"driver": "opencode", "config": {"binaryPath": "/custom/opencode"}},
     }}
     path.write_text(json.dumps(original))
     prepare_startup_settings(policy)
-    assert json.loads(path.read_text()) == {**original, "enableProviderUpdateChecks": False}
+    assert json.loads(path.read_text()) == original
     before = path.read_bytes()
     prepare_startup_settings(policy)
     assert path.read_bytes() == before
-
-
-def test_update_notice_policy_preserves_malformed_settings(tmp_path):
-    from neurodesk_t3_code.supervisor import prepare_startup_settings
-    policy = SimpleNamespace(base_dir=tmp_path, provider_bin=tmp_path / "providers")
-    prepare_startup_settings(policy)
-    path = tmp_path / "userdata/settings.json"
-    assert json.loads(path.read_text()) == {
-        "enableProviderUpdateChecks": False,
-        "providerInstances": {
-            "codex": {"driver": "codex",
-                      "config": {"binaryPath": str(policy.provider_bin / "codex"), "setupMode": "existing"}},
-            "opencode": {"driver": "opencode", "enabled": True,
-                         "config": {"binaryPath": str(policy.provider_bin / "opencode")}},
-        },
-    }
-    assert path.stat().st_mode & 0o077 == 0
-    for content in ("{invalid", "[]"):
-        path.write_text(content)
-        prepare_startup_settings(policy)
-        assert path.read_text() == content
 
 
 def test_readiness_waits_for_http_after_tcp_listener_opens(tmp_path):

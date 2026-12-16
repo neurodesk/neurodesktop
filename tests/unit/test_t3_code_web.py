@@ -79,7 +79,8 @@ def test_shell_and_chunks_stay_under_jupyter_base(prefix):
     router = b'createRouter({routeTree:r,history:h,context:{},defaultPreload:`intent`})'
     assert f'basepath:{json.dumps(prefix[:-1])}' in rewrite_client(router, "text/javascript", "/assets/main-a.js", prefix).decode()
     loader = b'function(e){return`/`+e};new Worker(`/assets/worker-a.js`)'
-    result = rewrite_client(loader, "text/javascript", "/assets/index-a.js", prefix).decode()
+    assert rewrite_client(b"entry", "text/javascript", "/assets/index-a.js", prefix) == b"entry"
+    result = rewrite_client(loader, "text/javascript", "/assets/preload-helper-a.js", prefix).decode()
     assert f'return{json.dumps(prefix)}+e' in result
     assert f'new Worker(`{prefix}assets/worker-a.js`)' in result
 
@@ -96,7 +97,7 @@ def test_manifest_uses_jupyter_login_cookie(crossorigin):
 
 
 def test_upstream_drift_fails_instead_of_serving_broken_ui():
-    for name in ("main", "index"):
+    for name in ("main", "preload-helper"):
         with pytest.raises(ValueError, match="changed"):
             rewrite_client(b"changed upstream", "text/javascript", f"/assets/{name}-new.js", "/neurodesk-t3/")
 
@@ -162,10 +163,10 @@ assert.equal(new window.WebSocket('wss://remote.example/ws').url, 'wss://remote.
 
 def test_signed_file_urls_are_adapted_before_images_or_previews_use_them():
     source = b'function resolve(e,t){try{return new URL(t,e).toString()}catch{return null}}'
-    result = rewrite_client(source, "text/javascript", "/assets/assets-abc.js", "/user/alice/neurodesk-t3/")
+    result = rewrite_client(source, "text/javascript", "/assets/diffRendering-abc.js", "/user/alice/neurodesk-t3/")
     assert b'window.__neurodeskT3Target(new URL(t,e).toString()).url' in result
     with pytest.raises(ValueError, match="resolver changed"):
-        rewrite_client(b"upstream changed", "text/javascript", "/assets/assets-new.js", "/neurodesk-t3/")
+        rewrite_client(b"upstream changed", "text/javascript", "/assets/diffRendering-new.js", "/neurodesk-t3/")
 
 
 def test_token_query_is_not_forwarded_to_t3():
@@ -175,6 +176,25 @@ def test_token_query_is_not_forwarded_to_t3():
     handler.unix_socket = None
     uri = handler.get_client_uri("http", "127.0.0.1", 3773, "/api/test")
     assert uri == "http://127.0.0.1:3773/api/test?path=a%2Fb&empty="
+
+
+@pytest.mark.parametrize("path,body,policy,embedded", [
+    ("/", b'<head><div id="root"><div id="boot-shell">', "frame-ancestors 'none'", True),
+    ("/api/file", b'<head><div id="root"><div id="boot-shell">', "frame-ancestors 'none'", False),
+    ("/", b"<head><div>Sign in</div>", "frame-ancestors 'none'", False),
+    ("/", b'<head><div id="root"><div id="boot-shell">', "default-src 'none'; frame-ancestors 'none'", False),
+])
+def test_only_the_adapted_app_shell_allows_same_origin_framing(path, body, policy, embedded):
+    handler = object.__new__(T3ProxyHandler)
+    handler.prefix = "/user/alice/neurodesk-t3/"
+    response = SimpleNamespace(code=200, body=body, headers=HTTPHeaders({
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy": policy,
+        "X-Frame-Options": "DENY",
+    }))
+    handler._rewrite(response, path)
+    assert response.headers["Content-Security-Policy"] == ("frame-ancestors 'self'" if embedded else policy)
+    assert response.headers["X-Frame-Options"] == ("SAMEORIGIN" if embedded else "DENY")
 
 
 def test_session_cookies_are_scoped_and_cache_validators_removed():

@@ -11,6 +11,7 @@ import asyncio
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
+import ipaddress
 import json
 import tempfile
 import logging
@@ -27,6 +28,16 @@ DEFAULT_PROVIDER_BIN = Path("/opt/neurodesktop/t3-provider-bin")
 DEFAULT_PORT = 3773
 DEFAULT_STARTUP_TIMEOUT = 120.0
 MAX_STARTUP_TIMEOUT = 3600.0
+DEFAULT_STARTUP_MODE = "lazy"
+STARTUP_MODES = frozenset({"lazy", "eager"})
+CLOUD_CLI_DESIRED_LINK_FILE = "cloud-cli-desired-link.bin"
+CLOUD_NATIVE_LINK_FILES = (
+    "cloud-endpoint-runtime-config.bin",
+    "cloud-relay-url.bin",
+    "cloud-linked-user-id.bin",
+    "cloud-relay-environment-credential.bin",
+)
+CLOUD_LINK_REVOKED_FILE = "cloud-link-revoked.bin"
 
 
 def relay_tunnel_limit(output: bytes) -> int | None:
@@ -52,6 +63,7 @@ class Policy:
     executable: Path
     provider_bin: Path
     startup_timeout: float
+    startup_mode: str = DEFAULT_STARTUP_MODE
 
     @property
     def readiness_host(self) -> str:
@@ -137,6 +149,13 @@ def policy_from_environment(
         raise ConfigError(
             "NEURODESKTOP_T3_CODE_STARTUP_TIMEOUT must be between 0 and 3600 seconds"
         )
+    startup_mode = (
+        environ.get("NEURODESKTOP_T3_CODE_STARTUP_MODE", DEFAULT_STARTUP_MODE)
+        .strip()
+        .lower()
+    )
+    if startup_mode not in STARTUP_MODES:
+        raise ConfigError("NEURODESKTOP_T3_CODE_STARTUP_MODE must be 'lazy' or 'eager'")
     return Policy(
         home=home,
         base_dir=base_dir.resolve(),
@@ -146,7 +165,67 @@ def policy_from_environment(
         executable=executable.resolve(),
         provider_bin=provider_bin,
         startup_timeout=startup_timeout,
+        startup_mode=startup_mode,
     )
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True when ``host`` refers to a local loopback interface."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _path_exists_fail_open(path: Path) -> bool:
+    """Return True if ``path`` exists or cannot be inspected due to an OS error.
+
+    Uses ``os.stat`` directly because Python 3.14+ ``Path.exists()`` swallows
+    ``PermissionError`` and returns ``False`` instead of raising.
+    """
+    try:
+        os.stat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        # Fail open on unreadable state so a linked desktop is never stranded.
+        return True
+
+
+def has_saved_connect_link(base_dir: Path) -> bool:
+    """Return True when persisted T3 Connect state warrants eager startup."""
+    secrets_dir = base_dir / "userdata" / "secrets"
+    if _path_exists_fail_open(secrets_dir / CLOUD_CLI_DESIRED_LINK_FILE):
+        return True
+    try:
+        os.stat(secrets_dir / CLOUD_LINK_REVOKED_FILE)
+        return False
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except OSError:
+        return True
+    try:
+        for name in CLOUD_NATIVE_LINK_FILES:
+            os.stat(secrets_dir / name)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
+def should_autostart(policy: Policy) -> tuple[bool, str]:
+    """Return ``(autostart, reason)`` for Jupyter Server boot."""
+    if policy.startup_mode == "eager":
+        return True, "NEURODESKTOP_T3_CODE_STARTUP_MODE=eager"
+    if not is_loopback_host(policy.host):
+        return True, f"non-loopback host {policy.host}"
+    if has_saved_connect_link(policy.base_dir):
+        return True, "saved T3 Connect link"
+    return False, "lazy startup"
 
 
 def server_command(policy: Policy) -> list[str]:
@@ -172,11 +251,12 @@ def server_command(policy: Policy) -> list[str]:
 class ProviderSeed:
     """A provider instance the image seeds into T3's settings.
 
-    The driver name doubles as the instance id and as the quiet launcher's
-    file name inside the image's provider directory.
+    The driver name doubles as the instance id. A missing launcher lets T3
+    install and update its own runtime in the user profile.
     """
 
     driver: str
+    launcher: str | None
     # T3 ships some drivers disabled, so their instances need an explicit flag.
     disabled_by_default: bool = False
     # Legacy ``providers.<driver>`` blobs that hold no user configuration.
@@ -189,7 +269,9 @@ class ProviderSeed:
     setup_mode: str | None = None
 
     def binary_config(self, provider_bin: Path) -> dict[str, str]:
-        return {"binaryPath": str(provider_bin / self.driver)}
+        return (
+            {"binaryPath": str(provider_bin / self.launcher)} if self.launcher else {}
+        )
 
     def instance(self, provider_bin: Path) -> dict[str, object]:
         config = self.binary_config(provider_bin)
@@ -243,16 +325,24 @@ class ProviderSeed:
         return legacy not in self.inert_legacy
 
 
+CODEX_SEED = ProviderSeed(
+    "codex", "codex", promotes_image_default=True, setup_mode="existing"
+)
 PROVIDER_SEEDS = (
-    ProviderSeed("codex", promotes_image_default=True, setup_mode="existing"),
+    CODEX_SEED,
+    ProviderSeed("claudeAgent", "claude"),
+    ProviderSeed("antigravity", None, disabled_by_default=True),
     ProviderSeed(
-        "opencode", disabled_by_default=True, inert_legacy=({}, {"enabled": False})
+        "opencode",
+        "opencode",
+        disabled_by_default=True,
+        inert_legacy=({}, {"enabled": False}),
     ),
 )
 
 
 def prepare_startup_settings(policy: Policy) -> None:
-    """Apply provider and update policies with at most one atomic replacement."""
+    """Seed absent providers without overriding user settings or update preferences."""
     directory = policy.base_dir / "userdata"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     target = directory / "settings.json"
@@ -265,7 +355,6 @@ def prepare_startup_settings(policy: Policy) -> None:
         return  # Let T3 report malformed user settings without replacing them.
     if not isinstance(settings, dict):
         return
-    changed = False
     instances = settings.get("providerInstances", {})
     providers = settings.get("providers", {})
     if (
@@ -279,13 +368,20 @@ def prepare_startup_settings(policy: Policy) -> None:
             if instance is not None:
                 seeded[seed.driver] = instance
         if seeded:
-            settings["providerInstances"] = {**instances, **seeded}
-            changed = True
-    if settings.get("enableProviderUpdateChecks") is not False:
-        settings["enableProviderUpdateChecks"] = False
-        changed = True
-    if changed:
-        _write_settings(directory, settings)
+            updated = {**instances, **seeded}
+            settings["providerInstances"] = updated
+            # Managed Codex accounts can reject T3's full-access turn even
+            # after a successful probe. Seed the shared new-chat default only
+            # during setup or migration, preserving later resets in T3.
+            codex = updated.get("codex", {})
+            if (
+                codex.get("driver") == "codex"
+                and codex.get("enabled", True)
+                and codex.get("config")
+                == CODEX_SEED.instance(policy.provider_bin)["config"]
+            ):
+                settings.setdefault("defaultRuntimeMode", "auto-accept-edits")
+            _write_settings(directory, settings)
 
 
 def _write_settings(directory: Path, settings: Mapping[str, object]) -> None:
@@ -319,9 +415,9 @@ def server_environment(policy: Policy, environ: Mapping[str, str]) -> dict[str, 
             "HOME": str(policy.home),
             "PATH": str(policy.provider_bin)
             + (os.pathsep + current_path if current_path else ""),
-            "CODEX_PATH": "/usr/bin/codex",
+            "CODEX_PATH": str(policy.provider_bin / "codex"),
             "T3CODE_CLOUDFLARED_PATH": "/usr/local/bin/cloudflared",
-            "CLAUDE_CODE_EXECUTABLE": "/opt/jovyan_defaults/.local/bin/claude",
+            "CLAUDE_CODE_EXECUTABLE": str(policy.provider_bin / "claude"),
             "T3CODE_HOME": str(policy.base_dir),
             "T3CODE_HOST": policy.host,
             "T3CODE_PORT": str(policy.port),
@@ -363,12 +459,17 @@ class T3Supervisor:
         self.log = logger or logging.getLogger(__name__)
         self.restart_limit = restart_limit
         self.state = ServiceState.STOPPED
+        self._has_started = False
         self.pid: int | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._task: asyncio.Task[None] | None = None
         self._ready = asyncio.Event()
         self.connect_tunnel_limit: int | None = None
         self._output_reader: asyncio.Task[None] | None = None
+
+    @property
+    def has_started(self) -> bool:
+        return self._has_started
 
     async def _read_output(self, stream: asyncio.StreamReader) -> None:
         # Drain continuously so a noisy child cannot block. Raw output is never
@@ -396,6 +497,7 @@ class T3Supervisor:
 
         if self._task is not None and not self._task.done():
             return
+        self._has_started = True
         self._ready.clear()
         self.state = ServiceState.STARTING
         self._task = asyncio.create_task(self.run(), name="neurodesk-t3-code")

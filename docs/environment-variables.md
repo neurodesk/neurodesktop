@@ -4,7 +4,7 @@ description: Reference for runtime environment variables and Dockerfile build
   arguments supported by Neurodesktop
 parent: index.md
 status: current
-last-reviewed: "2026-11-09"
+last-reviewed: "2026-12-13"
 ---
 
 # Environment Variables
@@ -247,8 +247,15 @@ for RDP initialization and VS Code isolation.
 
 ### T3 Code server
 
-T3 starts automatically with Jupyter as the notebook user.
+T3 runs as the notebook user under a Jupyter Server extension. By default it
+starts on demand when opened in JupyterLab or linked via T3 Connect, and starts
+automatically on boot when `NEURODESKTOP_T3_CODE_STARTUP_MODE=eager`, when
+bound to a non-loopback host (such as `0.0.0.0` in published Docker mode), or
+when a saved T3 Connect link exists.
 
+- `NEURODESKTOP_T3_CODE_STARTUP_MODE`: `lazy` (default) or `eager`. Use `eager`
+  in the Jupyter server environment when unattended Tailscale, SSH-forwarded, or
+  launcher-less access needs T3 running immediately after container start
 - `NEURODESKTOP_T3_CODE_HOST`: interface passed to T3; defaults to
   `127.0.0.1`. Use `0.0.0.0` inside Docker when publishing container port
   `3773`; the launcher maps it to host loopback port `3774`
@@ -341,6 +348,16 @@ Connect procedures.
 - `NBI_TOUR_CONFIG_PATH`: Notebook Intelligence tour override file; defaults to
   `/opt/jovyan_defaults/.jupyter/nbi/tour_config.json`, which disables the
   first-run tour in Neurodesktop
+- `NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY`: Notebook Intelligence policy
+  for its 3-second open-file disk-change watcher (`user-choice`, `force-on`, or
+  `force-off`); defaults image-wide to `force-off` in `Dockerfile` and
+  `environment_variables.sh` (including when `jupyter-collaboration` is
+  disabled). With `jupyter-collaboration` active, server-side saves advance the
+  on-disk timestamp without updating each tab's `contentsModel.last_modified`,
+  causing the watcher to repeatedly reload open notebooks and show "changed on
+  disk and was reloaded" toasts during cell execution. Set to `user-choice` to
+  return control to the user setting, or `force-on` to lock it on; unrecognized
+  non-empty values raise a `ValueError` in Notebook Intelligence
 
 ## OpenCode
 
@@ -408,17 +425,19 @@ reviewed; the Dockerfile itself is authoritative.
   Collaboration pinned alongside it
 - `CODEX_ACP_VERSION`, `CLAUDE_AGENT_ACP_VERSION`: pinned
   ACP adapters that expose the Codex and Claude personas in Jupyter AI;
-  defaults to `2.12.1` and `0.99.1`. They install without their vendored agent
+  defaults to `2.14.1` and `0.99.1`. They install without their vendored agent
   binaries and drive the selected user or image CLIs through `CODEX_PATH` and
   `CLAUDE_CODE_EXECUTABLE` (runtime variables exported by
   `environment_variables.sh`)
 - `CODEX_CLI_VERSION`: the `@openai/codex` CLI release
-  installed globally; defaults to `0.172.0`. Upgrades must pass the real T3 and
+  installed globally. The default is `0.177.4`. Upgrades must pass the real T3 and
   ACP initialization probes. The build also rejects a CLI outside the pinned
   adapter's declared `@openai/codex` dependency range before removing the
   adapter's bundled executable unless `CODEX_ACP_RANGE_EXCEPTION` is set to the
   exact `CODEX_CLI_VERSION` to record a deliberate, probe-validated exception.
-  A user can install a newer release with `codex update`
+  Users can run `codex update` for the terminal and Jupyter AI.
+  The [bundled T3 provider](architecture/t3-code.md#updating-providers-in-scigent)
+  also uses newer stable home versions.
 - `CODEX_ACP_RANGE_EXCEPTION`: optional build-time override allowing an
   out-of-range `CODEX_CLI_VERSION` when its value equals `CODEX_CLI_VERSION`
   exactly; defaults to empty (strict enforcement)
@@ -426,7 +445,7 @@ reviewed; the Dockerfile itself is authoritative.
   linking; defaults to `2026.10.7` and uses T3's supported executable override. Update
   both architecture SHA-256 values in `Dockerfile` whenever this version changes.
 - `T3_CODE_VERSION`: the headless T3 Code server release installed from its
-  GitHub release archive; defaults to `0.1.5`. Update `T3_CODE_AMD64_SHA256`
+  GitHub release archive; defaults to `0.1.16`. Update `T3_CODE_AMD64_SHA256`
   and `T3_CODE_ARM64_SHA256` together with the version, using the release's
   `SHA256SUMS`. Each archive is self-contained, so the layer compiles nothing
 - `TAILSCALE_VERSION`: static Tailscale CLI and daemon release; defaults to
@@ -476,6 +495,8 @@ reviewed; the Dockerfile itself is authoritative.
   defaults to `1.12.0`
 - `PROXY_ADDR_VERSION`: proxy-addr release for code-server's npm dependency
   tree; defaults to `2.0.8`
+- `CROSS_SPAWN_VERSION`: cross-spawn 7.x release for code-server's npm
+  dependency tree; defaults to `7.1.2`
 - `NEUROCOMMAND_REF`: neurocommand git ref cloned during the build; CI passes
   a resolved `main` SHA so neurocommand changes invalidate the install layer
 - `NODE_TAR_VERSION`: patched `node-tar` version applied to every bundled

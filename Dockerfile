@@ -121,6 +121,7 @@ ARG GUACAMOLE_VERSION="1.6.0"
 ARG CODE_SERVER_VERSION="4.144.0"
 ARG SHELL_QUOTE_VERSION="1.12.0"
 ARG PROXY_ADDR_VERSION="2.0.8"
+ARG CROSS_SPAWN_VERSION="7.1.2"
 
 COPY --chmod=0755 scripts/apt_install_retry.sh /usr/local/bin/apt-install-retry
 
@@ -206,6 +207,8 @@ RUN set -eux; \
     npm update --no-audit --no-fund tar; \
     npm install --save-exact --ignore-scripts --no-audit --no-fund "proxy-addr@${PROXY_ADDR_VERSION}"; \
     test "$(node -p 'require("/opt/code-server/node_modules/proxy-addr/package.json").version')" = "${PROXY_ADDR_VERSION}"; \
+    npm install --save-exact --ignore-scripts --no-audit --no-fund "cross-spawn@${CROSS_SPAWN_VERSION}"; \
+    test "$(node -p 'require("/opt/code-server/node_modules/cross-spawn/package.json").version')" = "${CROSS_SPAWN_VERSION}"; \
     # Keep VS Code's nested shell-quote copy on the current audited release.
     shell_quote_tar="$(npm pack --silent "shell-quote@${SHELL_QUOTE_VERSION}")"; \
     shell_quote_dir="/opt/code-server/lib/vscode/node_modules/shell-quote"; \
@@ -713,8 +716,8 @@ RUN retry conda install --solver=libmamba -c conda-forge nb_conda_kernels \
 # jupyterlab-slurm source build needs jlpm and node on PATH).
 ARG BUST_CACHE_PIP=6
 ARG PIP_VERSION="26.2.2"
-ARG CERTIFI_VERSION="2026.10.23"
-ARG UV_VERSION="0.13.8"
+ARG CERTIFI_VERSION="2026.11.20"
+ARG UV_VERSION="0.13.14"
 ARG JUPYTER_AI_VERSION="3.2.0"
 ARG JUPYTER_COLLABORATION_VERSION="4.4.2"
 ARG JUPYTER_COLLABORATION_REF="3bf11cb7b271b554998105a11e6c9b8c3e376615"
@@ -722,7 +725,7 @@ ARG ASTRA_SPEC_VERSION="0.0.14"
 ARG ASTRA_TOOLS_VERSION="0.2.18"
 ARG ANYWIDGET_VERSION="0.11.0"
 ARG IPYNIIVUE_VERSION="2.4.4"
-ARG SNAKEMAKE_VERSION="9.27.1"
+ARG SNAKEMAKE_VERSION="9.27.2"
 ARG PYJWT_VERSION="2.15.1"
 ARG BROTLI_VERSION="1.2.1"
 ARG JUPYTER_BUILDER_VERSION
@@ -745,13 +748,13 @@ RUN --mount=type=bind,source=config/jupyter/patch_ipyniivue.py,target=/tmp/patch
     && runuser -u ${NB_USER} -- env "PATH=${PATH}" /opt/conda/bin/pip install --build-constraint /tmp/build-constraints.txt --upgrade \
     # Pin JupyterLab itself instead of inheriting the base image's release, so
     # upgrades are explicit and Renovate tracks them.
-    jupyterlab==4.6.6 \
+    jupyterlab==4.6.7 \
     datalad \
     nipype \
     niwrap \
     nbdev \
     nf-core \
-    pydra==1.0a12 \
+    pydra==1.0a13 \
     nipoppy \
     matplotlib \
     datalad-container \
@@ -774,7 +777,7 @@ RUN --mount=type=bind,source=config/jupyter/patch_ipyniivue.py,target=/tmp/patch
     jupyter-ai-acp-client==0.3.4 \
     jupyter-ai-chat-commands==0.0.4 \
     jupyter-ai-persona-manager==0.2.3 \
-    jupyter-ai-router==0.1.1 \
+    jupyter-ai-router==0.1.2 \
     jupyter-ai-tools==0.7.0 \
     # 0.3.2 still ships the issue #271 bug; the anchored build-time patch
     # below verifies its seams against every bump and fails loudly on a fix.
@@ -936,13 +939,18 @@ RUN --mount=type=bind,source=config/agents/patch_nbi.py,target=/tmp/patch_nbi.py
 # MyST 2.7.0 uses pnpm. Its published metadata requests @jupyter/ydoc 3.x,
 # while JupyterLab 4.6 provides 4.x, so compile against an exact current YDoc
 # and retain that exact version in both the manifest and lockfile.
+# patch_jupyterlab_myst.py backports upstream PR #301 (preventing duplicate H1
+# frontmatter headings) and restores JupyterLab 4.6 heading IDs and fragment
+# navigation until an upstream release >2.7.0 includes them.
 ARG MYST_PNPM_VERSION="11.28.10"
 ARG MYST_YDOC_VERSION="4.2.0"
-RUN MYST_VERSION="$(/opt/conda/bin/pip show jupyterlab_myst | awk '/^Version:/ {print $2}')" \
+RUN --mount=type=bind,source=config/jupyter/patch_jupyterlab_myst.py,target=/tmp/patch_jupyterlab_myst.py,ro \
+    MYST_VERSION="$(/opt/conda/bin/pip show jupyterlab_myst | awk '/^Version:/ {print $2}')" \
     && RISE_VERSION="$(/opt/conda/bin/pip show jupyterlab_rise | awk '/^Version:/ {print $2}')" \
     && MYST_PACKAGE_DIR="$(/opt/conda/bin/python -c 'import jupyterlab_myst, os; print(os.path.dirname(jupyterlab_myst.__file__))')" \
     && retry git clone --depth 1 --branch "v${MYST_VERSION}" https://github.com/jupyter-book/jupyterlab-myst.git /tmp/myst \
     && retry git clone --depth 1 --branch "v${RISE_VERSION}" https://github.com/jupyterlab-contrib/rise.git /tmp/rise \
+    && /opt/conda/bin/python /tmp/patch_jupyterlab_myst.py /tmp/myst \
     && cd /tmp/myst \
     && CI=true COREPACK_HOME=/tmp/myst-corepack corepack pnpm@${MYST_PNPM_VERSION} install --frozen-lockfile --store-dir /tmp/myst-pnpm-store \
     && CI=true COREPACK_HOME=/tmp/myst-corepack corepack pnpm@${MYST_PNPM_VERSION} add --save-exact "@jupyter/ydoc@${MYST_YDOC_VERSION}" --store-dir /tmp/myst-pnpm-store \
@@ -1071,10 +1079,13 @@ RUN echo "Installing neurocommand ref ${NEUROCOMMAND_REF}" \
 # drives this install via CODEX_PATH. Validate CLI upgrades with the actual T3
 # and ACP initialization probes; the adapter layer also enforces its declared
 # Codex dependency range.
-ARG CODEX_CLI_VERSION="0.172.0"
+ARG CODEX_CLI_VERSION="0.177.4"
 ARG CLAUDE_CODE_VERSION="2.1.316"
-RUN npm_config_cache=/tmp/npm-root-cache npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
-    && codex_installed_version="$(codex --version)" \
+# Even --version creates .codex/tmp. Keep the root build probe out of the
+# notebook user's profile so app-server can create its private state.
+RUN --mount=type=tmpfs,target=/root/.codex \
+    npm_config_cache=/tmp/npm-root-cache npm install -g "@openai/codex@${CODEX_CLI_VERSION}" \
+    && codex_installed_version="$(CODEX_HOME=/root/.codex codex --version)" \
     && test "$codex_installed_version" = "codex-cli ${CODEX_CLI_VERSION}" \
     && find "$(npm root -g)/@openai" -type f \( -name "*.js.map" -o -name "*.css.map" \) -delete \
     && rm -rf /root/.npm /tmp/npm-root-cache /home/${NB_USER}/.npm \
@@ -1147,9 +1158,9 @@ RUN set -eu; \
     cloudflared --version; \
     rm /tmp/t3-cloudflared
 
-ARG T3_CODE_VERSION="0.1.5"
-ARG T3_CODE_AMD64_SHA256="21d50dcc9c634221b11b58d6a94350d2c6ee36905737b054b11fa4eba295a98b"
-ARG T3_CODE_ARM64_SHA256="389362e2a349ea62b38d9bc708f4fca2381936cccb2d326b5fc5d074b072aef1"
+ARG T3_CODE_VERSION="0.1.16"
+ARG T3_CODE_AMD64_SHA256="f1ba7ef3a640126cfdffd328e2ddbc3d634aa251189889f10b2242a481d413ca"
+ARG T3_CODE_ARM64_SHA256="44663d582c950774ef9fb1507349d96102dd3e71f5b728a88e20acf67b447c04"
 RUN --mount=type=bind,source=config/agents/t3-provider-bin,target=/tmp/t3-provider-bin,ro \
     set -eux; \
     node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 24 || (major === 24 && minor < 10)) process.exit(1)'; \
@@ -1192,7 +1203,7 @@ RUN --mount=type=bind,source=config/agents/t3-provider-bin,target=/tmp/t3-provid
 # CODEX_CLI_VERSION rather than its bundled dependency. The
 # size assertion fails the build if a future adapter release relocates its
 # vendored binary and reintroduces the duplicate.
-ARG CODEX_ACP_VERSION="2.12.1"
+ARG CODEX_ACP_VERSION="2.14.1"
 # Set to the exact CODEX_CLI_VERSION only for a deliberate out-of-range
 # pairing validated by the installed ACP and T3 initialization probes.
 ARG CODEX_ACP_RANGE_EXCEPTION=""
@@ -1447,6 +1458,11 @@ ENV LMOD_PACKAGE_PATH=/opt/neurodesktop/lmod
 # jupyter_server_mcp embeds FastMCP, whose startup banner (an ASCII box with a
 # hosting ad) would otherwise land in the Jupyter server log on every boot.
 ENV FASTMCP_SHOW_SERVER_BANNER=0
+# Notebook Intelligence's 3-second disk-change watcher reloads open tabs
+# whenever disk mtime advances past contentsModel.last_modified. Under
+# jupyter-collaboration, server-side saves update the file on disk without
+# refreshing that client timestamp, triggering reload toasts while cells run.
+ENV NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY=force-off
 
 # Create defaults directory structure and copy default home files.
 # Mount individual files, not their directories: a whole-directory mount keys
@@ -1599,6 +1615,7 @@ RUN --mount=type=bind,source=config/jupyter/restore_home_defaults.sh,target=/tmp
     --mount=type=bind,source=config/agents/agent_profile.sh,target=/tmp/agents/agent_profile.sh,ro \
     --mount=type=bind,source=config/agents/neurodesk-agent-preflight,target=/tmp/agents/neurodesk-agent-preflight,ro \
     --mount=type=bind,source=config/agents/neurodesk-astra-provenance,target=/tmp/agents/neurodesk-astra-provenance,ro \
+    --mount=type=bind,source=config/agents/t3-agent-exec,target=/tmp/agents/t3-agent-exec,ro \
     --mount=type=bind,source=config/agents/codex,target=/tmp/agents/codex,ro \
     --mount=type=bind,source=config/agents/codex_exec,target=/tmp/agents/codex_exec,ro \
     --mount=type=bind,source=config/agents/opencode_prune_sessions.py,target=/tmp/agents/opencode_prune_sessions.py,ro \
@@ -1621,6 +1638,7 @@ RUN --mount=type=bind,source=config/jupyter/restore_home_defaults.sh,target=/tmp
     # compares a spec's container: with anything that ran, so publishing
     # through this helper is what makes the declaration checkable.
     && install -m 0755 -o root -g users /tmp/agents/neurodesk-astra-provenance /usr/local/bin/neurodesk-astra-provenance \
+    && install -m 0755 -o root -g root /tmp/agents/t3-agent-exec /opt/neurodesktop/t3-agent-exec \
     && install -m 0755 -o root -g root /tmp/agents/codex /usr/local/sbin/codex \
     && install -m 0755 -o root -g root /tmp/agents/codex_exec /opt/neurodesktop/codex-exec \
     && install -m 0755 -o root -g users /tmp/t3_neurodesk_setup.py /opt/neurodesktop/t3_neurodesk_setup.py \
@@ -1838,6 +1856,10 @@ RUN --mount=type=bind,source=config/jupyter/patch_jupyterlab_rise.py,target=/tmp
 RUN --mount=type=bind,source=config/jupyter/patch_jupyter_server_mcp.py,target=/tmp/patch_jupyter_server_mcp.py,ro \
     install -m 0755 -o root -g users /tmp/patch_jupyter_server_mcp.py /opt/neurodesktop/patch_jupyter_server_mcp.py \
     && /opt/conda/bin/python /opt/neurodesktop/patch_jupyter_server_mcp.py
+
+# The MCP extension writes a runtime record alongside Jupyter Server's own.
+RUN --mount=type=bind,source=config/jupyter/patch_docker_healthcheck.py,target=/tmp/patch_docker_healthcheck.py,ro \
+    /opt/conda/bin/python -I /tmp/patch_docker_healthcheck.py /etc/jupyter/docker_healthcheck.py
 
 # jupyter-ai-acp-client logs every streamed chunk and tool-call tick at INFO,
 # flooding the server log during any persona reply. Keep this anchored

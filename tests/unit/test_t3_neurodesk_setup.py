@@ -226,7 +226,7 @@ def test_missing_local_t3_explains_startup_requirement(wizard, monkeypatch):
     def failed_open(*args, **kwargs):
         raise OSError("connection refused")
     monkeypatch.setattr(wizard.urllib.request, "build_opener", lambda handler: SimpleNamespace(open=failed_open))
-    with pytest.raises(wizard.SetupError, match="starts automatically with Jupyter"):
+    with pytest.raises(wizard.SetupError, match="starts on demand"):
         wizard.t3_environment(3773)
 
 
@@ -314,3 +314,65 @@ def test_a_name_tailscale_disambiguated_is_kept(wizard, flow):
 def test_an_invalid_stable_device_name_is_refused(wizard, flow):
     with pytest.raises(SystemExit):
         wizard.main([*flow.argv, "--tailscale-hostname", "not a label"])
+
+
+def test_check_fails_fast_with_lazy_guidance_when_t3_is_idle(wizard, flow, monkeypatch, capsys):
+    def failed_open(*args, **kwargs):
+        raise OSError("connection refused")
+
+    sleep_calls = []
+    monkeypatch.undo()
+    monkeypatch.setattr(wizard.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(
+        wizard.urllib.request,
+        "build_opener",
+        lambda handler: SimpleNamespace(open=failed_open),
+    )
+    monkeypatch.setattr(wizard.time, "sleep", lambda s: sleep_calls.append(s))
+    assert wizard.main([*flow.argv, "--check"]) == 1
+    assert sleep_calls == [], "--check must fail fast without polling"
+    err = capsys.readouterr().err
+    assert "scigent.ai" in err
+    assert "NEURODESKTOP_T3_CODE_STARTUP_MODE=eager" in err
+
+
+def test_interactive_setup_waits_for_lazy_t3_to_start(wizard, monkeypatch, capsys):
+    attempts = []
+
+    def flaky(_port):
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise wizard.T3NotRunningError("T3 is not responding")
+        return {"environmentId": ENVIRONMENT}
+
+    monkeypatch.setattr(wizard, "t3_environment", flaky)
+    monkeypatch.setattr(wizard.time, "sleep", lambda _s: None)
+    descriptor = wizard.wait_for_t3_environment(3773, timeout=10.0, poll_interval=0.01)
+    assert descriptor == {"environmentId": ENVIRONMENT}
+    assert len(attempts) == 3
+    out = capsys.readouterr().out
+    assert "scigent.ai" in out
+    assert "NEURODESKTOP_T3_CODE_STARTUP_MODE=eager" in out
+
+
+def test_interactive_setup_fails_immediately_on_malformed_response(wizard, monkeypatch):
+    class BadResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _limit):
+            return b"not json"
+
+    sleep_calls = []
+    monkeypatch.setattr(
+        wizard.urllib.request,
+        "build_opener",
+        lambda handler: SimpleNamespace(open=lambda *a, **kw: BadResponse()),
+    )
+    monkeypatch.setattr(wizard.time, "sleep", lambda s: sleep_calls.append(s))
+    with pytest.raises(wizard.SetupError, match="invalid environment response"):
+        wizard.wait_for_t3_environment(3773, timeout=10.0, poll_interval=0.01)
+    assert sleep_calls == []

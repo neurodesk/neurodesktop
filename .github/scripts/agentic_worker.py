@@ -598,10 +598,12 @@ def prepare(kind, subject, repo, run_id, output):
         task["context"] = {"category": subject, "week": week}
     else:
         pr = api(f"repos/{repo}/pulls/{subject}")
+        head_sha = (pr.get("head") or {}).get("sha") or ""
         valid = (
             pr["state"] == "open" and pr["user"]["login"] == "github-actions[bot]"
             and (pr["head"].get("repo") or {}).get("full_name", "").lower() == repo.lower()
             and pr["head"]["ref"].startswith("agentic/")
+            and bool(re.fullmatch(r"[0-9a-f]{40}", head_sha))
             and "agentic-workflow" in {label["name"] for label in pr["labels"]}
         )
         commits = pages(f"repos/{repo}/pulls/{subject}/commits?per_page=100")
@@ -609,7 +611,7 @@ def prepare(kind, subject, repo, run_id, output):
             c["commit"]["message"].startswith(REVIEW_COMMIT) for c in commits
         ) >= MAX_REVIEW_COMMITS
         task["branch"] = pr["head"]["ref"]
-        task["base_sha"] = pr["head"]["sha"]
+        task["base_sha"] = head_sha
         issue_marker = re.fullmatch(r"<!-- neurodesktop-agentic:issue:([1-9]\d*) -->", (pr.get("body") or "").split("\n")[0])
         if valid and issue_marker:
             source_issue = api(f"repos/{repo}/issues/{issue_marker[1]}")
@@ -635,6 +637,14 @@ def prepare(kind, subject, repo, run_id, output):
             and (comment.get("body") or "").split("\n", 1)[0] == review_marker(task)
             for comment in task["context"]["comments"]
         )
+        if not task["skip"]:
+            # Snapshot frozen review tests from the trusted default-branch
+            # merge-base so newer unrelated main tests do not break an older PR.
+            comparison = api(f"repos/{repo}/compare/{base}...{task['base_sha']}")
+            merge_base = (comparison.get("merge_base_commit") or {}).get("sha")
+            if not isinstance(merge_base, str) or not re.fullmatch(r"[0-9a-f]{40}", merge_base):
+                raise ValueError("Could not determine trusted merge base for review validation")
+            task["validation_sha"] = merge_base
     task["context"] = bounded_context(task["context"])
     output.mkdir(parents=True, exist_ok=True)
     write_json(output / "task.json", task)
@@ -1005,6 +1015,20 @@ def publish(task, output, workspace):
             step_summary("superseded: PR closed during review")
             return None
     if result["outcome"] != "change":
+        if task["kind"] == "review":
+            if pr["state"] != "open" or not owned_pull(pr, repo) or pr["head"]["ref"] != task["branch"]:
+                raise ValueError("PR changed during review; refusing stale publication")
+            exact_ref = f"refs/heads/{task['branch']}"
+            remote = git("ls-remote", "origin", exact_ref, cwd=workspace)
+            remote_sha = next(
+                (line.split("\t", 1)[0] for line in remote.splitlines() if line.endswith("\t" + exact_ref)),
+                None,
+            )
+            if remote_sha is None:
+                raise ValueError("PR branch disappeared during review")
+            if pr["head"].get("sha") != task["base_sha"] or remote_sha != task["base_sha"]:
+                step_summary(f"superseded: PR branch moved past `{task['base_sha']}` during review")
+                return None
         check_publication_incident(task)
         if task.get("incident"):
             result = nonclosing_result(result, task)
@@ -1039,8 +1063,8 @@ def publish(task, output, workspace):
             step_summary("superseded: PR closed during review")
             return None
         issue_task = {**task, "kind": "issue", "subject": task.get("incident_subject", task["subject"])}
-        if pr["state"] != "open" or not owned_pull(pr, repo) or (
-            task.get("incident") and (not incident_pull(pr, issue_task) or pr["head"]["ref"] != task["branch"])
+        if pr["state"] != "open" or not owned_pull(pr, repo) or pr["head"]["ref"] != task["branch"] or (
+            task.get("incident") and not incident_pull(pr, issue_task)
         ):
             raise ValueError("PR changed during review; refusing stale publication")
     git("checkout", "-B", task["branch"], task["base_sha"], cwd=workspace)

@@ -1,6 +1,6 @@
 """Authenticated, fixed-target proxy for the pinned T3 web client.
 
-T3 0.1.0 has no base-path option. Adapt only responses under this route;
+T3 0.1.16 has no base-path option. Adapt only responses under this route;
 never modify the installed client or claim root-level Jupyter routes.
 """
 from __future__ import annotations
@@ -126,11 +126,11 @@ def rewrite_client(body: bytes, content_type: str, path: str, prefix: str) -> by
                 ROUTER_ANCHOR,
                 "basepath:" + json.dumps(prefix[:-1]) + "," + ROUTER_ANCHOR,
             )
-        if re.fullmatch(r"/assets/index-[\w-]+\.js", path):
+        if re.fullmatch(r"/assets/preload-helper-[\w-]+\.js", path):
             if text.count(PRELOAD_ANCHOR) != 1:
                 raise ValueError("T3 asset loader changed; update the base-path adapter")
             text = text.replace(PRELOAD_ANCHOR, "return" + json.dumps(prefix) + "+e")
-        if re.fullmatch(r"/assets/assets-[\w-]+\.js", path):
+        if re.fullmatch(r"/assets/diffRendering-[\w-]+\.js", path):
             if text.count(ASSET_URL_ANCHOR) != 1:
                 raise ValueError("T3 file URL resolver changed; update the base-path adapter")
             text = text.replace(
@@ -174,6 +174,21 @@ class T3StatusHandler(APIHandler):
         self.finish({
             "state": service.state.value if service else "unavailable",
         })
+
+
+class T3StartHandler(APIHandler):
+    """Start an idle T3 sidecar on demand; leaves active or parked sidecars alone."""
+
+    def initialize(self, t3_app):
+        self.t3_app = t3_app
+
+    @web.authenticated
+    def post(self):
+        self.set_header("Cache-Control", "no-store")
+        if self.t3_app._supervisor is None:
+            raise web.HTTPError(503, reason="T3 Code is not configured.")
+        self.t3_app.ensure_started()
+        self.finish({"state": self.t3_app._supervisor.state.value})
 
 
 class T3RetryHandler(APIHandler):
@@ -243,9 +258,19 @@ class T3ProxyHandler(ProxyHandler):
 
     def _rewrite(self, response, path):
         if response.code == 200:
-            response.body = rewrite_client(
-                response.body, response.headers.get("Content-Type", ""), path, self.prefix
-            )
+            content_type = response.headers.get("Content-Type", "")
+            original = response.body
+            response.body = rewrite_client(original, content_type, path, self.prefix)
+            # Only the adapted T3 app shell may be framed by its own Jupyter
+            # origin. Leave previews, OAuth pages and unknown policies intact.
+            if (
+                content_type.split(";", 1)[0] == "text/html"
+                and response.body != original
+                and response.headers.get("Content-Security-Policy") == "frame-ancestors 'none'"
+                and response.headers.get("X-Frame-Options") == "DENY"
+            ):
+                response.headers["Content-Security-Policy"] = "frame-ancestors 'self'"
+                response.headers["X-Frame-Options"] = "SAMEORIGIN"
         # Rewritten bundles must not use upstream's immutable cache validators.
         response.headers["Cache-Control"] = "no-store"
         for header in ("ETag", "Last-Modified", "Content-Length"):

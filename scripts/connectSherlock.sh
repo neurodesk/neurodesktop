@@ -959,7 +959,20 @@ add_slurm_bind() {
 if [ -d "${NEURODESKTOP_START_DIR}" ]; then
     add_slurm_bind "${NEURODESKTOP_START_DIR}:${NEURODESKTOP_START_DIR}"
 fi
-HOST_SLURM_CONF="${SLURM_CONF:-/etc/slurm/slurm.conf}"
+HOST_SLURM_CONF="${SLURM_CONF:-}"
+if [ -z "${HOST_SLURM_CONF}" ]; then
+    for candidate_conf in \
+        /etc/slurm/slurm.conf \
+        /run/slurm/conf/slurm.conf \
+        /etc/slurm-llnl/slurm.conf
+    do
+        if [ -r "${candidate_conf}" ]; then
+            HOST_SLURM_CONF="${candidate_conf}"
+            break
+        fi
+    done
+fi
+HOST_SLURM_CONF="${HOST_SLURM_CONF:-/etc/slurm/slurm.conf}"
 HOST_SLURM_CONF_DIR=/etc/slurm
 if [ -n "${HOST_SLURM_CONF}" ]; then
     HOST_SLURM_CONF_DIR=$(dirname -- "${HOST_SLURM_CONF}")
@@ -980,20 +993,152 @@ elif [ -d "${HOST_SLURM_CONF_DIR}" ]; then
     add_slurm_bind "${HOST_SLURM_CONF_DIR}:${CONTAINER_SLURM_CONF_DIR}"
 fi
 
-SLURM_PLUGIN_DIRS_RAW=""
-if [ -r "${HOST_SLURM_CONF_REAL}" ]; then
-    SLURM_PLUGIN_DIRS_RAW=$(awk -F= '/^[[:space:]]*PluginDir[[:space:]]*=/{print $2}' "${HOST_SLURM_CONF_REAL}" | tail -n 1 | tr -d '[:space:]')
-fi
-if [ -z "${SLURM_PLUGIN_DIRS_RAW}" ] && [ -n "${SLURM_PLUGIN_DIR:-}" ]; then
-    SLURM_PLUGIN_DIRS_RAW="${SLURM_PLUGIN_DIR}"
-fi
+resolve_slurm_cmd_path() {
+    local slurm_cmd_name="$1"
+    local slurm_cmd_path=""
+    slurm_cmd_path=$(type -P "${slurm_cmd_name}" 2>/dev/null || true)
+    if [ -z "${slurm_cmd_path}" ]; then
+        for candidate in /usr/bin /usr/local/bin /bin /usr/sbin /sbin; do
+            if [ -x "${candidate}/${slurm_cmd_name}" ]; then
+                slurm_cmd_path="${candidate}/${slurm_cmd_name}"
+                break
+            fi
+        done
+    fi
+    echo "${slurm_cmd_path}"
+}
+parse_slurm_plugin_dir_value() {
+    awk '
+        /^[[:space:]]*#/ { next }
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            if (tolower(line) ~ /^plugindir[[:space:]]*=/) {
+                sub(/^[^=]*=/, "", line)
+                sub(/[[:space:]]*#.*$/, "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                first = substr(line, 1, 1)
+                last = substr(line, length(line), 1)
+                if (length(line) >= 2 && first == last && (first == "\"" || first == "\047")) {
+                    line = substr(line, 2, length(line) - 2)
+                }
+                val = line
+            }
+        }
+        END {
+            if (val != "" && val != "(null)") {
+                print val
+            }
+        }
+    '
+}
+has_existing_plugin_dir() {
+    local raw_dirs="$1"
+    local dir_list=()
+    local dir
+    local old_ifs="${IFS}"
+    [ -n "${raw_dirs}" ] || return 1
+    IFS=':'
+    read -r -a dir_list <<< "${raw_dirs}"
+    IFS="${old_ifs}"
+    for dir in "${dir_list[@]}"; do
+        if [ -n "${dir}" ] && [ -d "${dir}" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+resolve_slurm_plugin_dirs() {
+    local conf_path="$1"
+    local fallback_dirs_raw="${2:-/usr/lib64/slurm:/usr/lib/slurm:/usr/lib/x86_64-linux-gnu/slurm-wlm:/usr/lib/x86_64-linux-gnu/slurm:/usr/lib/aarch64-linux-gnu/slurm-wlm:/usr/lib/aarch64-linux-gnu/slurm}"
+    local candidate=""
+    local scontrol_path=""
+    local probe_cmd probe_path libslurm_path libslurm_dir
+    local fallback_dirs=()
+    local std_dir
+    local old_ifs="${IFS}"
+
+    # Authoritative source: host scontrol resolves compiled-in defaults
+    # (such as /usr/lib64/slurm on RHEL/Rocky), include directives, and
+    # configless Slurm configs.
+    scontrol_path=$(resolve_slurm_cmd_path scontrol)
+    if [ -n "${scontrol_path}" ] && [ -x "${scontrol_path}" ]; then
+        if [ -n "${conf_path}" ] && [ -r "${conf_path}" ]; then
+            if command -v timeout >/dev/null 2>&1; then
+                candidate=$(SLURM_CONF="${conf_path}" timeout 5 "${scontrol_path}" show config 2>/dev/null | parse_slurm_plugin_dir_value || true)
+            else
+                candidate=$(SLURM_CONF="${conf_path}" "${scontrol_path}" show config 2>/dev/null | parse_slurm_plugin_dir_value || true)
+            fi
+        else
+            if command -v timeout >/dev/null 2>&1; then
+                candidate=$(timeout 5 "${scontrol_path}" show config 2>/dev/null | parse_slurm_plugin_dir_value || true)
+            else
+                candidate=$("${scontrol_path}" show config 2>/dev/null | parse_slurm_plugin_dir_value || true)
+            fi
+        fi
+        if has_existing_plugin_dir "${candidate}"; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    fi
+
+    if [ -r "${conf_path}" ]; then
+        candidate=$(parse_slurm_plugin_dir_value < "${conf_path}" || true)
+        if has_existing_plugin_dir "${candidate}"; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    fi
+
+    if [ -n "${SLURM_PLUGIN_DIR:-}" ] && has_existing_plugin_dir "${SLURM_PLUGIN_DIR}"; then
+        printf '%s\n' "${SLURM_PLUGIN_DIR}"
+        return 0
+    fi
+
+    # Infer the host build's pkglibdir from libslurmfull.so when scontrol is
+    # unavailable and slurm.conf omits PluginDir.
+    if command -v ldd >/dev/null 2>&1; then
+        for probe_cmd in sinfo scontrol; do
+            probe_path=$(resolve_slurm_cmd_path "${probe_cmd}")
+            [ -n "${probe_path}" ] && [ -x "${probe_path}" ] || continue
+            libslurm_path=$(ldd "${probe_path}" 2>/dev/null | awk '$1 ~ /^libslurmfull/ && $2 == "=>" && $3 ~ /^\// {print $3; exit}')
+            if [ -n "${libslurm_path}" ]; then
+                libslurm_dir=$(dirname -- "${libslurm_path}")
+                if [ -d "${libslurm_dir}" ]; then
+                    printf '%s\n' "${libslurm_dir}"
+                    return 0
+                fi
+            fi
+        done
+    fi
+
+    IFS=':'
+    read -r -a fallback_dirs <<< "${fallback_dirs_raw}"
+    IFS="${old_ifs}"
+    for std_dir in "${fallback_dirs[@]}"; do
+        if [ -n "${std_dir}" ] && [ -d "${std_dir}" ] && \
+           find -L "${std_dir}" -maxdepth 1 -type f -name '*.so*' 2>/dev/null | head -n 1 | grep -q .; then
+            printf '%s\n' "${std_dir}"
+            return 0
+        fi
+    done
+
+    return 0
+}
+
+SLURM_PLUGIN_DIRS=()
+SLURM_PLUGIN_DIRS_RAW=$(resolve_slurm_plugin_dirs "${HOST_SLURM_CONF_REAL}")
 if [ -n "${SLURM_PLUGIN_DIRS_RAW}" ]; then
     OLD_IFS="${IFS}"
     IFS=':'
-    read -r -a SLURM_PLUGIN_DIRS <<< "${SLURM_PLUGIN_DIRS_RAW}"
+    read -r -a RAW_SLURM_PLUGIN_DIRS <<< "${SLURM_PLUGIN_DIRS_RAW}"
     IFS="${OLD_IFS}"
-    for plugin_dir in "${SLURM_PLUGIN_DIRS[@]}"; do
+    for plugin_dir in "${RAW_SLURM_PLUGIN_DIRS[@]}"; do
+        while [ "${#plugin_dir}" -gt 1 ] && [[ "${plugin_dir}" == */ ]]; do
+            plugin_dir="${plugin_dir%/}"
+        done
         if [ -n "${plugin_dir}" ] && [ -d "${plugin_dir}" ]; then
+            SLURM_PLUGIN_DIRS+=("${plugin_dir}")
             add_slurm_bind "${plugin_dir}:${plugin_dir}"
         fi
     done
@@ -1011,20 +1156,6 @@ SLURM_WRAPPER_LIB_PATH="/opt/slurm-host-libs"
 SLURM_WRAPPER_BIN_PATH="/opt/slurm-host-bin"
 unset APPTAINERENV_PREPEND_PATH
 unset APPTAINERENV_PATH
-resolve_slurm_cmd_path() {
-    local slurm_cmd_name="$1"
-    local slurm_cmd_path=""
-    slurm_cmd_path=$(type -P "${slurm_cmd_name}" 2>/dev/null || true)
-    if [ -z "${slurm_cmd_path}" ]; then
-        for candidate in /usr/bin /usr/local/bin /bin /usr/sbin /sbin; do
-            if [ -x "${candidate}/${slurm_cmd_name}" ]; then
-                slurm_cmd_path="${candidate}/${slurm_cmd_name}"
-                break
-            fi
-        done
-    fi
-    echo "${slurm_cmd_path}"
-}
 resolve_host_cmd_path() {
     local cmd_name="$1"
     local cmd_path=""
@@ -1077,16 +1208,25 @@ copy_host_library_dep() {
     [ -r "${dep_path}" ] || return
     dep_base=$(basename "${dep_path}")
     case "${dep_base}" in
-        libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|ld-linux*.so.*)
+        libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libresolv.so.*|libutil.so.*|libanl.so.*|libnss_*.so.*|ld-linux*.so.*)
             return
             ;;
     esac
+    if [ -e "${SLURM_HOST_LIB_STAGING}/${dep_base}" ]; then
+        return
+    fi
     cp -Lf "${dep_path}" "${SLURM_HOST_LIB_STAGING}/${dep_base}" 2>/dev/null || true
 }
 resolve_missing_library_dep() {
     local dep_name="$1"
     local dep_path=""
     local dep_dir
+    for dep_dir in "${SLURM_PLUGIN_DIRS[@]}"; do
+        if [ -n "${dep_dir}" ] && [ -r "${dep_dir}/${dep_name}" ]; then
+            echo "${dep_dir}/${dep_name}"
+            return
+        fi
+    done
     if command -v ldconfig >/dev/null 2>&1; then
         dep_path=$(ldconfig -p 2>/dev/null | awk -v lib="${dep_name}" '$1 == lib {print $NF; exit}')
     fi
@@ -1104,20 +1244,23 @@ resolve_missing_library_dep() {
 }
 copy_binary_dependencies() {
     local bin_path="$1"
+    local ldd_output
     local dep_path
     local dep_name
     local resolved_path
+    ldd_output=$(ldd "${bin_path}" 2>/dev/null || true)
+    [ -n "${ldd_output}" ] || return
     while read -r dep_path; do
         [ -z "${dep_path}" ] && continue
         copy_host_library_dep "${dep_path}"
-    done < <(ldd "${bin_path}" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}')
+    done < <(printf '%s\n' "${ldd_output}" | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}')
     while read -r dep_name; do
         [ -z "${dep_name}" ] && continue
         resolved_path=$(resolve_missing_library_dep "${dep_name}")
         if [ -n "${resolved_path}" ]; then
             copy_host_library_dep "${resolved_path}"
         fi
-    done < <(ldd "${bin_path}" 2>/dev/null | awk '$2 == "=>" && $3 == "not" && $4 == "found" {print $1}')
+    done < <(printf '%s\n' "${ldd_output}" | awk '$2 == "=>" && $3 == "not" && $4 == "found" {print $1}')
 }
 copy_library_family_dependencies() {
     local lib_prefix="$1"
@@ -1252,7 +1395,7 @@ cmd=${slurm_cmd}|path=${cmd_path:-missing}|mtime=$(file_mtime_epoch "${cmd_path}
             while read -r plugin_file; do
                 [ -r "${plugin_file}" ] || continue
                 copy_binary_dependencies "${plugin_file}"
-            done < <(find "${plugin_dir}" -maxdepth 4 -type f -name '*.so*' 2>/dev/null)
+            done < <(find -L "${plugin_dir}" -maxdepth 4 -type f -name '*.so*' 2>/dev/null)
         done
 
         # lfs can dlopen Lustre libraries that may not appear in ldd output.

@@ -236,3 +236,32 @@ def test_acp_adapters_use_home_first_selectors_not_vendored_copies():
         " && test -x \"${CODEX_PATH}\" && test -x \"${CLAUDE_CODE_EXECUTABLE}\"'"
     )
     assert code == 0, output
+
+
+def test_nbi_refresh_open_files_policy_defaults_to_force_off():
+    """Jupyter Collaboration performs server-side saves that advance disk mtime
+    without updating each tab's contentsModel.last_modified; NBI's polling
+    watcher must default to force-off in the image environment."""
+    from notebook_intelligence.extension import _resolve_policy_with_env
+    from notebook_intelligence.feature_flags import (
+        POLICY_FORCE_OFF,
+        POLICY_USER_CHOICE,
+        resolve_feature_flag,
+    )
+
+    assert os.environ.get("NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY") == POLICY_FORCE_OFF
+    resolved = _resolve_policy_with_env(
+        "NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY", POLICY_USER_CHOICE
+    )
+    assert resolved == POLICY_FORCE_OFF
+    assert resolve_feature_flag(resolved, True) == (False, True)
+
+    code, output = run_cmd(
+        "bash -c 'unset NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY"
+        " && source /opt/neurodesktop/environment_variables.sh >/dev/null 2>&1"
+        " && test \"${NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY}\" = force-off"
+        " && NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY=user-choice"
+        " && source /opt/neurodesktop/environment_variables.sh >/dev/null 2>&1"
+        " && test \"${NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY}\" = user-choice'"
+    )
+    assert code == 0, output

@@ -163,8 +163,10 @@ checks those restrictions using the actual image. The controller reconstructs
 the candidate from its exact patch in a clean checkout. A second container
 validates that checkout with no account credentials and no network. Its
 default-branch test suite was snapshotted before the model ran and is mounted
-read-only. Review tasks preserve that trusted validation revision separately
-from the PR head they edit.
+read-only. Review tasks snapshot that trusted validation baseline from the
+merge-base of the default branch and the PR head, keeping the frozen suite on
+trusted default-branch history without failing on unrelated tests merged after
+the PR branched.
 It exercises the patched sources before the candidate suite runs, using
 trusted pytest configuration. Both suites run with the patched checkout as
 the working directory, so relative source paths resolve there while frozen
@@ -202,8 +204,10 @@ incident-linked reviews.
 For change outcomes, the publisher refreshes PR state after listing open PRs
 and before applying the patch, so closure during that lookup also supersedes
 the review.
-A review whose PR branch moved during the run ends without pushing or
-commenting; CodeRabbit's summary of the newer push starts its review.
+A review whose PR branch moved during the run ends successfully with a
+`superseded` step summary without pushing, changing PR text, or commenting
+across change, no-change, and blocked outcomes; CodeRabbit's summary of the
+newer push starts its review.
 Rerunning a failed publisher reconciles the same task branch and PR. Rerunning
 preparation skips an issue with an existing owned open PR. That distinction
 matters when publication failed after creating the PR. An unconditional

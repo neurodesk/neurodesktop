@@ -31,6 +31,17 @@ show response carries the real context length (e.g.
 "*.context_length" key; a model without any such key still raises and is
 skipped exactly as before.
 
+Claude Code lazy connect (server-side client):
+AIServiceManager.initialize() unconditionally constructs
+ClaudeCodeChatParticipant(self) on Jupyter Server startup, and
+ClaudeCodeClient.__init__() calls self.connect_in_background() even when
+Claude Code mode is disabled. That spawns an idle ~165 MiB `claude` CLI
+subprocess in every container. The patch gates that startup handshake on
+`self._host.nbi_config.claude_settings.get('enabled', False)` (matching
+`update_client()`), so disabled deployments avoid spawning `claude` while
+users who enable Claude Code mode still get background warmup and on-demand
+connect via `update_client()` / `_ensure_connected()`.
+
 Re-running is safe: patched files are detected via MARKER.
 """
 
@@ -50,6 +61,30 @@ OLLAMA_MARKER = "neurodesk-nbi-ollama-context-fallback"
 DEFAULT_OLLAMA_PROVIDER_GLOB = (
     "/opt/conda/lib/python3.*/site-packages/notebook_intelligence/"
     "llm_providers/ollama_llm_provider.py"
+)
+
+CLAUDE_MARKER = "neurodesk-nbi-claude-lazy-connect"
+
+DEFAULT_CLAUDE_MODULE_GLOB = (
+    "/opt/conda/lib/python3.*/site-packages/notebook_intelligence/claude.py"
+)
+
+# ClaudeCodeClient.__init__() in notebook_intelligence 6.3.0 calls
+# connect_in_background() unconditionally, even when Claude Code mode is off.
+CLAUDE_ANCHOR = (
+    "\n        # Connect on a background thread so JupyterLab's startup path isn't\n"
+    "        # blocked by the synchronous SDK handshake (#163). Callers that need\n"
+    "        # to wait for readiness (e.g. _ensure_connected from a chat request)\n"
+    "        # still call connect() directly and get the blocking behavior.\n"
+    "        self.connect_in_background()\n"
+)
+
+CLAUDE_REPLACEMENT = (
+    f"\n        # {CLAUDE_MARKER}\n"
+    "        # Only warm up the Claude CLI subprocess when Claude Code mode is enabled;\n"
+    "        # update_client() and _ensure_connected() connect on demand otherwise.\n"
+    "        if self._host.nbi_config.claude_settings.get('enabled', False):\n"
+    "            self.connect_in_background()\n"
 )
 
 # The context-window lookup as shipped in notebook_intelligence 6.3.0's
@@ -218,20 +253,69 @@ def apply_ollama_provider_patch(provider_glob):
     return True
 
 
+def patch_claude_module_text(text):
+    """Return (patched_text, changed). Raises ValueError when the file is
+    unpatched but the upstream anchor block cannot be found."""
+    if CLAUDE_MARKER in text:
+        return text, False
+
+    if text.count(CLAUDE_ANCHOR) != 1:
+        raise ValueError(
+            "the ClaudeCodeClient background-connect anchor no longer matches. "
+            "The notebook_intelligence Claude client changed; update patch_nbi.py "
+            "(or drop the Claude patch if upstream now gates startup on enabled)."
+        )
+
+    return text.replace(CLAUDE_ANCHOR, CLAUDE_REPLACEMENT, 1), True
+
+
+def apply_claude_module_patch(claude_glob):
+    claude_files = sorted(glob.glob(claude_glob))
+    if not claude_files:
+        print(
+            f"ERROR: no Claude client module found under {claude_glob}",
+            file=sys.stderr,
+        )
+        return False
+
+    for claude_file in claude_files:
+        with open(claude_file, encoding="utf-8") as fh:
+            text = fh.read()
+        try:
+            new_text, changed = patch_claude_module_text(text)
+        except ValueError as exc:
+            print(f"ERROR: {claude_file}: {exc}", file=sys.stderr)
+            return False
+        if not changed:
+            print(f"Claude lazy connect already patched in {claude_file}")
+            continue
+        with open(claude_file, "w", encoding="utf-8") as fh:
+            fh.write(new_text)
+        print(f"patched Claude lazy connect into {claude_file}")
+    return True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundles", metavar="GLOB", default=None)
     parser.add_argument("--ollama", metavar="GLOB", default=None)
+    parser.add_argument("--claude", metavar="GLOB", default=None)
     args = parser.parse_args(argv)
 
     # With explicit targets, patch only those (the unit tests exercise each
     # patch in isolation); with none, patch everything at the image defaults.
-    explicit = args.bundles is not None or args.ollama is not None
+    explicit = (
+        args.bundles is not None
+        or args.ollama is not None
+        or args.claude is not None
+    )
     ok = True
     if args.bundles is not None or not explicit:
         ok = apply_settings_bundle_patch(args.bundles or DEFAULT_BUNDLE_GLOB) and ok
     if args.ollama is not None or not explicit:
         ok = apply_ollama_provider_patch(args.ollama or DEFAULT_OLLAMA_PROVIDER_GLOB) and ok
+    if args.claude is not None or not explicit:
+        ok = apply_claude_module_patch(args.claude or DEFAULT_CLAUDE_MODULE_GLOB) and ok
     return 0 if ok else 1
 
 

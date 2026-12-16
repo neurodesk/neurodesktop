@@ -1,8 +1,10 @@
+from dataclasses import dataclass
 import errno
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -77,23 +79,28 @@ def test_dockerfiles_verify_the_installed_codex_version(
     check = " && ".join(
         line.strip().removeprefix("&& ").removesuffix(" \\")
         for line in dockerfile.splitlines()
-        if "$(codex --version)" in line or 'test "$codex_installed_version"' in line
+        if "codex_installed_version=" in line or 'test "$codex_installed_version"' in line
     )
     binary = tmp_path / "codex"
     binary.write_text(
-        f"#!/bin/sh\nprintf '%s\\n' 'codex-cli {reported_version or version}'\n"
+        "#!/bin/sh\n"
+        'printf "%s" "${CODEX_HOME:-$HOME/.codex}" > "$PROBE_HOME"\n'
+        f"printf '%s\\n' 'codex-cli {reported_version or version}'\n"
         f"exit {exit_code}\n"
     )
     binary.chmod(0o755)
 
     result = subprocess.run(
         ["/bin/sh", "-c", check],
-        env={"PATH": str(tmp_path), "CODEX_CLI_VERSION": version},
+        env={"PATH": str(tmp_path), "CODEX_CLI_VERSION": version,
+             "HOME": "/home/jovyan", "PROBE_HOME": str(tmp_path / "probe-home")},
         capture_output=True,
         text=True,
     )
 
     assert (result.returncode == 0) is accepted, result.stderr
+    if dockerfile_path == "Dockerfile":
+        assert (tmp_path / "probe-home").read_text() == "/root/.codex"
 
 
 def test_codex_version_probe_keeps_stderr_diagnostics_separate(tmp_path):
@@ -383,7 +390,7 @@ def test_opencode_machine_commands_bypass_interactive_setup(tmp_path, args):
 
 
 
-def run_pty_command(args, input_text, cwd, env, timeout=15):
+def run_pty_command(args, input_text, cwd, env, timeout=15, umask=-1):
     """Run an interactive wrapper under a PTY and collect combined output."""
     import pty
     import select
@@ -397,6 +404,7 @@ def run_pty_command(args, input_text, cwd, env, timeout=15):
         stdout=slave_fd,
         stderr=slave_fd,
         close_fds=True,
+        umask=umask,
     )
     os.close(slave_fd)
 
@@ -1797,6 +1805,272 @@ def test_opencode_brain_researcher_prompt_skipped_when_token_exists(tmp_path):
     )
     brain_cfg = user_config["mcp"]["servers"]["brain-researcher"]
     assert "disabled" not in brain_cfg
+
+
+@dataclass(frozen=True)
+class _IsolatedCredentialFlow:
+    wrapper: Path
+    home_dir: Path
+    env: dict[str, str]
+    pty_input: str
+    env_var: str
+    expected_value: str
+    saved_marker: str
+    warning_marker: str
+    other_var: str
+
+
+def _seed_permissive_bashrc(home_dir, extra_lines=""):
+    """Create a permissive ~/.bashrc containing unrelated user settings."""
+    bashrc_path = home_dir / ".bashrc"
+    bashrc_path.write_text(
+        f"export USER_SETTING=keep-me\n{extra_lines}",
+        encoding="utf-8",
+    )
+    bashrc_path.chmod(0o644)
+    return bashrc_path
+
+
+def _write_credential_check_fake_opencode(tmp_path, env_var, expected_value):
+    """Replace fake-opencode with a script that checks one env var without printing it."""
+    fake_opencode = tmp_path / "fake-opencode"
+    fake_opencode.write_text(
+        "#!/bin/sh\n"
+        f'if [ "${{{env_var}:-}}" = "{expected_value}" ]; then\n'
+        '    echo "CREDENTIAL_EXPORTED=1"\n'
+        "else\n"
+        '    echo "CREDENTIAL_EXPORTED=0"\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    fake_opencode.chmod(0o755)
+
+
+def _prepare_isolated_opencode_credential_flow(tmp_path, credential):
+    """Prepare an OpenCode wrapper run that persists exactly one managed credential."""
+    test_wrapper, home_dir, env = make_opencode_litellm_wrapper(tmp_path)
+    if credential == "neurodesk_api_key":
+        env["BR_MCP_TOKEN"] = "preexisting-token"
+        return _IsolatedCredentialFlow(
+            wrapper=test_wrapper,
+            home_dir=home_dir,
+            env=env,
+            pty_input="neurodesk-test-key\n2\n",
+            env_var="NEURODESK_API_KEY",
+            expected_value="neurodesk-test-key",
+            saved_marker="Saved NEURODESK_API_KEY",
+            warning_marker="Warning: failed to save key to",
+            other_var="BR_MCP_TOKEN",
+        )
+    if credential == "br_mcp_token":
+        env["NEURODESK_API_KEY"] = "neurodesk-test-key"
+        env["OPENCODE_MODEL_PROFILE"] = "neurodesk"
+        return _IsolatedCredentialFlow(
+            wrapper=test_wrapper,
+            home_dir=home_dir,
+            env=env,
+            pty_input="y\nbr-mcp-test-token\n",
+            env_var="BR_MCP_TOKEN",
+            expected_value="br-mcp-test-token",
+            saved_marker="Saved BR_MCP_TOKEN",
+            warning_marker="Warning: failed to save token to",
+            other_var="NEURODESK_API_KEY",
+        )
+    raise ValueError(f"Unknown credential flow: {credential}")
+
+
+@pytest.mark.parametrize("credential", ["neurodesk_api_key", "br_mcp_token"])
+@pytest.mark.parametrize(
+    "existing_bashrc",
+    [False, True],
+    ids=["new-file", "permissive-existing-file"],
+)
+def test_opencode_credential_bashrc_permissions(tmp_path, credential, existing_bashrc):
+    """Verify saving either managed credential independently restricts ~/.bashrc to 0600."""
+    flow = _prepare_isolated_opencode_credential_flow(tmp_path, credential)
+    bashrc_path = flow.home_dir / ".bashrc"
+    if existing_bashrc:
+        _seed_permissive_bashrc(flow.home_dir)
+
+    returncode, output = run_pty_command(
+        [str(flow.wrapper)],
+        flow.pty_input,
+        cwd=tmp_path,
+        env=flow.env,
+        umask=0o022,
+    )
+
+    assert returncode == 0, output
+    assert flow.saved_marker in output
+    assert stat.S_IMODE(bashrc_path.stat().st_mode) == 0o600
+
+    bashrc = bashrc_path.read_text(encoding="utf-8")
+    assert f"export {flow.env_var}='{flow.expected_value}'" in bashrc
+    assert flow.other_var not in bashrc
+    if existing_bashrc:
+        assert "export USER_SETTING=keep-me" in bashrc
+
+
+@pytest.mark.parametrize(
+    ("extra_lines", "expected_mode"),
+    [
+        ("", 0o644),
+        ("export NEURODESK_API_KEY='existing-key'\n", 0o600),
+        ("NEURODESK_API_KEY='existing-key'\n", 0o600),
+    ],
+    ids=["without-credentials", "with-exported-api-key", "with-bare-api-key"],
+)
+def test_opencode_decline_bashrc_permissions(tmp_path, extra_lines, expected_mode):
+    """Verify declining Brain Researcher MCP preserves mode unless a credential is present."""
+    test_wrapper, home_dir, env = make_opencode_litellm_wrapper(tmp_path)
+    bashrc_path = _seed_permissive_bashrc(home_dir, extra_lines=extra_lines)
+
+    returncode, output = _run_opencode_with_model_profile(
+        test_wrapper, env, tmp_path
+    )
+
+    assert returncode == 0, output
+    assert "Skipping Brain Researcher MCP setup" in output
+    assert stat.S_IMODE(bashrc_path.stat().st_mode) == expected_mode
+
+    bashrc = bashrc_path.read_text(encoding="utf-8")
+    assert "# BR_MCP_DECLINED" in bashrc
+    assert "export USER_SETTING=keep-me" in bashrc
+
+
+@pytest.mark.parametrize("credential", ["neurodesk_api_key", "br_mcp_token"])
+def test_opencode_credential_chmod_failure(tmp_path, credential):
+    """Verify chmod failure aborts credential persistence without leaking temp files."""
+    flow = _prepare_isolated_opencode_credential_flow(tmp_path, credential)
+    bashrc_path = _seed_permissive_bashrc(flow.home_dir)
+    original_contents = bashrc_path.read_text(encoding="utf-8")
+
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    flow.env["TMPDIR"] = str(tmpdir)
+    _write_credential_check_fake_opencode(tmp_path, flow.env_var, flow.expected_value)
+
+    real_chmod = shutil.which("chmod")
+    assert real_chmod is not None
+    fake_chmod = tmp_path / "bin" / "chmod"
+    fake_chmod.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do\n'
+        f'    if [ "$arg" = "{bashrc_path}" ]; then\n'
+        '        echo "chmod: simulated failure" >&2\n'
+        "        exit 1\n"
+        "    fi\n"
+        "done\n"
+        f'exec "{real_chmod}" "$@"\n',
+        encoding="utf-8",
+    )
+    fake_chmod.chmod(0o755)
+
+    returncode, output = run_pty_command(
+        [str(flow.wrapper)],
+        flow.pty_input,
+        cwd=tmp_path,
+        env=flow.env,
+        umask=0o022,
+    )
+
+    assert returncode == 0, output
+    assert flow.warning_marker in output
+    assert flow.saved_marker not in output
+    assert "CREDENTIAL_EXPORTED=1" in output
+    assert bashrc_path.read_text(encoding="utf-8") == original_contents
+    assert stat.S_IMODE(bashrc_path.stat().st_mode) == 0o644
+    assert list(tmpdir.iterdir()) == []
+
+
+def test_opencode_bashrc_preserves_non_utf8_bytes_and_hardens_symlink_target(tmp_path):
+    """Verify non-UTF-8 bytes survive filtering and symlinked ~/.bashrc targets are tightened."""
+    flow = _prepare_isolated_opencode_credential_flow(tmp_path, "neurodesk_api_key")
+    target_path = tmp_path / "real-bashrc"
+    target_path.write_bytes(b"# latin1 \xe9 comment\nexport USER_SETTING=keep-me\n")
+    target_path.chmod(0o644)
+    bashrc_path = flow.home_dir / ".bashrc"
+    bashrc_path.symlink_to(target_path)
+
+    returncode, output = run_pty_command(
+        [str(flow.wrapper)],
+        flow.pty_input,
+        cwd=tmp_path,
+        env=flow.env,
+        umask=0o022,
+    )
+
+    assert returncode == 0, output
+    assert flow.saved_marker in output
+    assert bashrc_path.is_symlink()
+    assert stat.S_IMODE(target_path.stat().st_mode) == 0o600
+    raw_bytes = target_path.read_bytes()
+    assert b"# latin1 \xe9 comment\n" in raw_bytes
+    assert b"export USER_SETTING=keep-me\n" in raw_bytes
+    assert b"export NEURODESK_API_KEY='neurodesk-test-key'\n" in raw_bytes
+
+
+def test_opencode_bashrc_rejects_non_regular_destination(tmp_path):
+    """Verify credential persistence refuses non-regular ~/.bashrc targets safely."""
+    flow = _prepare_isolated_opencode_credential_flow(tmp_path, "neurodesk_api_key")
+    bashrc_dir = flow.home_dir / ".bashrc"
+    bashrc_dir.mkdir()
+
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    flow.env["TMPDIR"] = str(tmpdir)
+    _write_credential_check_fake_opencode(tmp_path, flow.env_var, flow.expected_value)
+
+    returncode, output = run_pty_command(
+        [str(flow.wrapper)],
+        flow.pty_input,
+        cwd=tmp_path,
+        env=flow.env,
+        umask=0o022,
+    )
+
+    assert returncode == 0, output
+    assert flow.warning_marker in output
+    assert flow.saved_marker not in output
+    assert "CREDENTIAL_EXPORTED=1" in output
+    assert bashrc_dir.is_dir()
+    assert list(tmpdir.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    os.geteuid() == 0,
+    reason="root can read mode 0000 files",
+)
+def test_opencode_bashrc_preserves_unreadable_file_on_grep_error(tmp_path):
+    """Verify read errors during filtering abort instead of wiping ~/.bashrc."""
+    flow = _prepare_isolated_opencode_credential_flow(tmp_path, "neurodesk_api_key")
+    bashrc_path = _seed_permissive_bashrc(flow.home_dir)
+    bashrc_path.chmod(0o000)
+
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    flow.env["TMPDIR"] = str(tmpdir)
+    _write_credential_check_fake_opencode(tmp_path, flow.env_var, flow.expected_value)
+
+    try:
+        returncode, output = run_pty_command(
+            [str(flow.wrapper)],
+            flow.pty_input,
+            cwd=tmp_path,
+            env=flow.env,
+            umask=0o022,
+        )
+
+        assert returncode == 0, output
+        assert flow.warning_marker in output
+        assert flow.saved_marker not in output
+        assert "CREDENTIAL_EXPORTED=1" in output
+        assert stat.S_IMODE(bashrc_path.stat().st_mode) == 0o000
+        assert list(tmpdir.iterdir()) == []
+        bashrc_path.chmod(0o600)
+        assert bashrc_path.read_text(encoding="utf-8") == "export USER_SETTING=keep-me\n"
+    finally:
+        bashrc_path.chmod(0o600)
 
 
 @pytest.mark.parametrize(

@@ -79,6 +79,17 @@ those two bundles against the image's JupyterLab 4.6 YDoc 4.1.1 contract. The
 image test requires both rebuilt extensions to report `OK` in `jupyter
 labextension list --verbose`.
 
+With Jupyter Collaboration active, the server persists notebook changes
+directly rather than through each browser tab's `contents.save()`, so
+`contentsModel.last_modified` does not advance on the client. Notebook
+Intelligence's open-file disk-change watcher polls every three seconds and
+reverts any non-dirty tab whose on-disk timestamp is newer, triggering repeated
+"`<path>` changed on disk and was reloaded" toasts while cells run. The image
+defaults `NBI_REFRESH_OPEN_FILES_ON_DISK_CHANGE_POLICY` to `force-off` in both
+`Dockerfile` and `environment_variables.sh` so the watcher stays off while
+still permitting explicit runtime overrides such as `user-choice` or
+`force-on`.
+
 Jupyter AI 3.1.x requires `jupyter-server-documents`; removing the package or
 disabling its server extension is not a supported fallback for this release.
 Its server-side notebook execution sends cell outputs over the Yjs WebSocket,

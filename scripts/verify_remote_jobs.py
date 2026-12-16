@@ -65,8 +65,14 @@ def main():
     run_id = prepared["run_id"]
     cli("stage", run_id)
     accepted = cli("submit", run_id)
-    assert accepted["state"] == "accepted", accepted
-    assert cli("submit", run_id)["job_id"] == accepted["job_id"]
+    if accepted["state"] != "accepted":
+        raise RuntimeError(f"submission was not accepted: {accepted}")
+    repeated = cli("submit", run_id)
+    if repeated["job_id"] != accepted["job_id"]:
+        raise RuntimeError(
+            f"repeated submission changed job ID: {accepted['job_id']} -> "
+            f"{repeated['job_id']}"
+        )
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         state = cli("status", run_id)
@@ -79,11 +85,15 @@ def main():
     else:
         raise RuntimeError(f"Timed out observing {run_id}; the job was not automatically cancelled")
     collection = cli("collect", run_id)
-    assert (Path(collection["path"]) / "mean.txt").read_text() == "2.000000\n"
+    collected_mean = (Path(collection["path"]) / "mean.txt").read_text()
+    if collected_mean != "2.000000\n":
+        raise RuntimeError(f"collected output has an unexpected mean: {collected_mean!r}")
     archive = cli("archive", run_id)
     offline = dict(env, GIT_SSH_COMMAND="/bin/false", GIT_ALLOW_PROTOCOL="file")
     execute(["neurodesk-jobs", "restore", archive["path"], root / "restored"], environment=offline)
-    assert (root / "restored/output/mean.txt").read_text() == "2.000000\n"
+    restored_mean = (root / "restored/output/mean.txt").read_text()
+    if restored_mean != "2.000000\n":
+        raise RuntimeError(f"restored output has an unexpected mean: {restored_mean!r}")
     print(json.dumps({"verified": True, "run_id": run_id, "archive": archive}), flush=True)
 
 

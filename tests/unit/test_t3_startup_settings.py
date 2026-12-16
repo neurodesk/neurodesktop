@@ -24,19 +24,22 @@ def profile(tmp_path):
     return policy, policy.base_dir / "userdata/settings.json"
 
 
-def test_fresh_preparation_applies_both_policies_and_stays_private(prepare, profile):
+def test_fresh_preparation_seeds_providers_and_stays_private(prepare, profile):
     policy, path = profile
     prepare(policy)
 
     assert json.loads(path.read_text()) == {
+        "defaultRuntimeMode": "auto-accept-edits",
         "providerInstances": {
             "codex": {"driver": "codex", "config": {
                 "binaryPath": str(policy.provider_bin / "codex"), "setupMode": "existing",
             }},
+            "antigravity": {"driver": "antigravity", "enabled": True, "config": {}},
+            "claudeAgent": {"driver": "claudeAgent",
+                            "config": {"binaryPath": str(policy.provider_bin / "claude")}},
             "opencode": {"driver": "opencode", "enabled": True,
                          "config": {"binaryPath": str(policy.provider_bin / "opencode")}},
         },
-        "enableProviderUpdateChecks": False,
     }
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.parent.stat().st_mode & 0o777 == 0o700
@@ -61,6 +64,25 @@ def test_migrates_bundled_codex_instance_in_place(prepare, profile, envelope):
     assert instances["work"] == second
 
 
+@pytest.mark.parametrize("mode", [None, "full-access", "approval-required", "auto"])
+def test_seeds_compatible_permissions_once_for_an_existing_bundled_profile(prepare, profile, mode):
+    policy, path = profile
+    path.parent.mkdir(parents=True)
+    original = {"providerInstances": {"codex": {"driver": "codex", "enabled": True, "config": {
+        "binaryPath": str(policy.provider_bin / "codex"), "setupMode": "existing",
+    }}}}
+    if mode:
+        original["defaultRuntimeMode"] = mode
+    path.write_text(json.dumps(original))
+    prepare(policy)
+    saved = json.loads(path.read_text())
+    assert saved.pop("defaultRuntimeMode") == (mode or "auto-accept-edits")
+    # Resetting to T3's own default drops this key on disk.
+    path.write_text(json.dumps(saved))
+    prepare(policy)
+    assert json.loads(path.read_text()) == saved
+
+
 @pytest.mark.parametrize("instance_id, envelope, extra_config", [
     ("codex", {}, {"setupMode": "managed"}),
     ("codex", {}, {"homePath": "/custom/home"}),
@@ -82,6 +104,7 @@ def test_keeps_configured_codex_instances(prepare, profile, instance_id, envelop
     assert {key: value for key, value in instances.items() if value["driver"] == "codex"} == {
         instance_id: original,
     }
+    assert "defaultRuntimeMode" not in json.loads(path.read_text())
 
 
 @pytest.mark.parametrize("provider_fields", [
@@ -90,28 +113,30 @@ def test_keeps_configured_codex_instances(prepare, profile, instance_id, envelop
     {"providerInstances": []},
     {"providerInstances": {"broken": None}},
 ])
-def test_unreadable_provider_fields_do_not_block_update_suppression(prepare, profile, provider_fields):
+def test_unreadable_provider_fields_leave_the_profile_untouched(prepare, profile, provider_fields):
     policy, path = profile
     path.parent.mkdir(parents=True)
     original = {**provider_fields, "theme": "user", "enableProviderUpdateChecks": True}
     path.write_text(json.dumps(original))
     prepare(policy)
 
-    assert json.loads(path.read_text()) == {**original, "enableProviderUpdateChecks": False}
+    assert json.loads(path.read_text()) == original
     assert list(path.parent.iterdir()) == [path]
 
 
-@pytest.mark.parametrize("value", [0, 1, None, "false"])
-def test_update_policy_requires_the_boolean_false(prepare, profile, value):
+@pytest.mark.parametrize("driver", ["antigravity", "claudeAgent"])
+@pytest.mark.parametrize("config", [{"enabled": False}, {"binaryPath": "/custom"}, {}])
+def test_preserves_legacy_user_provider(prepare, profile, driver, config):
     policy, path = profile
     path.parent.mkdir(parents=True)
-    original = {"providerInstances": {"broken": None}, "enableProviderUpdateChecks": value}
-    path.write_text(json.dumps(original))
+    original = {driver: config}
+    path.write_text(json.dumps({"providers": original}))
+
     prepare(policy)
 
     actual = json.loads(path.read_text())
-    assert actual["enableProviderUpdateChecks"] is False
-    assert actual["providerInstances"] == original["providerInstances"]
+    assert actual["providers"] == original
+    assert driver not in actual["providerInstances"]
 
 
 @pytest.mark.parametrize("content", [b"{invalid", b"\xff", b"[]", b"null", b"true", b'"user"'])
@@ -131,6 +156,8 @@ def test_unreadable_documents_keep_their_bytes_and_inode(prepare, profile, conte
     {"providerInstances": {
         "work": {"driver": "codex", "config": {"binaryPath": "/custom/codex"}},
         "other": {"driver": "opencode", "enabled": False},
+        "google": {"driver": "antigravity", "enabled": False},
+        "claude": {"driver": "claudeAgent", "enabled": False},
     }},
     {"providerInstances": {"broken": None}},
 ])
@@ -186,8 +213,7 @@ def test_preparation_reads_once_and_commits_only_when_needed(prepare, profile, m
         prepare(policy)
 
     assert reads == [path]
-    assert replacements == ([] if initial and initial.get("enableProviderUpdateChecks") is False else [path])
-    assert json.loads(path.read_text())["enableProviderUpdateChecks"] is False
+    assert replacements == ([] if initial and "providerInstances" in initial else [path])
     assert list(path.parent.iterdir()) == [path]
 
 

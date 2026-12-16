@@ -22,6 +22,10 @@ class SetupError(Exception):
     pass
 
 
+class T3NotRunningError(SetupError):
+    pass
+
+
 def private_directory(path):
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.geteuid():
@@ -59,16 +63,47 @@ def t3_environment(port):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(url, timeout=5) as response:
             data = json.loads(response.read(65536))
-        if not isinstance(data.get("environmentId"), str) or not data["environmentId"]:
-            raise ValueError()
-        return data
-    except (OSError, ValueError, AttributeError, urllib.error.URLError):
-        raise SetupError(
-            f"T3 is not responding at {url}. Wait for Jupyter to start and rerun setup. "
-            "T3 starts automatically with Jupyter; if it remains unavailable, "
-            "check the Jupyter server log. "
-            "For a custom T3 port, use --port."
+    except (OSError, urllib.error.URLError):
+        raise T3NotRunningError(
+            f"T3 is not responding at {url}. T3 starts on demand when you open "
+            "scigent.ai in the JupyterLab launcher. Open scigent.ai, wait for it "
+            "to finish starting, then rerun setup. For unattended restarts, set "
+            "NEURODESKTOP_T3_CODE_STARTUP_MODE=eager in the Jupyter server "
+            "environment. If T3 was started and remains unavailable, check the "
+            "Jupyter server log. For a custom T3 port, use --port."
         ) from None
+    except ValueError:
+        raise SetupError(
+            f"T3 returned an invalid environment response at {url}. "
+            "Check that --port points to the T3 server."
+        ) from None
+    if not isinstance(data, dict) or not isinstance(data.get("environmentId"), str) or not data["environmentId"]:
+        raise SetupError(
+            f"T3 returned an invalid environment response at {url}. "
+            "Check that --port points to the T3 server."
+        )
+    return data
+
+
+def wait_for_t3_environment(port, *, timeout=180.0, poll_interval=1.0):
+    try:
+        return t3_environment(port)
+    except T3NotRunningError as first_error:
+        print(
+            "T3 starts on demand and is not running yet. Open scigent.ai in the "
+            "JupyterLab launcher to start it (or set "
+            "NEURODESKTOP_T3_CODE_STARTUP_MODE=eager in the Jupyter server "
+            "environment for unattended restarts)."
+        )
+        print("Waiting for T3 to respond (Ctrl-C to cancel)...")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(poll_interval)
+            try:
+                return t3_environment(port)
+            except T3NotRunningError:
+                pass
+        raise first_error from None
 
 
 def ensure_daemon(tailscaled, ts, socket, state_dir):
@@ -239,7 +274,7 @@ def setup(args):
     if missing:
         raise SetupError(f"Missing binaries: {', '.join(missing)}. Use a Neurodesktop image that includes Tailscale and T3.")
     print("1. Check the T3 server")
-    descriptor = t3_environment(args.port)
+    descriptor = t3_environment(args.port) if args.check else wait_for_t3_environment(args.port)
     check_pairing_identity(args.base_dir, descriptor["environmentId"])
     print("T3 is responding.")
     ts = [binaries["tailscale"], f"--socket={args.socket}"]

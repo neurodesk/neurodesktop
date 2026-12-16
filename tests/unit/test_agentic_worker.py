@@ -148,7 +148,7 @@ def test_maintenance_does_not_recreate_closed_weekly_proposal(worker, github, tm
     assert worker.prepare("maintenance", "security", "owner/repo", "100", tmp_path)["skip"]
 
 
-def review_context(github, pr, count=0):
+def review_context(github, pr, count=0, merge_base="c" * 40):
     responses, _ = github
     responses.update({
         "repos/owner/repo/pulls/42": pr,
@@ -160,6 +160,9 @@ def review_context(github, pr, count=0):
             "commit_id": pr["head"]["sha"], "state": "COMMENTED",
         }],
         "repos/owner/repo/pulls/42/comments?per_page=100": [],
+        f"repos/owner/repo/compare/{'a' * 40}...{pr['head']['sha']}": {
+            "merge_base_commit": {"sha": merge_base},
+        },
     })
 
 
@@ -169,7 +172,46 @@ def test_review_has_three_commit_bound(worker, github, tmp_path, count, skip):
     task = worker.prepare("review", "42", "owner/repo", "100", tmp_path)
     assert task["skip"] is skip
     assert task["base_sha"] == "b" * 40
-    assert task["validation_sha"] == "a" * 40
+    assert task["validation_sha"] == ("a" * 40 if skip else "c" * 40)
+
+
+@pytest.mark.parametrize("comparison", [{}, {"merge_base_commit": {}}, {"merge_base_commit": {"sha": "not-a-sha"}}])
+def test_review_prepare_requires_valid_merge_base_sha(worker, github, tmp_path, comparison):
+    review_context(github, pull())
+    github[0][f"repos/owner/repo/compare/{'a' * 40}...{'b' * 40}"] = comparison
+    with pytest.raises(ValueError, match="merge base"):
+        worker.prepare("review", "42", "owner/repo", "100", tmp_path)
+
+
+def test_review_validation_baseline_uses_merge_base_without_newer_main_tests(worker, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    worker.git("init", "-b", "main", cwd=repo)
+    worker.git("config", "user.name", "Test", cwd=repo)
+    worker.git("config", "user.email", "test@example.com", cwd=repo)
+    (repo / "tests" / "unit").mkdir(parents=True)
+    (repo / "tests" / "testlib.py").write_text("BASE = True\n")
+    (repo / "tests" / "unit" / "test_base.py").write_text("def test_base():\n    assert True\n")
+    worker.git("add", "--all", cwd=repo)
+    worker.git("commit", "-m", "Base main", cwd=repo)
+    merge_base = worker.git("rev-parse", "HEAD", cwd=repo)
+
+    worker.git("checkout", "-b", "agentic/pr", cwd=repo)
+    (repo / "tests" / "unit" / "test_pr.py").write_text("def test_pr():\n    assert True\n")
+    worker.git("add", "--all", cwd=repo)
+    worker.git("commit", "-m", "PR change", cwd=repo)
+
+    worker.git("checkout", "main", cwd=repo)
+    (repo / "tests" / "unit" / "test_newer_main.py").write_text("def test_newer_main():\n    assert False\n")
+    worker.git("add", "--all", cwd=repo)
+    worker.git("commit", "-m", "Newer unrelated main feature", cwd=repo)
+    worker.git("checkout", "agentic/pr", cwd=repo)
+
+    baseline = tmp_path / "baseline"
+    worker.snapshot_validation_baseline(repo, merge_base, baseline)
+    assert (baseline / "tests" / "unit" / "test_base.py").is_file()
+    assert not (baseline / "tests" / "unit" / "test_newer_main.py").exists()
+    assert not (baseline / "tests" / "unit" / "test_pr.py").exists()
 
 
 @pytest.mark.parametrize("pr", [
@@ -993,15 +1035,78 @@ def test_review_deduplicates_completed_head_by_trusted_marker(worker, github, tm
 def test_review_without_patch_records_head_once(worker, proposal, publisher_api, monkeypatch, outcome):
     task, output, repo, _ = proposal
     task["kind"] = "review"
+    worker.git("push", "origin", f"HEAD:refs/heads/{task['branch']}", cwd=repo)
     original_api = publisher_api[2]
+    pr = pull(number=42, head={**pull()["head"], "sha": task["base_sha"]})
     monkeypatch.setattr(worker, "api", lambda path, payload=None: (
-        pull(number=42) if path == "repos/owner/repo/pulls/42" else original_api(path, payload)))
+        pr if path == "repos/owner/repo/pulls/42" else original_api(path, payload)))
     worker.write_json(output / "result.json", valid_result(outcome=outcome))
     worker.publish(task, output, repo)
     worker.publish({**task, "run_id": "101"}, output, repo)
     bodies = [payload["body"] for path, payload in publisher_api[0] if path.endswith("/comments")]
     assert len(bodies) == 1
     assert bodies[0].startswith(worker.review_marker(task) + "\n")
+
+
+@pytest.mark.parametrize("outcome", ["no_change", "blocked"])
+@pytest.mark.parametrize("incident", [False, True])
+@pytest.mark.parametrize("source", ["pr_head", "remote"])
+def test_review_without_patch_is_superseded_when_branch_moves(
+    worker, proposal, publisher_api, monkeypatch, tmp_path, outcome, incident, source,
+):
+    task, output, repo, remote = proposal
+    task["kind"] = "review"
+    issue, binding = workflow_incident()
+    if incident:
+        task.update(incident=binding, incident_subject="7")
+    worker.git("checkout", "-b", task["branch"], cwd=repo)
+    if source == "remote":
+        (repo / "file.txt").write_text("Human changes\n")
+        worker.git("commit", "-am", "Human revision", cwd=repo)
+    worker.git("push", "origin", task["branch"], cwd=repo)
+    worker.git("checkout", "main", cwd=repo)
+    api_sha = "d" * 40 if source == "pr_head" else task["base_sha"]
+    pr = pull(
+        number=42,
+        body="<!-- neurodesktop-agentic:issue:7 -->\nFixes #7",
+        head={**pull()["head"], "sha": api_sha},
+    )
+    calls, _, original_api = publisher_api
+
+    def api(path, payload=None, *, method="POST"):
+        if path == "repos/owner/repo/pulls/42":
+            calls.append((path, payload))
+            return pr
+        if path == "repos/owner/repo/issues/7":
+            return issue
+        return original_api(path, payload)
+
+    monkeypatch.setattr(worker, "api", api)
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    worker.write_json(output / "result.json", valid_result(outcome=outcome))
+    assert worker.publish(task, output, repo) is None
+    assert f"superseded: PR branch moved past `{task['base_sha']}`" in summary.read_text()
+    assert not [payload for _, payload in calls if payload is not None]
+
+
+@pytest.mark.parametrize("outcome", ["no_change", "blocked"])
+def test_review_without_patch_refuses_missing_branch_or_unowned_pr(
+    worker, proposal, publisher_api, monkeypatch, outcome,
+):
+    task, output, repo, _ = proposal
+    task["kind"] = "review"
+    worker.write_json(output / "result.json", valid_result(outcome=outcome))
+    original_api = publisher_api[2]
+    pr = pull(number=42, head={**pull()["head"], "sha": task["base_sha"]})
+    monkeypatch.setattr(worker, "api", lambda path, payload=None: (
+        pr if path == "repos/owner/repo/pulls/42" else original_api(path, payload)))
+    with pytest.raises(ValueError, match="disappeared"):
+        worker.publish(task, output, repo)
+    monkeypatch.setattr(worker, "api", lambda path, payload=None: (
+        {**pr, "user": {"login": "stranger"}} if path == "repos/owner/repo/pulls/42" else original_api(path, payload)))
+    with pytest.raises(ValueError, match="stale"):
+        worker.publish(task, output, repo)
 
 
 @pytest.mark.parametrize("operation", ["fetch", "ls-remote", "push"])
@@ -1467,7 +1572,8 @@ def test_persisted_incident_pr_is_nonclosing_after_publication_retry(
     )
     body = prefix + "\n".join([before for before, _ in references] + unchanged)
     pr = pull(title="[issue-fix] #42: Fixes other/repo#42, fixes #42: retain diagnostics", body=body,
-              html_url="https://github.com/owner/repo/pull/91")
+              html_url="https://github.com/owner/repo/pull/91",
+              head={**pull()["head"], "sha": task["base_sha"]})
     comments, patches = {}, []
     original_command = worker.command
     interrupted = False

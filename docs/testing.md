@@ -4,7 +4,7 @@ description: Two-tier test suite, per-area focused test commands, container
   build/run modes, and the negative-test convention
 parent: index.md
 status: current
-last-reviewed: "2026-11-16"
+last-reviewed: "2026-12-13"
 ---
 
 # Testing
@@ -74,7 +74,8 @@ tests stub `curl` but use the real `jq` to parse responses.
 The installed workspace-link browser test starts Jupyter directly with a fresh
 home. It sets `NBI_TOUR_CONFIG_PATH` to the image's installed default and checks
 the authenticated capabilities response before clicking launcher tiles. This
-preserves the normal startup configuration that disables NBI's first-run tour.
+preserves the normal startup configuration that disables NBI's first-run tour
+and confirms that `refresh_open_files_on_disk_change` is locked off.
 The same journey adds real launcher-model entries before clicking Slurm in two
 new launchers. The click waits for the tile to remain visible and unobscured
 as those entries change its position.
@@ -458,7 +459,7 @@ and remaining acceptance gaps.
 `tests/unit/test_code_server_dependency_security.py` checks the builder's
 security version floors, installed paths, version assertions, and package
 cleanup. `tests/unit/test_audit_image_versions.py` checks npm release reporting
-for both build arguments without network access.
+for the code-server dependency build arguments without network access.
 
 `tests/container/test_code_server_dependency_security.py` loads the installed
 packages through Node.js. The shell-quote cases require a `TypeError` for
@@ -466,7 +467,8 @@ LF, CR, U+2028, and U+2029 after a comment, and execute safe quoted arguments
 through `/bin/sh` to check literal preservation. The proxy-addr cases reject
 trust bypass through a malformed IPv4-mapped IPv6 CIDR. Ordinary IPv4 and
 correctly mapped CIDRs must still resolve forwarded clients only through
-trusted proxies.
+trusted proxies. The cross-spawn case verifies the patched 7.x release at
+`/opt/code-server/node_modules/cross-spawn` and runs a command through it.
 
 ## Pull request image acceptance
 
@@ -529,9 +531,11 @@ second attempt still fails the build job and prevents promotion.
 
 `pytest tests/unit/test_trivy_policy.py` checks the packaging contract for
 image-scan exceptions. Every exception must name exact package URLs, expire
-within 90 days, and carry a statement; the kernel-header exceptions that Ubuntu
-has since fixed must not return. The image scans apply the policy through
-Trivy's shared ignore file. The [build reference](architecture/build.md#publication)
+within 90 days, and carry a statement; every remaining `linux-libc-dev`
+exception must stay pinned to the observed `7.0.0-44.44` header version (with
+the initial three also listing `7.0.0-43.43`), and the kernel-header exceptions
+that Ubuntu has since fixed must not return. The image scans apply the policy
+through Trivy's shared ignore file. The [build reference](architecture/build.md#publication)
 records why the headers remain installed and how exceptions are bounded.
 
 `pytest tests/unit/test_conda_rattler_security.py` protects the temporary
@@ -682,7 +686,7 @@ non-obvious tiers protect.
 | `astra`/`lc` installs, Lightcone skills and hooks | `pytest tests/unit/test_astra_jupyter_ai_tooling.py tests/unit/test_lightcone_modules.py tests/unit/test_lightcone_evidence.py` | `pytest /opt/tests/test_astra_agent_skills_image.py` |
 | ASTRA run provenance sidecars and the spec agreement check | `pytest tests/unit/test_astra_provenance.py` | `pytest /opt/tests/test_astra_agent_skills_image.py` |
 | Jupyter AI, ACP personas, collaboration/widget compatibility and server patches | see [below](#jupyter-ai-and-acp-personas) | `pytest /opt/tests/test_astra_jupyter_ai_image.py /opt/tests/test_widget_compatibility_image.py` |
-| Notebook Intelligence / MyST and standalone RISE | `pytest tests/unit/test_nbi_settings_patch.py tests/unit/test_myst_build_workaround.py tests/unit/test_jupyterlab_rise_patch.py` | `pytest /opt/tests/test_nbi_labextension_patch.py /opt/tests/test_rise_slides_image.py` |
+| Notebook Intelligence / MyST and standalone RISE | `pytest tests/unit/test_nbi_settings_patch.py tests/unit/test_nbi_refresh_policy.py tests/unit/test_myst_build_workaround.py tests/unit/test_jupyterlab_myst_patch.py tests/unit/test_jupyterlab_rise_patch.py` | `pytest /opt/tests/test_nbi_labextension_patch.py /opt/tests/test_rise_slides_image.py /opt/tests/test_myst_notebook_image.py` |
 | Launcher extension, workspace link routing | `pytest tests/unit/test_workspace_link_routing.py tests/unit/test_jupyterlab_url.py` | `pytest /opt/tests/test_workspace_link_routing_image.py` |
 | Slurm dashboard launcher and user identity | `pytest tests/unit/test_launcher_webapps.py tests/unit/test_slurm_user_identity.py tests/unit/test_jupyterlab_slurm_build.py` | `pytest /opt/tests/test_slurm.py /opt/tests/test_workspace_link_routing_image.py` |
 | Slurm private-worker source fetch and build | `pytest tests/unit/test_slurm_env_compat.py` (needs GNU `sha256sum`) | `bash scripts/verify_slurm_image.sh IMAGE` |
@@ -727,11 +731,12 @@ the remote providers. Then rerun `neurodesk t3 --check`.
 
 The T3 browser acceptance test reserves distinct loopback ports for Jupyter,
 T3, and Firefox together. It releases the Jupyter/T3 pair immediately before
-starting Jupyter, which owns T3 startup, and starts Firefox only after T3 is
-ready. This prevents the test's own port selections from colliding, while an
-unrelated process could still take a port during handoff. A parked T3 service
-fails immediately with the selected ports and the test Jupyter log, with its
-synthetic authentication token redacted.
+starting Jupyter with `NEURODESKTOP_T3_CODE_STARTUP_MODE=lazy`, verifies that
+read-only status/connect probes and unauthenticated or non-XSRF start attempts
+leave T3 `stopped`, and then opens **scigent.ai** from the JupyterLab launcher
+to trigger cold startup on demand. A parked or unready T3 service fails with the
+selected ports and the test Jupyter log, with its synthetic authentication token
+redacted.
 
 The web unit tests require `jupyter-server-proxy` and Node.js. CI installs the
 local T3 extension to supply the proxy dependency. They cover the URL-prefix
@@ -751,13 +756,24 @@ reporting readiness. A TCP listener alone is insufficient: T3 can accept an
 early request without answering it. The image probe retries short HTTP requests
 within a 20-second deadline and verifies the environment label.
 
-The real-server image test checks both startup settings policies for fresh
-profiles and exact legacy defaults, then waits for the Codex provider probe
-to report its CLI version. This exercises T3's login-shell PATH reload and catches
+The real-server image test starts T3 with a fresh profile, the legacy provider
+default, and the earlier bundled instance. In each case, the Codex provider
+must report the version returned by `/usr/bin/codex --version`.
+This exercises T3's login-shell PATH reload and catches
 interactive wrapper banners that corrupt the app-server JSON stream. An
 unauthenticated Codex account is acceptable; a protocol decoding error is not.
 
-The same test checks that the seeded OpenCode instance reports enabled, which
+The installed server must also offer Antigravity installation and sign-in
+without an explicit binary path. `tests/container/test_t3_codex.py` launches a
+real Codex turn through the authenticated T3 WebSocket using the server's
+new-chat permission mode and verifies a completed reply from a local Responses
+API fixture. To exercise a managed account's constraints offline, mount an
+`/etc/codex/requirements.toml` allowing only `on-request` and `untrusted`
+approvals and `workspace-write` and `read-only` sandboxes. Testing a real
+Gemini completion requires a Google login
+or a Gemini API key in the selected Antigravity profile.
+
+The same startup test checks that the seeded OpenCode instance reports enabled, which
 is the state T3 withholds from a driver it ships disabled. T3 probes OpenCode
 lazily, so that record can still be the unchecked placeholder; a separate image
 test covers the start contract instead. T3 reads a semantic version from
@@ -771,12 +787,12 @@ T3's driver speaks the OpenCode SDK rather than ACP.
 The checkout test drives the process supervisor with a real temporary child
 process. It also checks the pinned package, image cleanup, server extension,
 provider launchers, and direct Docker port settings. Startup settings preparation
-checks provider ownership and update notice suppression together.
+checks provider ownership and preserves the user’s update preference.
 `tests/unit/test_t3_startup_settings.py` covers one JSON read, at most one atomic
-replacement, unchanged bytes on a no-op, and independent update suppression
-when provider data is malformed. The image test starts the
-installed T3 server, loads its native PTY module, and verifies that the build
-removed foreign native payloads and the duplicate Claude binary.
+replacement and unchanged bytes on a no-op or malformed input. The image test
+starts the installed T3 server, loads its native PTY module, and verifies that the build
+removed foreign native payloads and the duplicate Claude binary. It also
+exercises the JupyterHub path adapter against the installed web bundles.
 
 After an image build, pair the matching T3 Code desktop release through port
 3773. Start a harmless provider thread, restart the container with the same
@@ -851,7 +867,12 @@ Jupyter Server Proxy never sees that early 404.
 runs the launcher against a fake code-server. It covers the hidden socket while
 routes return 404, mode `0600` after the rename, signal forwarding, early exit,
 cleanup of code-server when the launcher is killed, and an orphan from a
-timed-out launch shutting down while the next launch starts.
+timed-out launch shutting down while the next launch starts. It also covers
+socket-argument validation and `SocketPublication` ownership: `prepare()`
+clearing stale paths, `cleanup()` preserving a target when cleanup runs before
+publication as well as targets replaced or symlinked after publication,
+recreated after an unlink without inode reuse, or published concurrently with
+cleanup, plus retryable cleanup after unlink errors.
 
 The desktop tunnel test acts as a Guacamole protocol client: it acknowledges
 `sync` instructions and sends `nop` keepalives while waiting for pixels.

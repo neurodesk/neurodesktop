@@ -256,6 +256,22 @@ def test_bashrc_append_preserves_symlink_and_target(tmp_path, content, mode):
     assert not calls.exists(), calls.read_text()
 
 
+def _file_write_metadata(path):
+    """Return stat fields affected by writes or metadata mutations, ignoring atime."""
+    status = path.stat()
+    return (
+        status.st_mode,
+        status.st_ino,
+        status.st_dev,
+        status.st_nlink,
+        status.st_uid,
+        status.st_gid,
+        status.st_size,
+        status.st_mtime_ns,
+        status.st_ctime_ns,
+    )
+
+
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("linked_home", [False, True])
 def test_bashrc_append_adds_defaults_once(tmp_path, existing, linked_home):
@@ -281,9 +297,12 @@ def test_bashrc_append_adds_defaults_once(tmp_path, existing, linked_home):
     assert bashrc.read_text() == expected
     if existing:
         assert bashrc.stat().st_mode & 0o777 == 0o640
-    before = bashrc.stat()
+    # Pin atime older than mtime so relatime updates atime when the idempotent
+    # check reads .bashrc, while mtime/ctime still catch any unintended write.
+    os.utime(bashrc, ns=(100_000_000_000, 200_000_000_000))
+    before = _file_write_metadata(bashrc)
     append_bashrc(home, defaults, calls)
-    assert bashrc.stat() == before
+    assert _file_write_metadata(bashrc) == before
     assert bashrc.read_text() == expected
     if existing:
         assert not calls.exists()

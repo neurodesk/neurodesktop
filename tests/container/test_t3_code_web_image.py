@@ -26,10 +26,11 @@ def assert_jupyter_auth_required(prefix):
         with pytest.raises(urllib.error.HTTPError) as error:
             client.open(prefix + path, timeout=5)
         assert error.value.code in {302, 403}
-    request = urllib.request.Request(prefix + "neurodesk-t3/_session", data=b"", method="POST")
-    with pytest.raises(urllib.error.HTTPError) as error:
-        client.open(request, timeout=5)
-    assert error.value.code == 403
+    for path in ("neurodesk-t3/_session", "neurodesk-t3-start", "neurodesk-t3-retry"):
+        request = urllib.request.Request(prefix + path, data=b"", method="POST")
+        with pytest.raises(urllib.error.HTTPError) as error:
+            client.open(request, timeout=5)
+        assert error.value.code == 403
     with pytest.raises(websocket.WebSocketBadStatusException) as error:
         websocket.create_connection(prefix.replace("http:", "ws:") + "neurodesk-t3/ws", timeout=5)
     assert error.value.status_code == 403
@@ -86,8 +87,14 @@ def _run_t3_web_in_jupyter(tmp_path, base, hub_xsrf, reservations):
     origin = f"http://127.0.0.1:{server_port}"
     prefix = origin + base
     token = "t3-browser-test-jupyter"
-    environment = {**os.environ, "HOME": str(tmp_path),
-                   "NEURODESKTOP_T3_CODE_PORT": str(t3_port)}
+    environment = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "NEURODESKTOP_T3_CODE_HOST": "127.0.0.1",
+        "NEURODESKTOP_T3_CODE_PORT": str(t3_port),
+        "NEURODESKTOP_T3_CODE_HOME": str(tmp_path / ".t3"),
+        "NEURODESKTOP_T3_CODE_STARTUP_MODE": "lazy",
+    }
     log_path = tmp_path / "jupyter.log"
     profile = tmp_path / "firefox-profile"
     profile.mkdir()
@@ -131,24 +138,21 @@ T3ProxyHandler.prepare = hub_prepare
         bidi = None
         try:
             _wait_for_server(prefix + "api/status?token=" + token, server, log_path)
-            deadline = time.monotonic() + 40
-            while time.monotonic() < deadline:
+            # In default lazy mode, T3 stays stopped across read-only status/connect probes.
+            for _ in range(3):
                 with urllib.request.urlopen(prefix + "neurodesk-t3-status?token=" + token) as response:
-                    state = json.load(response)
-                if state["state"] in {"ready", "parked"}:
-                    break
-                time.sleep(.2)
-            assert state["state"] == "ready", (
-                f"T3 startup failed: {state}; ports: Jupyter={server_port}, "
-                f"T3={t3_port}, Firefox={browser_port}\n"
-                + log_path.read_text(errors="replace").replace(token, "<redacted>")
-            )
+                    assert json.load(response)["state"] == "stopped"
+                with urllib.request.urlopen(prefix + "neurodesk-t3/_connect?token=" + token) as response:
+                    assert json.load(response)["state"] == "idle"
             reservations[2].close()
             browser = subprocess.Popen([
                 "/usr/bin/firefox", "--headless", "--profile", str(profile),
                 f"--remote-debugging-port={browser_port}", "about:blank",
             ], env=environment, stdout=browser_log, stderr=subprocess.STDOUT)
             assert_jupyter_auth_required(prefix)
+            # Unauthenticated start attempts must leave T3 stopped.
+            with urllib.request.urlopen(prefix + "neurodesk-t3-status?token=" + token) as response:
+                assert json.load(response)["state"] == "stopped"
             bidi = _BidiSession(f"ws://127.0.0.1:{browser_port}/session", browser)
             bidi.request("session.new", {"capabilities": {}})
             bidi.request("session.subscribe", {"events": ["log.entryAdded"]})
@@ -168,8 +172,15 @@ T3ProxyHandler.prepare = hub_prepare
                 if evaluate(bidi, context, "Boolean(window.jupyterapp?.commands.hasCommand('neurodesk-launcher:open-t3-code'))"):
                     break
                 time.sleep(.25)
+            # Cookie-authenticated POST without XSRF must be rejected and leave T3 stopped.
+            assert evaluate(bidi, parent_context,
+                "fetch(" + json.dumps(base + "neurodesk-t3-start") + ",{method:'POST'}).then(r => r.status)") == 403
+            with urllib.request.urlopen(prefix + "neurodesk-t3-status?token=" + token) as response:
+                assert json.load(response)["state"] == "stopped"
+            # Double-clicking during cold start opens one panel and starts T3 on demand.
             evaluate(bidi, context, "window.jupyterapp.commands.execute('neurodesk-launcher:open-t3-code')")
-            deadline = time.monotonic() + 20
+            evaluate(bidi, context, "window.jupyterapp.commands.execute('neurodesk-launcher:open-t3-code')")
+            deadline = time.monotonic() + 60
             while time.monotonic() < deadline:
                 tree = bidi.request("browsingContext.getTree", {"root": parent_context})["contexts"][0]
                 frames = [frame for frame in tree.get("children", []) if "/neurodesk-t3/" in frame["url"]]
@@ -177,7 +188,11 @@ T3ProxyHandler.prepare = hub_prepare
                     context = frames[0]["context"]
                     break
                 time.sleep(.2)
-            assert context != parent_context, "T3 launcher did not open its iframe"
+            assert context != parent_context, (
+                "T3 launcher did not open its iframe after cold start\n"
+                + log_path.read_text(errors="replace").replace(token, "<redacted>")
+            )
+            assert evaluate(bidi, parent_context, "document.querySelectorAll('iframe[title=\"scigent.ai\"]').length") == 1
             # The launcher establishes the session before loading T3. No terminal
             # command, token, or form submission should be needed in this browser.
             wait_connected(bidi, context)

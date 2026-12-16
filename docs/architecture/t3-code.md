@@ -4,19 +4,25 @@ description: T3 Code in JupyterLab, server lifecycle, provider paths, persistent
   state, and desktop connection procedures
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-11-02"
+last-reviewed: "2026-12-13"
 ---
 
 # T3 Code remote access
 
 Part of [Architecture](../architecture.md). The image includes a pinned T3 Code
-server. A Jupyter Server extension starts it automatically as the notebook user.
+server. A Jupyter Server extension owns it as the notebook user and starts it on
+demand by default (keeping idle containers ~350 MiB lighter) unless eager startup
+is requested or required for remote desktop access.
 
 ## Open inside JupyterLab
 
-Choose **scigent.ai** in the JupyterLab launcher's **Neurodesk** section. It opens the installed web
-application in a main-panel tab. Reopening the launcher focuses the existing
-tab. Closing the tab leaves the Jupyter-owned T3 process running.
+Choose **scigent.ai** in the JupyterLab launcher's **Neurodesk** section. It opens
+a main-panel tab immediately, starts the supervised T3 process on demand if it is
+idle (`POST /neurodesk-t3-start`), waits for readiness, pairs a browser session,
+and loads the installed web application. Reopening the launcher focuses the
+existing tab and, if the container restarted underneath a surviving tab, restarts
+the sidecar and reloads the frame. Closing the tab leaves the Jupyter-owned T3
+process running for the lifetime of the container (there is no idle shutdown).
 
 Ordinary clicks on absolute workspace file links in T3 chat open the file in
 JupyterLab with its configured default document handler. Directories open in
@@ -42,10 +48,10 @@ starting. The supervisor requires an HTTP response from T3's local environment
 endpoint before reporting readiness; a listening TCP port alone does not mean
 startup has finished.
 
-If every start attempt fails, the launcher offers **Retry SciGent**. It restarts
-only the T3 process group with a fresh retry budget. Jupyter kernels, terminals
-and open notebooks keep running. Retry has no effect while T3 is starting or
-ready, so it cannot interrupt an active chat. See
+If every start attempt fails, the **scigent.ai** tab displays **Retry SciGent**
+inline. It restarts only the T3 process group with a fresh retry budget. Jupyter
+kernels, terminals and open notebooks keep running. Retry has no effect while T3
+is starting or ready, so it cannot interrupt an active chat. See
 [Lifecycle and state](#lifecycle-and-state) for the retry budget.
 
 The server extension authenticates `/neurodesk-t3/` and proxies HTTP and
@@ -53,8 +59,11 @@ WebSockets to its supervised process. It strips Jupyter credentials before
 forwarding requests and scopes T3 session cookies to that route. The pinned
 T3 client assumes root-relative URLs, so the proxy adapts its router, asset
 loader and file URLs, with a transport adapter running only inside the T3
-frame. Upstream anchor changes fail explicitly. Adapted assets are not cached
-as immutable files. Desktop access continues to use the unmodified client.
+frame. T3 blocks framing by default. For the adapted application shell the
+proxy changes the pinned frame policy to allow only the same origin. File
+previews, sign-in callbacks and unfamiliar policies retain their original
+restrictions. Upstream anchor changes fail explicitly. Adapted assets are
+not cached as immutable files. Desktop access uses the unmodified client.
 
 JupyterHub 6 applies XSRF checks to CORS-mode GET requests, including native
 JavaScript module imports. These imports cannot attach the fetch adapter's
@@ -121,9 +130,11 @@ services; see [Tailscale firewall requirements](https://tailscale.com/docs/refer
 Your desktop must also be connected to the tailnet and allowed to reach this
 device by its access policy.
 
-T3 starts automatically with Jupyter. Its default host, `127.0.0.1`, works
-for this setup. In a JupyterLab terminal,
-run the guided setup as the notebook user:
+T3 starts on demand by default. Its default host, `127.0.0.1`, works for this
+setup: open **scigent.ai** in the JupyterLab launcher before running the wizard
+(or while the wizard is waiting), or set `NEURODESKTOP_T3_CODE_STARTUP_MODE=eager`
+in the Jupyter server's launch environment for unattended restarts. In a
+JupyterLab terminal, run the guided setup as the notebook user:
 
 ```bash
 neurodesk t3
@@ -287,7 +298,9 @@ recipient of the CLI access token; the subsequent public endpoint probe sends
 no credentials. The adapter replaces the embedded cloud sign-in button because
 T3's production Clerk application rejects self-hosted Jupyter origins.
 
-For deployments without the launcher, the terminal fallback remains:
+For deployments without the launcher, set `NEURODESKTOP_T3_CODE_STARTUP_MODE=eager`
+in the Jupyter server environment so T3 is already running, then use the terminal
+fallback:
 
 ```bash
 t3 connect link --headless
@@ -304,15 +317,34 @@ that login node. It does not enter the Neurodesktop allocation.
 
 [`neurodesk_t3_code`](../../extensions/t3-code-server/neurodesk_t3_code/)
 is a Jupyter `ExtensionApp`. It owns one T3 process group and stops it when
-Jupyter stops. Each start attempt has
+Jupyter stops. By default (`NEURODESKTOP_T3_CODE_STARTUP_MODE=lazy`), the
+sidecar stays `stopped` until a user opens **scigent.ai** (`POST /neurodesk-t3-start`)
+or starts T3 Connect setup (`POST /neurodesk-t3/_connect` with `link`/`retry`).
+It starts automatically on Jupyter Server boot when any of the following holds:
+
+- `NEURODESKTOP_T3_CODE_STARTUP_MODE=eager` is set.
+- `NEURODESKTOP_T3_CODE_HOST` is not a loopback address (for example `0.0.0.0`
+  in published Docker port mode).
+- A persisted T3 Connect link exists under `~/.t3/userdata/secrets`
+  (`cloud-cli-desired-link.bin` from `t3 connect link`, or a complete,
+  non-revoked native tunnel registration; a retained OAuth token left behind by
+  `t3 connect unlink` does not trigger autostart).
+
+Read-only probes (`GET /neurodesk-t3-status`, `GET /neurodesk-t3/_connect`) and
+proxy requests (`/neurodesk-t3/...`) never start an idle sidecar. Once started,
+T3 stays running until Jupyter stops; there is no idle shutdown.
+
+Each start attempt has
 `NEURODESKTOP_T3_CODE_STARTUP_TIMEOUT` seconds, 120 by default, to answer HTTP
 before the supervisor stops that attempt. It makes up to five attempts, waiting
 1, 2, 4 and 8 seconds between them, then parks the sidecar and leaves Jupyter
 available. A port conflict or an unexpected supervisor error parks the sidecar
 at once, so **Retry SciGent** can recover it after the cause is repaired. Readiness waiters,
 including the T3 Connect restore, wait for the final outcome of the whole retry
-budget rather than one attempt. `POST /neurodesk-t3-retry` starts a parked
-sidecar again; it requires Jupyter authentication and XSRF protection.
+budget rather than one attempt. `POST /neurodesk-t3-start` starts an idle
+sidecar without touching active or parked ones; `POST /neurodesk-t3-retry`
+starts a parked sidecar again. Both require Jupyter authentication and XSRF
+protection.
 
 The extension runs T3 only as the notebook user. It refuses uid 0 and a home
 directory owned by another uid. T3 stores its database, connection identity,
@@ -332,24 +364,56 @@ that expires automatically.
 
 ## Providers
 
+### Codex turn startup
+
+If Codex is signed in but T3 reports that the provider could not start the
+turn, check the chat's permission selector. A managed account can allow
+workspace writes while rejecting **Full access**. Choose **Auto-accept edits**
+and retry the turn. This requests workspace write access and asks for approvals
+on request. The account's policy still applies.
+
+When setting up the bundled Codex provider or migrating earlier defaults,
+Neurodesktop seeds **Auto-accept edits** as T3's shared default for new chats
+if the profile has no explicit default. This affects new chats across providers.
+Existing chats retain their permission mode. User and project overrides take
+precedence.
+
+### Updating providers in SciGent
+
+Run `codex update` or `claude update` in a Neurodesktop terminal. Both commands
+install into the user's persistent home without sudo. Refresh the provider in
+**Settings → Providers** and start a new chat. Running processes keep their
+current version. The bundled T3 launchers use a home CLI only when it reports
+a newer stable version than the image copy. A failed or timed-out version
+probe, a prerelease, or an older version falls back to the image automatically.
+To undo an incompatible update, remove the user installation or set the
+provider's binary path to `/usr/bin/codex` or
+`/opt/jovyan_defaults/.local/bin/claude`.
+
+For Gemini, open **Settings → Providers → Antigravity**. Enable the provider
+if it was previously disabled. Install or update the runtime there, sign in
+with Google or configure a Gemini API key, and refresh models. T3 uses a
+compatible `agy` on the server's PATH when available. For
+a standalone user installation, run `agy update` in the terminal. Leave the
+binary path empty for automatic discovery and T3-managed installation.
+If a previous profile names the old ACP helper, clear that custom path
+before installing. T3 keeps provider credentials in the user's profile.
+A separate terminal login may use a different profile.
+
+Earlier images disabled provider update checks. Turn on **Settings →
+Maintenance → Provider update checks** to check for new versions and refresh
+model catalogs. The supervisor preserves this preference across restarts.
+
+### Provider defaults
+
 The supervisor prepares `userdata/settings.json` before startup with one JSON
-read and at most one atomic replacement. If both policies are already satisfied,
-it preserves the file bytes. Malformed JSON, invalid UTF-8, and a non-object root
-remain untouched. Malformed provider data skips only provider seeding; update
-notice suppression still applies to a valid settings object.
+read and at most one atomic replacement. It preserves the file bytes when no
+provider needs seeding. Malformed documents and provider data remain untouched.
 
-The supervisor sets `enableProviderUpdateChecks` to `false`, including
-for existing profiles, to suppress automatic provider update notices in the
-image-managed T3 environment. Upgrades are delivered through image releases.
-T3's desktop-app update controls are not rendered in its embedded web mode;
-this policy does not change a separately installed desktop app.
-
-Before startup, the supervisor seeds one provider instance per agent it owns,
-each naming the image's quiet launcher in `config.binaryPath`. T3 enables the
-Codex and Claude drivers by default and ships the Cursor, Grok, OpenCode, and
-Antigravity drivers disabled, so the OpenCode instance carries an explicit
-`enabled` flag. That flag belongs on the instance envelope, because T3 folds an
-in-config flag into the envelope on every load.
+Codex, Claude Code and OpenCode use quiet launchers set in `config.binaryPath`.
+Antigravity uses T3's own runtime discovery. T3 enables Codex and Claude by
+default. OpenCode and Antigravity ship disabled, so their instances carry
+`enabled: true` on the instance envelope.
 
 The bundled Codex instance uses `config.setupMode: "existing"` so T3 probes
 the installed CLI and reuses its login under the notebook user's home. The
@@ -375,7 +439,7 @@ CLI version.
 
 T3 discovers provider commands through
 [`config/agents/t3-provider-bin`](../../config/agents/t3-provider-bin/). These
-quiet launchers call the image-owned Codex, Claude, and OpenCode binaries
+quiet launchers call the selected Codex, Claude, and OpenCode binaries
 without the interactive Neurodesktop wrapper output. The Codex launcher still
 copies `/opt/AGENTS.md` into a project when `AGENTS.md` is absent. The OpenCode
 launcher exports `NEURODESK_API_KEY` from `~/.bashrc` when the environment
@@ -390,8 +454,8 @@ describes deadlines, custom configuration, offline behavior, and process-local
 configuration. Discovery runs only when starting a new OpenCode server or ACP
 process. A native model-transform plugin applies the observation separately
 after each project's settings resolve, including projects opened later in the
-same server. T3 0.1.5 drives OpenCode 2 through its own OpenCode 2 client: it
-supplies `OPENCODE_PASSWORD`, which the quiet launcher passes through.
+same server. T3 drives OpenCode 2 through its own client and supplies
+`OPENCODE_PASSWORD`, which the quiet launcher passes through.
 Existing chats keep their running server and selected model.
 
 T3 reloads the login-shell `PATH` at startup, which can put the interactive
