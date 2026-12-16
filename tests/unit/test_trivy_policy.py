@@ -78,3 +78,23 @@ def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
             assert purls == [
                 "pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44"
             ], finding["id"]
+
+
+def test_xen_pciback_finding_is_limited_to_the_header_package():
+    """The image does not ship the kernel driver affected by CVE-2026-145924."""
+    finding = next(
+        (
+            finding
+            for finding in load_policy()["vulnerabilities"]
+            if finding["id"] == "CVE-2026-145924"
+        ),
+        None,
+    )
+
+    assert finding is not None
+    assert finding["purls"] == [
+        "pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44"
+    ]
+    statement = finding["statement"].lower()
+    assert "xen pciback" in statement
+    assert "kernel headers" in statement
