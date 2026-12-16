@@ -4,11 +4,22 @@ import os
 import subprocess
 
 import pytest
+import yaml
 
 from testlib import repo_path
 
 
 CHECKER = repo_path(".github/workflows/test_objectstorage.sh")
+WORKFLOW = repo_path(".github/workflows/test-objectstorage.yml")
+
+
+def test_health_workflow_uses_only_checkout_credentials():
+    """Public inventory checks need no repository writes or injected secrets."""
+    source = WORKFLOW.read_text(encoding="utf-8")
+    workflow = yaml.safe_load(source)
+
+    assert workflow["permissions"] == {"contents": "read"}
+    assert "secrets." not in source
 
 
 def _write_fake_wget(bin_dir):
