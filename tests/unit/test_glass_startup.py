@@ -86,3 +86,33 @@ def test_scientific_options(tmp_path, runtime, hpc, macos, has_cpuinfo, expected
     if runtime == "glass":
         assert cache == apptainer_cache == singularity_cache == str(home / ".cache/neurodesktop-mcr")
         assert (home / ".cache/neurodesktop-mcr").stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("runtime", ["container", "glass"])
+def test_glass_bin_on_path_only_in_glass_runtime(tmp_path, runtime):
+    source = repo_path("config/jupyter/environment_variables.sh").read_text()
+    path_block = source.split("path_deduplicate() {", 1)[1].split("export PATH", 1)[0]
+    path_block = "path_deduplicate() {" + path_block + "export PATH\n"
+    # Source twice to confirm repeated sourcing stays deduplicated and ordered.
+    script = f"{path_block}\n{path_block}\nprintf '%s\\n' \"$PATH\"\n"
+    env = {
+        "PATH": "/opt/conda/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "NEURODESKTOP_RUNTIME": runtime,
+    }
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    entries = result.stdout.strip().split(":")
+    assert entries[0] == "/usr/local/sbin"
+    assert len(entries) == len(set(entries))
+    if runtime == "glass":
+        assert entries[1] == "/opt/neurodesktop/glass/bin"
+        assert entries.index("/opt/neurodesktop/glass/bin") < entries.index("/usr/local/bin")
+    else:
+        assert "/opt/neurodesktop/glass/bin" not in entries

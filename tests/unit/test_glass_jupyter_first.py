@@ -29,8 +29,29 @@ def test_systemd_dependencies_do_not_start_desktop_with_jupyter():
     jupyter = unit("neurodesktop-jupyter")
     desktop = unit("neurodesktop-glass")
     prepare = unit("neurodesktop-prepare")
+    virgl_unit = unit("neurodesktop-virgl")
     for service in (jupyter, desktop):
         assert service["Unit"]["Requires"].split() == ["neurodesktop-prepare.service"]
         assert "neurodesktop-glass.service" not in service["Unit"]["After"].split()
+    assert "neurodesktop-virgl.service" not in jupyter["Unit"].get("Wants", "").split()
+    assert "neurodesktop-virgl.service" not in jupyter["Unit"].get("After", "").split()
+    assert "neurodesktop-virgl.service" in desktop["Unit"]["Wants"].split()
+    assert "neurodesktop-virgl.service" in desktop["Unit"]["After"].split()
+    assert "neurodesktop-virgl.service" not in desktop["Unit"]["Requires"].split()
+    assert virgl_unit["Unit"]["PartOf"].split() == ["neurodesktop-glass.service"]
+    assert virgl_unit["Unit"]["StartLimitIntervalSec"] == "120s"
+    assert virgl_unit["Unit"]["StartLimitBurst"] == "3"
+    assert virgl_unit["Service"]["User"] == "jovyan"
+    assert virgl_unit["Service"]["SupplementaryGroups"] == "render"
+    assert virgl_unit["Service"]["NoNewPrivileges"] == "yes"
+    assert virgl_unit["Service"]["RuntimeDirectoryMode"] == "0700"
+    assert virgl_unit["Service"]["UMask"] == "0077"
+    assert "virgl.py check" in virgl_unit["Service"]["ExecCondition"]
+    assert "virgl.py serve" in virgl_unit["Service"]["ExecStart"]
+    assert "virgl.py wait-ready" in virgl_unit["Service"]["ExecStartPost"]
+    assert virgl_unit["Service"]["TimeoutStartSec"] == "15s"
+    for name in ("neurodesktop-glass", "neurodesktop-jupyter"):
+        text = repo_path(f"config/glass/{name}.service").read_text()
+        assert "Environment=PATH=/opt/neurodesktop/glass/bin:" in text
     assert prepare["Service"]["Type"] == "oneshot"
     assert prepare["Service"]["RemainAfterExit"] == "yes"

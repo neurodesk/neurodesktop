@@ -9,7 +9,7 @@ Type=simple
 Environment=NEURODESKTOP_RUNTIME=glass
 Environment=NEURODESKTOP_CVMFS_STARTUP_MODE=external
 Environment=CVMFS_DISABLE=true
-Environment=PATH=/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=/opt/neurodesktop/glass/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/bin/python3 -I /opt/neurodesktop/glass/runtime.py
 Restart=on-failure
 RestartSec=2

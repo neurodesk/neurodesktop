@@ -2,6 +2,8 @@
 Description=VirGL bridge for nested Glass applications
 After=neurodesktop-prepare.service
 PartOf=neurodesktop-glass.service
+StartLimitIntervalSec=120s
+StartLimitBurst=3
 
 [Service]
 Type=exec
@@ -14,5 +16,7 @@ UMask=0077
 NoNewPrivileges=yes
 ExecCondition=/usr/bin/python3 -I /opt/neurodesktop/glass/virgl.py check
 ExecStart=/usr/bin/python3 -I /opt/neurodesktop/glass/virgl.py serve
+ExecStartPost=/usr/bin/python3 -I /opt/neurodesktop/glass/virgl.py wait-ready
+TimeoutStartSec=15s
 Restart=on-failure
 RestartSec=1s
