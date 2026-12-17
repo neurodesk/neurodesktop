@@ -1,19 +1,13 @@
 name: Test cvmfs
 
 permissions:
-  actions: write
   contents: read
-  pull-requests: write
-  issues: write
 
 on:
   workflow_dispatch:
   schedule:
     - cron:  '0 17 * * *'
     
-env:
-  DOCKERHUB_ORG: ${{ secrets.DOCKERHUB_ORG }}
-
 jobs:
   # Check the authoritative repository before fanning out to its replicas. If
   # the desired inventory is ahead of Stratum 0, every replica necessarily

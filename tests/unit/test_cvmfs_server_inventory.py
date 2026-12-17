@@ -11,6 +11,15 @@ ORIGIN = "stratum0.neurodesk.cloud.edu.au"
 WORKFLOW_PATH = repo_path(".github/workflows/test-cvmfs.yml")
 
 
+def test_health_workflow_uses_only_checkout_credentials():
+    """Public mirror checks need no repository writes or injected secrets."""
+    source = WORKFLOW_PATH.read_text(encoding="utf-8")
+    workflow = yaml.safe_load(source)
+
+    assert workflow["permissions"] == {"contents": "read"}
+    assert "secrets." not in source
+
+
 def test_ihep_stratum_one_uses_its_published_service_port_everywhere():
     """Clients and monitoring must not silently probe IHEP on HTTP port 80."""
     selector = resolve_source(
