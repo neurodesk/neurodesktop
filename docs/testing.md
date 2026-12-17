@@ -1386,7 +1386,8 @@ argument:
   Docker settings (privileged, root, CVMFS enabled).
 - `./build_and_run.sh test` — Build, start a single container with the default
   configuration, and run `pytest /opt/tests/` inside. Tears down the container
-  afterwards.
+  afterwards. Readiness exhaustion fails without running tests, and both
+  readiness and test failures tear down the temporary container and home volume.
 - `./build_and_run.sh hpc [user] [uid] [gid]` — Launch an **interactive**
   session that simulates an Apptainer HPC deployment: no `--privileged`, no
   `--user=root`, no sudo, a non-`jovyan` container user (default `sciget`, UID

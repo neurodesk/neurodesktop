@@ -45,6 +45,7 @@ run_single_test() {
         neurodesktop:latest >/dev/null
 
     echo "Waiting for container startup..."
+    local ready=false
     for i in $(seq 1 60); do
         # Accept any HTTP status - newer jupyter-server gates /api/status
         # behind the auth token, so `curl -sf` (2xx-only) hangs on 403.
@@ -55,14 +56,23 @@ run_single_test() {
                  --max-time 2 http://localhost:8888/api/status 2>/dev/null || echo 000)
         if echo "$code" | grep -Eq '^[0-9]{3}$' && [ "$code" != "000" ]; then
             echo "Container ready after ~$((i*2))s (HTTP ${code})"
+            ready=true
             break
         fi
         sleep 2
     done
 
+    if [ "$ready" != true ]; then
+        echo "[ERROR] Container did not reach /api/status in 120s. Last 120 log lines:"
+        docker logs --tail 120 "$name" || true
+        docker rm -f "$name" 2>/dev/null || true
+        docker volume rm "${name}-home" 2>/dev/null || true
+        return 1
+    fi
+
+    local result=0
     docker exec -e NEURODESKTOP_TEST_ALLOW_GLOBAL_DESKTOP_SERVICES=1 \
-        -u jovyan "$name" pytest /opt/tests/ -v
-    local result=$?
+        -u jovyan "$name" pytest /opt/tests/ -v || result=$?
 
     docker rm -f "$name" 2>/dev/null || true
     docker volume rm "${name}-home" 2>/dev/null || true
