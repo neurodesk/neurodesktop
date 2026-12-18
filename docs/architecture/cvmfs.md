@@ -4,7 +4,7 @@ description: CVMFS server selection and mount configuration, and the
   neurocommand CLI/module system for neuroimaging tools
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-11-14"
+last-reviewed: "2026-12-18"
 ---
 
 # CVMFS and Neurocommand
@@ -32,14 +32,18 @@ Selection proceeds in three stages:
    When aliases collapse, keep a hostname that is its own DNS target over a
    CNAME such as `cvmfs.neurodesk.org`. A geo-DNS alias can resolve to a
    different host at mount time and duplicate another configured entry.
-2. Download the same hash-verified root catalog sequentially from **every**
-   distinct reachable destination. Prefer the most widely advertised catalog
+2. Download the same hash-verified root catalog from **every** distinct reachable
+   destination, screening up to four at a time. This overlaps slow requests
+   while limiting how many downloads share the client's bandwidth. Concurrent
+   downloads can affect which mirrors reach the shortlist on a constrained link.
+   Prefer the most widely advertised catalog
    hash, rather than trusting a claimed revision number. If a mirror cannot serve
    that snapshot, test its own verified catalog and objects so an untrusted or
    lagging source cannot exclude healthy alternatives. Shortlist by the workload
    estimate below, using the manifest and catalog request latencies and the
    catalog's transfer rate.
-3. Test the five best-estimated responders with two immutable data objects
+3. Test the five best-estimated responders one at a time so they do not compete
+   for bandwidth during final ranking. Each test uses two immutable data objects
    discovered from the catalog, then three further small manifest requests.
    Select the smallest and largest eligible file chunks, with distinct hashes
    when sizes tie; inspect at most three catalogs and supplement with the root
@@ -163,8 +167,9 @@ At startup, the primary must complete both hash-verified samples and the
 latency requests within twice its recorded workload estimate. The first fallback
 must also complete them; a failed transfer or a fallback with an estimate more
 than 20% lower triggers a full re-ranking. The primary must also serve a
-valid manifest. Plain manifest reads from the cached destinations run in
-parallel. A stale primary under the freshness rule above also triggers a full
+valid manifest. After the sequential transfer checks, the primary probe and
+plain manifest reads from all cached destinations run in parallel.
+A stale primary under the freshness rule above also triggers a full
 re-ranking. This check sees only the cached destinations. It needs two of them
 to be direct origins that corroborate a newer revision, so a cache of mostly
 CDN endpoints cannot detect a stale primary until the next full selection.
