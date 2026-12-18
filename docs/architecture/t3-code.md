@@ -402,13 +402,18 @@ A separate terminal login may use a different profile.
 
 Earlier images disabled provider update checks. Turn on **Settings →
 Maintenance → Provider update checks** to check for new versions and refresh
-model catalogs. The supervisor preserves this preference across restarts.
+model catalogs. Provider-settings preparation preserves this preference across
+restarts.
 
 ### Provider defaults
 
-The supervisor prepares `userdata/settings.json` before startup with one JSON
-read and at most one atomic replacement. It preserves the file bytes when no
-provider needs seeding. Malformed documents and provider data remain untouched.
+The [provider-settings component](../../extensions/t3-code-server/neurodesk_t3_code/provider_settings.py)
+prepares `userdata/settings.json` before the supervisor starts T3, using only
+the settings paths from the server policy. It owns provider-instance migration
+and persistence; the supervisor owns the process lifecycle. Preparation uses
+one JSON read and at most one atomic replacement. It preserves the file bytes
+when no provider needs seeding. Malformed documents and provider data remain
+untouched.
 
 Codex, Claude Code and OpenCode use quiet launchers set in `config.binaryPath`.
 Antigravity uses T3's own runtime discovery. T3 enables Codex and Claude by
@@ -416,15 +421,15 @@ default. OpenCode and Antigravity ship disabled, so their instances carry
 `enabled: true` on the instance envelope.
 
 The bundled Codex instance uses `config.setupMode: "existing"` so T3 probes
-the installed CLI and reuses its login under the notebook user's home. The
-supervisor adds the mode in place to an earlier bundled instance whose only
-configuration was the image's binary path. If a profile is already set to
-managed mode, use **Add provider → Codex → Configure manually** with the
-bundled binary path to use the CLI's login.
+the installed CLI and reuses its login under the notebook user's home.
+Provider-settings preparation adds the mode in place to an earlier bundled
+instance whose only configuration was the image's binary path. If a profile is
+already set to managed mode, use **Add provider → Codex → Configure manually**
+with the bundled binary path to use the CLI's login.
 
 Seeding never overwrites a user's choice. An instance under the seed's own id,
 or any instance that declares the same driver, prevents that driver's seed, and
-so does a `providers.<driver>` entry that configures the driver. The supervisor
+so does a `providers.<driver>` entry that configures the driver. Preparation
 still promotes the exact legacy `providers.codex` default written by earlier
 images and retains that entry for backward compatibility. T3 writes
 `providers.opencode.enabled` false into every fresh environment as its own

@@ -19,6 +19,7 @@ PYTHON_FORMAT_SCOPE = (
     "config/jupyter/neurodesk_cite.py",
     "extensions/t3-code-server/neurodesk_t3_code/__init__.py",
     "extensions/t3-code-server/neurodesk_t3_code/naming.py",
+    "extensions/t3-code-server/neurodesk_t3_code/provider_settings.py",
     "extensions/t3-code-server/neurodesk_t3_code/serverext.py",
     "extensions/t3-code-server/neurodesk_t3_code/supervisor.py",
     "scripts/check_quality.py",
