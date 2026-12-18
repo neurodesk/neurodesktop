@@ -1663,7 +1663,8 @@ USER root
 # build-time apt options.
 RUN apt-install-retry systemd systemd-sysv xauth xserver-xorg-core \
     xserver-xorg-input-evdev x11-xserver-utils libx11-6 fonts-dejavu-core \
-    xvfb libyuv0 \
+    xvfb libyuv0 virgl-server \
+    && (getent group render >/dev/null || groupadd --system render) \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Install local runtime configuration late. This layer intentionally sits after
@@ -1881,6 +1882,15 @@ RUN find /opt/neurodesktop/glass -type f -exec chmod 0644 {} + \
     && install -m 0644 /opt/neurodesktop/glass/neurodesktop-prepare.service /etc/systemd/system/ \
     && install -m 0644 /opt/neurodesktop/glass/neurodesktop-jupyter.service /etc/systemd/system/ \
     && install -m 0644 /opt/neurodesktop/glass/glass.target /etc/systemd/system/ \
+    && install -m 0644 /opt/neurodesktop/glass/neurodesktop-virgl.service /etc/systemd/system/ \
+    # Older NeurodeskAppX binaries check that these two paths exist.
+    && install -D -m 0644 /dev/null /etc/neurodesktop/gpu-containers.tsv \
+    && install -D -m 0755 /opt/neurodesktop/glass/virgl.py /usr/local/libexec/neurodesktop-container-runtime \
+    # Keep /usr/local/bin/{apptainer,singularity} pointing directly at Apptainer
+    # for container and HPC runs; only Glass units and shells put glass/bin on PATH.
+    && install -d -m 0755 /opt/neurodesktop/glass/bin \
+    && ln -sfn /usr/local/libexec/neurodesktop-container-runtime /opt/neurodesktop/glass/bin/apptainer \
+    && ln -sfn /usr/local/libexec/neurodesktop-container-runtime /opt/neurodesktop/glass/bin/singularity \
     && install -m 0755 /opt/neurodesktop/glass/neurodesktop-start-jupyter /usr/local/bin/
 
 # Start the container as root so docker-stacks runs before-notebook hooks with

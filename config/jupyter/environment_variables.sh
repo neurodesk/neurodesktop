@@ -154,6 +154,9 @@ path_append_if_missing() {
 }
 
 path_deduplicate
+if [ "${NEURODESKTOP_RUNTIME:-container}" = glass ]; then
+        path_prepend "/opt/neurodesktop/glass/bin"
+fi
 path_prepend "/usr/local/sbin"
 path_append_if_missing "${HOME}/.local/bin"
 path_append_if_missing "/opt/conda/bin"

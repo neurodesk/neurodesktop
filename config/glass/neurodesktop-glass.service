@@ -1,15 +1,15 @@
 [Unit]
 Description=Neurodesktop native Glass desktop (opt-in)
-After=neurodesktop-prepare.service dbus.service
+After=neurodesktop-prepare.service dbus.service neurodesktop-virgl.service
 Requires=neurodesktop-prepare.service
-Wants=dbus.service
+Wants=dbus.service neurodesktop-virgl.service
 
 [Service]
 Type=simple
 Environment=NEURODESKTOP_RUNTIME=glass
 Environment=NEURODESKTOP_CVMFS_STARTUP_MODE=external
 Environment=CVMFS_DISABLE=true
-Environment=PATH=/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=/opt/neurodesktop/glass/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/bin/python3 -I /opt/neurodesktop/glass/runtime.py
 Restart=on-failure
 RestartSec=2

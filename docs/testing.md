@@ -1476,7 +1476,7 @@ application, transport, performance, and platform coverage.
 Run the Glass helper and startup checks on a checkout:
 
 ```bash
-pytest tests/unit/test_glass_helpers.py tests/unit/test_glass_startup.py tests/unit/test_glass_runtime.py tests/unit/test_glass_packaging.py tests/unit/test_startup_security.py
+pytest tests/unit/test_glass_helpers.py tests/unit/test_glass_startup.py tests/unit/test_glass_runtime.py tests/unit/test_glass_jupyter_first.py tests/unit/test_glass_packaging.py tests/unit/test_glass_virgl.py tests/unit/test_startup_security.py
 ```
 
 The helper tests execute the compiled binaries through test-owned transport
@@ -1484,9 +1484,28 @@ adapters. An independent X client under Xvfb checks host and guest clipboard
 transfer, repeated copies from one window, empty text, and closed requesters.
 Resize tests check framed dimensions and the real `xrandr` execution boundary.
 They do not establish native CC frame presentation or display resizing.
-Startup tests execute the access-URL watcher decision and scientific environment
-settings. Installed-image checks verify directory traversal, root ownership,
-and isolation between Apptainer writable sessions. The Glass scientific isolation
+Startup tests execute the access-URL watcher decision, Glass-only `PATH`
+isolation, and scientific environment settings. VirGL unit tests cover
+virtio-gpu render-node discovery and accessibility, passive `/proc/net/unix`
+listening-socket readiness, Apptainer global/action argument scanning, and
+override/bypass rules. Installed-image checks verify directory traversal, root
+ownership, direct `/usr/local/bin/{apptainer,singularity}` links versus
+Glass-only `/opt/neurodesktop/glass/bin` wrappers, compatibility files, and
+isolation between Apptainer writable sessions. In a privileged container with a render node and `NEURODESKTOP_TEST_VIRGL=1`,
+`test_live_virgl_bridge` in `tests/container/test_glass_runtime.py` exercises
+the real `virgl_test_server` and nested Apptainer sandbox plumbing:
+
+```bash
+docker run --rm --privileged \
+  --device /dev/dri/renderD128 \
+  --group-add "$(stat -c %g /dev/dri/renderD128)" \
+  --tmpfs /run/neurodesktop-virgl:uid=1000,gid=100,mode=0700 \
+  --user 1000:100 -e NEURODESKTOP_RUNTIME=glass -e NEURODESKTOP_TEST_VIRGL=1 \
+  --entrypoint /bin/bash IMAGE -ec \
+  'export HOME=/home/jovyan && /opt/conda/bin/pytest -v /opt/tests/test_glass_runtime.py -k live_virgl_bridge'
+```
+
+The Glass scientific isolation
 probe runs as the notebook user in the privileged regular image profile and on
 native hosts. It exercises the image-owned writable-tmpfs and read-only CPU-info
 bind options in a user namespace, with temporary home and sandbox directories.

@@ -3,7 +3,7 @@ title: Glass runtime
 description: Opt-in CrumbleCracker native desktop in the standard Neurodesktop image
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-10-14"
+last-reviewed: "2026-12-16"
 ---
 
 # Glass runtime (experimental)
@@ -11,7 +11,6 @@ last-reviewed: "2026-10-14"
 The standard image includes native Xorg, systemd and the Glass clipboard/resize
 helpers. Docker/Podman/HPC startup remains the default. `NEURODESKTOP_RUNTIME=glass`
 selects VM-specific initialization; it does **not** boot a VM or select a hypervisor.
-GPU acceleration is not part of this initial integration.
 
 ## CC deployment
 
@@ -59,6 +58,50 @@ requests preserve the original text.
 Clipboard conversions use direct X11 properties and reject text that exceeds
 the X server's request capacity. Incremental (`INCR`) selection transfers are
 outside this experimental implementation.
+
+## VirGL for nested applications
+
+When the VM negotiates the virtio-gpu VirGL feature (feature bit zero) and an
+accessible DRM render node character device exists under `/dev/dri/`, Glass
+starts an unprivileged `virgl_test_server` (`neurodesktop-virgl.service`,
+supplementary `render` group, `NoNewPrivileges=yes`, mode `0700` runtime
+directory) and waits for its Unix stream socket to enter the listening state
+(`ExecStartPost`). The desktop service declares an optional `Wants=`/`After=`
+dependency so a failed or skipped bridge leaves software-only desktops usable.
+
+The Apptainer and Singularity VirGL wrappers live in `/opt/neurodesktop/glass/bin`
+(pointing to the root-owned `/usr/local/libexec/neurodesktop-container-runtime`),
+leaving `/usr/local/bin/apptainer` and `/usr/local/bin/singularity` directly
+linked to `/opt/apptainer/bin` for Docker, Podman, and HPC sessions. Only Glass
+systemd units and shells sourced with `NEURODESKTOP_RUNTIME=glass` prepend
+`/opt/neurodesktop/glass/bin` to `PATH`, and the wrapper itself requires
+`NEURODESKTOP_RUNTIME=glass` and a live, writable listening socket before
+modifying arguments.
+
+When eligible, the wrapper injects `--bind <socket>:/tmp/.virgl_test:ro` and
+the four Mesa `virpipe` client variables into `exec`, `run`, and `shell`
+commands (including `--cleanenv`, `--contain`, `--writable-tmpfs`, and custom
+`/tmp` binds). It passes invocations through unchanged when:
+
+- `NEURODESKTOP_DISABLE_VIRGL=1` is set (per-command opt-out for containers
+  whose Mesa build lacks `virpipe`);
+- the caller already supplies any of `LIBGL_DRI3_DISABLE`,
+  `LIBGL_ALWAYS_SOFTWARE`, `GALLIUM_DRIVER`, or `VTEST_SOCKET_NAME` (via
+  `--env`, environment, `APPTAINERENV_*`, or `SINGULARITYENV_*`), or passes
+  `--env-file` (`APPTAINER_ENV_FILE`/`SINGULARITY_ENV_FILE`);
+- the command uses `--writable`/`-w` (`APPTAINER_WRITABLE`/`SINGULARITY_WRITABLE`),
+  disables `/tmp` or bind mounts via `--no-mount` (`tmp`, `bind-paths`, `/tmp`,
+  or `/tmp/.virgl_test`), targets `instance://...`, already binds
+  `/tmp/.virgl_test`, or uses unrecognized syntax.
+
+Selecting software mode in NeurodeskAppX uses the image's normal graphics
+settings. Both `/usr/local/libexec/neurodesktop-container-runtime` and the
+empty `/etc/neurodesktop/gpu-containers.tsv` file are retained for
+compatibility with existing NeurodeskAppX startup checks.
+
+VirGL acceptance requires a known release launched through its usual
+Neurodesk entry point. Check the renderer from within that application and
+verify actual rendering with a dataset on each supported architecture.
 
 ## Jupyter and security
 
