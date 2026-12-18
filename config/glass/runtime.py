@@ -3,11 +3,43 @@
 import os
 from pathlib import Path
 import pwd
+import stat
 import subprocess
 import sys
 import time
 
 BASE = Path("/opt/neurodesktop")
+XORG_RUNTIME_DIR = Path("/run/neurodesktop-xorg")
+
+
+def _ensure_private_dir(path, label):
+    if path.is_symlink():
+        raise ValueError(f"Refusing a symlink {label}")
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except FileExistsError as exc:
+        raise ValueError(f"Unsafe {label}") from exc
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise ValueError(f"Unsafe {label}")
+    path.chmod(0o700)
+    return path
+
+
+def xorg_environment(env, cache_root=None):
+    """Isolate root Xorg's home and cache from the unprivileged user session."""
+    root_dir = _ensure_private_dir(
+        XORG_RUNTIME_DIR if cache_root is None else cache_root,
+        "Xorg runtime directory",
+    )
+    cache = _ensure_private_dir(root_dir / "cache", "Xorg cache directory")
+    xorg_env = dict(env)
+    xorg_env["HOME"] = "/root"
+    xorg_env["USER"] = "root"
+    xorg_env["XDG_CACHE_HOME"] = str(cache)
+    for key in ("XDG_RUNTIME_DIR", "MESA_SHADER_CACHE_DIR", "MESA_GLSL_CACHE_DIR"):
+        xorg_env.pop(key, None)
+    return xorg_env
 
 
 def environment():
@@ -51,7 +83,7 @@ def session():
     xorg = subprocess.Popen(["/usr/lib/xorg/Xorg", ":0", "-config",
                              str(BASE / "glass/xorg.conf"), "-auth", env["XAUTHORITY"],
                              "-noreset", "-nolisten", "tcp", "-novtswitch", "-sharevts"],
-                            env=env)
+                            env=xorg_environment(env))
     for _ in range(200):
         if xorg.poll() is not None:
             raise RuntimeError("Glass Xorg exited before display readiness; see journal")
