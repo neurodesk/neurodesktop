@@ -3,7 +3,7 @@ title: Glass runtime
 description: Opt-in CrumbleCracker native desktop in the standard Neurodesktop image
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-16"
+last-reviewed: "2026-12-18"
 ---
 
 # Glass runtime (experimental)
@@ -126,7 +126,10 @@ runtime record in the same directory. In Glass mode, the check probes the X
 display socket so on-demand Jupyter can stay stopped.
 
 The root Glass session manages Xorg and the user LXDE session in one systemd
-control group. Stopping/restarting the service stops its child processes, including
+control group. Xorg runs with `HOME=/root`, `USER=root`, a root-owned mode-0700
+`XDG_CACHE_HOME` at `/run/neurodesktop-xorg/cache`, and no `XDG_RUNTIME_DIR`, so
+root display initialization never creates root-owned shader caches under
+`/home/jovyan/.cache` or files under `/run/user/1000`. Stopping/restarting the service stops its child processes, including
 clipboard/resize helpers. Jupyter is separate and starts only on request. Both services require the shared
 `neurodesktop-prepare.service` oneshot, which runs the root/user hooks once per
 boot without creating an X display. Starting Jupyter first does not start LXDE;
