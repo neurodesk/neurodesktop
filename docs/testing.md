@@ -247,12 +247,14 @@ in `mypy.ini`. Expand these scopes in reviewed changes rather than reformatting
 unrelated files to fix a correctness finding.
 
 The strict scope covers the provider credential policy, the OpenCode
-`opencode.json` update helper, the `neurodesk cite` command, and the T3 package's process side: the supervisor, its environment naming, the Jupyter lifecycle
-adapter and the extension entry point. The same modules are in the Ruff
-formatter scope. mypy skips unlisted modules, so a checked module's callers
-are listed with it. The lifecycle adapter's `ExtensionApp` base is typed by
-following only `jupyter_server.extension`, `jupyter_core` and `traitlets`,
-pinned in `requirements-quality.txt`. Remaining limitations:
+`opencode.json` update helper, the `neurodesk cite` command, and the T3
+package's process side: provider settings, the supervisor, its environment
+naming, the Jupyter lifecycle adapter and the extension entry point. The same
+modules are in the Ruff formatter scope. mypy skips unlisted modules, so a
+checked module's callers are listed with it. The lifecycle adapter's
+`ExtensionApp` base is typed by following only `jupyter_server.extension`,
+`jupyter_core` and `traitlets`, pinned in `requirements-quality.txt`.
+Remaining limitations:
 
 - The T3 `web` and `connect` adapters are outside the scope, so the lifecycle
   adapter sees `ConnectManager` and the handler classes as untyped, and those

@@ -13,9 +13,9 @@ sys.path.insert(0, str(repo_path("extensions/t3-code-server")))
 
 @pytest.fixture
 def prepare():
-    from neurodesk_t3_code import supervisor
+    from neurodesk_t3_code import provider_settings
 
-    return supervisor.prepare_startup_settings
+    return provider_settings.prepare_startup_settings
 
 
 @pytest.fixture
@@ -187,7 +187,7 @@ def test_repeat_preparation_neither_rewrites_nor_leaves_temporary_files(prepare,
 
 @pytest.mark.parametrize("initial", [None, {"theme": "user"}, {"providerInstances": [], "enableProviderUpdateChecks": False}])
 def test_preparation_reads_once_and_commits_only_when_needed(prepare, profile, monkeypatch, initial):
-    from neurodesk_t3_code import supervisor
+    from neurodesk_t3_code import provider_settings
 
     policy, path = profile
     if initial is not None:
@@ -196,7 +196,7 @@ def test_preparation_reads_once_and_commits_only_when_needed(prepare, profile, m
     reads = []
     replacements = []
     read_text = Path.read_text
-    replace = supervisor.os.replace
+    replace = provider_settings.os.replace
 
     def observe_read(target, *args, **kwargs):
         if target == path:
@@ -209,7 +209,7 @@ def test_preparation_reads_once_and_commits_only_when_needed(prepare, profile, m
 
     with monkeypatch.context() as observation:
         observation.setattr(Path, "read_text", observe_read)
-        observation.setattr(supervisor.os, "replace", observe_replace)
+        observation.setattr(provider_settings.os, "replace", observe_replace)
         prepare(policy)
 
     assert reads == [path]
@@ -219,7 +219,7 @@ def test_preparation_reads_once_and_commits_only_when_needed(prepare, profile, m
 
 @pytest.mark.parametrize("existing", [False, True])
 def test_failed_commit_preserves_the_original_and_removes_temporary_files(prepare, profile, monkeypatch, existing):
-    from neurodesk_t3_code import supervisor
+    from neurodesk_t3_code import provider_settings
 
     policy, path = profile
     original = b'{"theme":"user"}'
@@ -231,7 +231,7 @@ def test_failed_commit_preserves_the_original_and_removes_temporary_files(prepar
     def fail_replace(source, target):
         raise PermissionError("replacement denied")
 
-    monkeypatch.setattr(supervisor.os, "replace", fail_replace)
+    monkeypatch.setattr(provider_settings.os, "replace", fail_replace)
     with pytest.raises(PermissionError, match="replacement denied"):
         prepare(policy)
 
