@@ -923,10 +923,19 @@ def test_unresolvable_names_are_not_treated_as_aliases(monkeypatch):
 
 def test_stalled_alias_lookup_cannot_hold_up_selection(monkeypatch):
     selector = _selector("cvmfs_alias_lookup_stall")
-    monkeypatch.setattr(selector.socket, "gethostbyname_ex", lambda host: time.sleep(30))
+    release = threading.Event()
+
+    def stalled_lookup(host):
+        release.wait(timeout=5)
+        return host, [], []
+
+    monkeypatch.setattr(selector.socket, "gethostbyname_ex", stalled_lookup)
     started = time.monotonic()
-    assert selector.is_canonical("http://cvmfs-sydney.neurodesk.org", timeout=0.2)
-    assert time.monotonic() - started < 2
+    try:
+        assert selector.is_canonical("http://cvmfs-sydney.neurodesk.org", timeout=0.2)
+        assert time.monotonic() - started < 2
+    finally:
+        release.set()
 
 
 def test_static_fallback_lists_distinct_hosts_in_sync_with_the_image_default():
@@ -1038,6 +1047,61 @@ def mirrors(mock_repo):
 def _speeds(transfer_times, *ranked):
     """Make the mirrors' measured speed follow the given order, fastest first."""
     transfer_times({m.base: (0.01, 0.05 * (index + 1)) for index, m in enumerate(ranked)})
+
+
+def test_catalog_screening_overlaps_but_finalists_are_measured_alone(mirrors, monkeypatch):
+    selector = _selector("cvmfs_concurrent_screen")
+    benchmark = selector.Benchmark()
+    hosts = [mirrors(42).base for _ in range(4)]
+    sample = benchmark.sample
+    measure = benchmark.measure
+    rendezvous = threading.Barrier(len(hosts), timeout=5)
+    screening = []
+    measuring = threading.Lock()
+
+    def catalog(base, obj):
+        # The first catalog supplies the common sample hashes before screening.
+        screening.append(base)
+        if len(screening) > 1:
+            rendezvous.wait()
+        return sample(base, obj)
+
+    def finalist(base, objects):
+        assert measuring.acquire(blocking=False)
+        try:
+            return measure(base, objects)
+        finally:
+            measuring.release()
+
+    monkeypatch.setattr(benchmark, "sample", catalog)
+    monkeypatch.setattr(benchmark, "measure", finalist)
+    selected = selector.select(benchmark, hosts)
+    assert sorted(screening[1:]) == sorted(hosts)
+    assert sorted(selected["bases"]) == sorted(hosts)
+
+
+def test_cached_primary_probe_overlaps_plain_manifest_reads(mirrors, monkeypatch, transfer_times):
+    selector = _selector("cvmfs_concurrent_cache")
+    benchmark = selector.Benchmark()
+    servers = [mirrors(42) for _ in range(2)]
+    _speeds(transfer_times, *servers)
+    meta = selector.select(benchmark, [server.base for server in servers])
+    primary = meta["bases"][0]
+    probe, view = benchmark.probe, benchmark.view
+    rendezvous = threading.Barrier(2, timeout=5)
+
+    def check_primary(base):
+        rendezvous.wait()
+        return probe(base)
+
+    def plain(base):
+        if base == primary:
+            rendezvous.wait()
+        return view(base)
+
+    monkeypatch.setattr(benchmark, "probe", check_primary)
+    monkeypatch.setattr(benchmark, "view", plain)
+    assert selector.reuse_cache(benchmark, meta)
 
 
 @pytest.mark.parametrize(("reference_age", "lagging_snapshot"), [

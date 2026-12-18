@@ -37,6 +37,7 @@ CACHE_VERSION = 3
 MAX_BYTES = 8 * 1024 * 1024
 MAX_CATALOG_BYTES = 64 * 1024 * 1024
 FINALISTS = 5
+CATALOG_WORKERS = 4
 BUDGET_SECONDS = 180
 # Mirrors are ranked by the estimated time of a reference workload: listing
 # modules and starting a tool issue roughly a thousand sequential small-object
@@ -493,12 +494,13 @@ def reuse_cache(benchmark, meta):
             log("Cached fallback is over 20% faster than the primary; re-ranking.")
             return False
     # A cached historical object alone does not establish repository health.
-    if benchmark.probe(meta["bases"][0]) is None:
-        return False
     # Only the cached destinations are read, so a stale primary is detected
     # only when two of them are direct origins that corroborate a newer revision.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(meta["bases"])) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(meta["bases"]) + 1) as pool:
+        probe = pool.submit(benchmark.probe, meta["bases"][0])
         views = [view for view in pool.map(benchmark.view, meta["bases"]) if view]
+        if probe.result() is None:
+            return False
     if meta["bases"][0] in stale_bases(benchmark, distinct_views(views)):
         log("Cached primary serves an outdated repository revision; re-ranking.")
         return False
@@ -546,9 +548,8 @@ def select(benchmark, hosts):
     log(f"Stage 2: screening all {len(eligible)} distinct destinations by workload estimate...")
     # Rotate the order so startup ordering does not repeatedly favor one host.
     random.SystemRandom().shuffle(eligible)
-    screened = []
-    plans = {}
-    for row in eligible:
+
+    def screen(row):
         result = benchmark.sample(row["base"], catalog)
         plan = samples
         if not result and row["hash"] != catalog["hash"]:
@@ -556,14 +557,24 @@ def select(benchmark, hosts):
             if result:
                 log(f"  {row['base']}: common snapshot unavailable; testing its own verified objects")
                 plan = discover_samples(benchmark, row, result)
-        if result:
-            plans[row["base"]] = plan
-            measurement = {"latencies": [row["request"], result["latency"]],
-                           "bytes": result["bytes"], "transfer": result["transfer"]}
-            screened.append((estimate(measurement), row))
-            log(f"  {row['base']}: catalog {describe(measurement)}")
-        else:
+        if not result:
             log(f"  {row['base']}: incomplete, corrupt or unavailable catalog")
+            return None
+        measurement = {"latencies": [row["request"], result["latency"]],
+                       "bytes": result["bytes"], "transfer": result["transfer"]}
+        log(f"  {row['base']}: catalog {describe(measurement)}")
+        return estimate(measurement), row, plan
+
+    # Overlap slow paths during screening only. Keep catalog bytes in the
+    # worker and measure finalists one at a time on the uncontended link.
+    screened = []
+    plans = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=CATALOG_WORKERS) as pool:
+        for result in pool.map(screen, eligible):
+            if result:
+                score, row, plan = result
+                screened.append((score, row))
+                plans[row["base"]] = plan
     screened.sort(key=lambda item: (item[1]["base"] in stale, item[0], item[1]["base"]))
     # Keep a direct-origin candidate in the finals even if CDN edges dominate.
     finalists = screened[:FINALISTS]
