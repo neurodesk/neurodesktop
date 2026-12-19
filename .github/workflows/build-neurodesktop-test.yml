@@ -1,6 +1,6 @@
 name: Build neurodesktop-test
 
-# Scheduled production builds at 17:00 UTC every day.
+# Manual test build workflow (daily production builds run in build-neurodesktop.yml).
 # Build manually from here: https://github.com/NeuroDesk/neurodesktop/actions/workflows/build-neurodesktop.yml
 
 # DockerHub: https://hub.docker.com/r/vnmd/neurodesktop
@@ -21,8 +21,6 @@ on:
         type: boolean
         required: true
         default: false
-  schedule:
-    - cron: "0 17 * * *"
 
 env:
   DOCKERHUB_ORG: ${{ vars.DOCKERHUB_ORG }}
