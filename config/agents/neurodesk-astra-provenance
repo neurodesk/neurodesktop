@@ -229,20 +229,179 @@ def publish(args):
     return 0
 
 
-def _effective_containers(analysis, inherited=None):
-    """Map every output id in *analysis* to the `container:` that governs it."""
-    container = analysis.get("container") or inherited
-    containers = {}
-    for output in analysis.get("outputs") or []:
-        if not isinstance(output, dict) or not output.get("id"):
+SOFTWARE_TAG = re.compile(
+    r"^(?:(?:neurodesk|software|container):(.+)|([A-Za-z0-9][A-Za-z0-9_.+-]*/[0-9][A-Za-z0-9_.+-]*))$"
+)
+
+
+def _software_from_tags(tags):
+    """Extract software declarations from ASTRA 0.1 `tags:` entries."""
+    declared = []
+    for raw in tags or ():
+        if not isinstance(raw, str):
             continue
+        text = raw.strip()
+        if not text:
+            continue
+        match = SOFTWARE_TAG.match(text)
+        if match:
+            declared.append((match.group(1) or match.group(2)).strip())
+        elif IMAGE_PATH.search(text):
+            declared.append(text)
+    return "; ".join(declared) if declared else None
+
+
+def _lightcone_module_pins(project):
+    """Return declared `[tool.neurodesk.lightcone].modules` pins, if any."""
+    pyproject = project / "pyproject.toml"
+    if not pyproject.is_file():
+        return None
+    try:
+        import tomllib
+
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (ImportError, OSError, ValueError):
+        return None
+    declaration = (
+        data.get("tool", {}).get("neurodesk", {}).get("lightcone")
+        if isinstance(data, dict)
+        else None
+    )
+    if (
+        isinstance(declaration, dict)
+        and declaration.get("execution") == "modules"
+        and isinstance(declaration.get("modules"), list)
+        and all(isinstance(item, str) for item in declaration["modules"])
+    ):
+        return tuple(declaration["modules"])
+    return None
+
+
+def _resolve_containers_via_astra(project):
+    """Walk an ASTRA 0.1 repository via `astra.api.resolve()`, or return None."""
+    try:
+        from astra import api
+    except ImportError:
+        return None
+    try:
+        resolved = api.resolve(project, offline=True)
+    except Exception:
+        return None
+
+    module_pins = _lightcone_module_pins(project)
+    default_modules = "; ".join(module_pins) if module_pins else None
+    analyses = {item.key: item for item in resolved.analyses}
+    containers = {}
+
+    def inherited_for(key):
+        chain = [""]
+        if key:
+            parts = key.split(".")
+            for i in range(1, len(parts) + 1):
+                chain.append(".".join(parts[:i]))
+        effective = default_modules
+        for ancestor_key in chain:
+            analysis = analyses.get(ancestor_key)
+            if analysis is None:
+                continue
+            tag_decl = _software_from_tags(analysis.tags)
+            if tag_decl:
+                effective = tag_decl
+        return effective
+
+    for analysis in resolved.analyses:
+        if getattr(analysis, "commit", None) is not None or getattr(analysis, "url", None) is not None:
+            continue
+        analysis_decl = inherited_for(analysis.key)
+        for output in analysis.outputs:
+            local_id = output.ref.rsplit(".", 1)[-1]
+            output_id = f"{analysis.key}.{local_id}" if analysis.key else local_id
+            containers[output_id] = _software_from_tags(output.tags) or analysis_decl
+    return containers
+
+
+def _effective_containers(analysis, inherited=None, *, base_dir=None, project_root=None, visited=None):
+    """Map every output id in *analysis* to the software declaration that governs it.
+
+    Supports both ASTRA 0.1 (`outputs:` map, `tags:`, `{path: ...}` sub-analyses)
+    and legacy 0.0.x (`outputs:` list, `container:`, inline sub-analyses).
+    """
+    import yaml
+
+    visited = visited if visited is not None else set()
+    declared_here = (
+        analysis.get("container")
+        or _software_from_tags(analysis.get("tags"))
+        or inherited
+    )
+    containers = {}
+    outputs = analysis.get("outputs")
+    if isinstance(outputs, dict):
+        output_items = [
+            (str(out_id), out)
+            for out_id, out in outputs.items()
+            if isinstance(out, dict)
+        ]
+    elif isinstance(outputs, list):
+        output_items = [
+            (str(out["id"]), out)
+            for out in outputs
+            if isinstance(out, dict) and out.get("id")
+        ]
+    else:
+        output_items = []
+
+    for output_id, output in output_items:
         recipe = output.get("recipe") or {}
-        if not recipe.get("command"):
+        if not isinstance(recipe, dict) or not recipe.get("command"):
             # A `from:` re-export runs nothing of its own.
             continue
-        containers[str(output["id"])] = recipe.get("container") or container
+        containers[output_id] = (
+            recipe.get("container")
+            or _software_from_tags(output.get("tags"))
+            or declared_here
+        )
+
     for child in (analysis.get("analyses") or {}).values():
-        containers.update(_effective_containers(child, container))
+        if not isinstance(child, dict):
+            continue
+        child_path = child.get("path")
+        if (
+            isinstance(child_path, str)
+            and child_path
+            and not child.get("url")
+            and not child.get("commit")
+            and base_dir is not None
+            and project_root is not None
+        ):
+            child_spec = (base_dir / child_path / "astra.yaml").resolve()
+            if (
+                child_spec.is_file()
+                and child_spec.is_relative_to(project_root)
+                and child_spec not in visited
+            ):
+                visited.add(child_spec)
+                child_data = yaml.safe_load(child_spec.read_text(encoding="utf-8")) or {}
+                if isinstance(child_data, dict):
+                    containers.update(
+                        _effective_containers(
+                            child_data,
+                            declared_here,
+                            base_dir=child_spec.parent,
+                            project_root=project_root,
+                            visited=visited,
+                        )
+                    )
+            continue
+        containers.update(
+            _effective_containers(
+                child,
+                declared_here,
+                base_dir=base_dir,
+                project_root=project_root,
+                visited=visited,
+            )
+        )
     return containers
 
 
@@ -299,21 +458,36 @@ def check(args):
     except ImportError:
         sys.exit("PyYAML is required to read astra.yaml")
 
-    project = Path(args.project)
+    project = Path(args.project).resolve()
     spec_path = project / "astra.yaml"
     if not spec_path.is_file():
         sys.exit(f"No astra.yaml in {project}")
     spec = yaml.safe_load(spec_path.read_text(encoding="utf-8")) or {}
 
-    containers = _effective_containers(spec)
+    containers = None
+    if isinstance(spec, dict) and "spec_version" in spec:
+        containers = _resolve_containers_via_astra(project)
+    if containers is None:
+        module_pins = _lightcone_module_pins(project)
+        inherited = "; ".join(module_pins) if module_pins else None
+        containers = _effective_containers(
+            spec,
+            inherited,
+            base_dir=project,
+            project_root=project,
+            visited={spec_path.resolve()},
+        )
     sidecars = _collect_sidecars(project)
     problems = []
     for output_id, declared in sorted(containers.items()):
-        records = sidecars.get(output_id) or []
+        records = sidecars.get(output_id) or (
+            sidecars.get(output_id.rsplit(".", 1)[-1]) if "." not in output_id else None
+        ) or []
         if not declared:
             problems.append(
                 f"{output_id}: the specification names no software. Declare "
-                "container: on the recipe or the analysis."
+                "a software tag in tags: (e.g. neurodesk:fsl/6.0.7.22) on the "
+                "output or analysis, or [tool.neurodesk.lightcone].modules in pyproject.toml."
             )
             continue
         if not records:

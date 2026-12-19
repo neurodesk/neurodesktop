@@ -1,30 +1,46 @@
-version: "0.0.14"
-name: "ASTRA viewer gap fixture"
+spec_version: "0.1.0"
+label: "ASTRA viewer gap fixture"
 inputs:
-  - id: used_input
-    type: data
-  - id: unused_input
-    type: data
+  used_input:
+    path: data/used.txt
+  unused_input:
+    path: data/unused.txt
 decisions:
   method:
     label: "Method"
-    default: a
     options:
       a: {label: "A"}
       b: {label: "B"}
   unused_decision:
     label: "Unused decision"
-    default: x
     options:
       x: {label: "X"}
+switches:
+  only_b:
+    decision: method
+    cases:
+      b: processed
 outputs:
-  - id: processed
+  processed:
     type: data
+    format: txt
     inputs: [used_input]
     decisions: [method]
-  - id: conditional
+    recipe:
+      command: "echo {inputs.used_input} {decisions.method} > {output}"
+  conditional:
     type: figure
-    inputs: [processed]
-    when: [method.b]
-  - id: orphan
+    format: png
+    inputs: [only_b]
+    recipe:
+      command: "echo {inputs.only_b} > {output}"
+  orphan:
     type: report
+    format: md
+    recipe:
+      command: "echo orphan > {output}"
+universes:
+  only_a:
+    decisions:
+      method: a
+      unused_decision: x

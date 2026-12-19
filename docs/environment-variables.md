@@ -401,13 +401,15 @@ reviewed; the Dockerfile itself is authoritative.
   defaults to
   `4.5.11`
 - `PIP_VERSION`, `CERTIFI_VERSION`, `UV_VERSION`, `ASTRA_TOOLS_VERSION`, `ASTRA_SPEC_VERSION`,
-  `ANYWIDGET_VERSION`, `LIGHTCONE_CLI_VERSION`, `LIGHTCONE_CLI_SHA256`: exact
-  `pip`, `certifi`, `uv`,
-  ASTRA CLI/schema, viewer runtime, and isolated Lightcone CLI releases
-  installed in the image; defaults to `26.2.2`, `2026.10.23`, `0.13.6`, `0.2.18`,
-  `0.0.14`, `0.11.0`, `0.5.0`, and the verified SHA-256 of that Lightcone
-  source archive. The `pip`, `certifi`, and `uv` pins exclude compromised
-  emSign G3 trust paths from their bundled CA stores
+  `ANYWIDGET_VERSION`, `LIGHTCONE_CLI_VERSION`, `LIGHTCONE_CLI_SHA256`,
+  `LIGHTCONE_GIT_ANNEX_VERSION`: exact `pip`, `certifi`, `uv`, ASTRA CLI/schema,
+  viewer runtime, isolated Lightcone CLI, and pinned `git-annex` wheel releases
+  installed in the image; defaults to `26.2.2`, `2026.11.20`, `0.13.14`,
+  `0.3.0`, `0.1.0`, `0.11.0`, `0.6.0`, the verified SHA-256 of that Lightcone
+  source archive, and `10.20261208`. Only `lc` is linked into `/usr/local/bin`
+  so apt's `/usr/bin/git-annex` remains on `PATH` (verified `>= 10.20250721`).
+  The `pip`, `certifi`, and `uv` pins exclude compromised emSign G3 trust paths
+  from their bundled CA stores
 - `SNAKEMAKE_VERSION`: user-facing Snakemake workflow release; defaults to
   `9.27.1` in an isolated tool environment. Its metadata requires
   `packaging<26`, so that environment holds `packaging` at `25.0`.
@@ -420,11 +422,12 @@ reviewed; the Dockerfile itself is authoritative.
   Conda build in the main Python environment; defaults to `1.2.1`, which fixes
   the decoder out-of-bounds write in `1.2.0` (GHSA-9v8h-qqgm-4m35)
 - `AGENT_SKILLS_REF`: exact commit of
-  `LightconeResearch/agent-skills` used for the Codex and Claude reproduction
+  `LightconeResearch/agent-skills` used for the Codex and Claude `lightcone`
   plugin and OpenCode's copied skills and hook adapter;
-  defaults to `4ded682be8487d8aa05831678ef84ef12068d50d`, the last reviewed
-  commit containing the stable reproduction plugin; the build updates that
-  plugin's ASTRA pins with exact anchors
+  defaults to `f7fc9fa95d38014435073219d4bbc1bf88887d3e` (ASTRA 0.1 / Lightcone
+  0.6). `config/agents/patch_agent_skills.py` adapts its hooks and skills with
+  exact anchors before plugin registration so they invoke `/opt/conda/bin/astra`
+  and `/opt/conda/bin/python` offline and never overwrite `/usr/local/bin/lc`
 - `JUPYTER_AI_VERSION`: Jupyter AI metapackage release;
   defaults to `3.2.0`, with its direct pre-1.0 extensions and Jupyter
   Collaboration pinned alongside it

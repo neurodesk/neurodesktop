@@ -528,6 +528,69 @@ def test_the_helper_ships_on_path_in_the_image():
     )
 
 
+def test_check_supports_astra_01_map_outputs_tags_and_sub_analyses(tmp_path):
+    pytest.importorskip("yaml")
+    project = make_project(
+        tmp_path,
+        """spec_version: "0.1.0"
+label: ASTRA 0.1 Demo
+outputs:
+  brain:
+    type: data
+    format: nii.gz
+    tags: ["neurodesk:fsl/6.0.7.22"]
+    recipe:
+      command: bash src/analysis_01_bet.sh {output}
+analyses:
+  child:
+    path: child
+""",
+    )
+    (project / "child").mkdir()
+    (project / "child/astra.yaml").write_text(
+        """spec_version: "0.1.0"
+label: Child
+outputs:
+  nested:
+    type: data
+    format: txt
+    recipe:
+      command: echo hi > {output}
+""",
+        encoding="utf-8",
+    )
+    assert publish_brain(tmp_path, project).returncode == 0
+    result = run_provenance("check", str(project))
+    assert result.returncode == 1
+    assert "brain: fsl/6.0.7.22 agrees with" in result.stdout
+    assert "nested: the specification names no software" in result.stderr
+
+
+def test_check_reads_lightcone_module_pins_from_pyproject(tmp_path):
+    pytest.importorskip("yaml")
+    project = make_project(
+        tmp_path,
+        """spec_version: "0.1.0"
+label: Module Demo
+outputs:
+  brain:
+    type: data
+    format: nii.gz
+    recipe:
+      command: bash src/analysis_01_bet.sh {output}
+""",
+    )
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\n[tool.neurodesk.lightcone]\n'
+        'execution = "modules"\nmodules = ["fsl/6.0.7.22"]\n',
+        encoding="utf-8",
+    )
+    assert publish_brain(tmp_path, project).returncode == 0
+    result = run_provenance("check", str(project))
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "brain: fsl/6.0.7.22 agrees with" in result.stdout
+
+
 def test_the_analysis_contract_directs_agents_to_the_helper():
     contract = repo_path("config/agents/AGENTS.md").read_text(encoding="utf-8")
 

@@ -58,15 +58,16 @@ initializer. Do not rely on the tool shell loading an rc file or inheriting
    Every neuroimaging script loads an explicit module version
    (`module load <tool>/<version>`). DataLad, Git, rclone, and osfclient are
    already in the main environment and data-only scripts do not load a
-   neuroimaging module. The specification carries the same pin: every recipe
-   with a `command` names the software producing that output in `container:`,
-   on the recipe or on the enclosing analysis. `astra validate` never asks for
-   it, so nothing but this rule and the completion check below will. Read the
-   version from the tool itself, not from the module name; a module label and
-   the binary it exposes can disagree. Submit from the project root and
-   resolve it in every job with `PROJECT_DIR="${SLURM_SUBMIT_DIR:-$PWD}"`;
-   Slurm executes a spool copy, so `BASH_SOURCE[0]` points at
-   `/var/spool/slurmd`, not the workspace.
+   neuroimaging module. The specification carries the same pin: in ASTRA 0.1,
+   declare the software producing an output in `tags:` (for example
+   `tags: ["neurodesk:fsl/6.0.7.22"]`) on the output or enclosing analysis
+   (ASTRA 0.1 rejects the retired `container:` key). `astra validate` never
+   asks for software tags, so nothing but this rule and the completion check
+   below will. Read the version from the tool itself, not from the module name;
+   a module label and the binary it exposes can disagree. Submit from the
+   project root and resolve it in every job with
+   `PROJECT_DIR="${SLURM_SUBMIT_DIR:-$PWD}"`; Slurm executes a spool copy, so
+   `BASH_SOURCE[0]` points at `/var/spool/slurmd`, not the workspace.
 6. **Never publish partial or stale outputs.** Write each attempt to a
    job-specific temporary file or directory on the same filesystem, validate
    that temporary artifact, and atomically rename it into its final path only
@@ -155,11 +156,23 @@ initializer. Do not rely on the tool shell loading an rc file or inheriting
 
 ## Fast path for ASTRA authoring
 
-- `astra validate` with no argument validates the whole project, including universes.
-- There is no `--universe` option. Use `astra validate universes/<name>.yaml -a astra.yaml`; `-a` supplies the parent analysis.
-- Give every locally produced output an explicit `format:` field, including QC images and metric artifacts. Re-exported `from:` outputs inherit it and forbid redeclaring it.
-- Give every recipe with a `command` an explicit `container:`. Load the module
-  first, then read the version out of the tool (`bet --version`,
+- Use the image-installed `/opt/conda/bin/astra` and `/usr/local/bin/lc`
+  directly rather than `uvx astra-tools@...` or `uv tool install lightcone-cli`.
+  Never run `uv tool install lightcone-cli` into `~/.local/bin`: an unpatched
+  user install shadows the image's module-patched `/usr/local/bin/lc`. For
+  migrating legacy 0.0.x projects, run the upgrade skill's `upgrade.py` with
+  `/opt/conda/bin/python` (which already carries `astra-tools` and `PyYAML`
+  offline) rather than `uv run --script`.
+- ASTRA 0.1 requires a Git repository with `astra.yaml` at its top, tracked
+  inputs (`git add`), and in-file `universes:` inside `astra.yaml` (no
+  separate `universes/*.yaml` files).
+- `astra validate` with no argument validates the whole project, including
+  in-file universes and declared sub-analyses.
+- Give every output an explicit `format:` field (required in ASTRA 0.1),
+  including QC images and metric artifacts.
+- For plain `sbatch` runs, give every output or enclosing analysis an explicit
+  software tag in `tags:` (e.g. `tags: ["neurodesk:fsl/6.0.7.22"]`). Load the
+  module first, then read the version out of the tool (`bet --version`,
   `antsRegistration --version`, `dcm2niix -v`) and record what you observed.
   A spec whose recipes shell out to pinned tools while naming no software
   validates clean, so validation will not catch the omission.
@@ -177,7 +190,7 @@ unfamiliar term with `astra spec <term>`. Do not read the long getting-started
 tutorial or run `astra spec --full` when the
 worked project already demonstrates the needed concepts.
 
-**Match `version:` to the installed schema:**
+**Match `spec_version:` to the installed schema:**
 
 ```bash
 python -c 'import importlib.metadata as m; print(m.version("astra-spec"))'
@@ -225,11 +238,11 @@ get` paths are relative to the cloned dataset, so use:
 datalad -C data/<accession> get <path-below-the-dataset>
 ```
 
-**Create and edit `astra.yaml` and `universes/*.yaml` with the runner's Write
-or structured edit tool.** The save hook reads the edited path out of that
-tool call, so a specification written through a Bash heredoc is never
-validated and the hook stays silent, which looks exactly like a pass. This is
-an exception to any general instruction to edit files through Bash.
+**Create and edit `astra.yaml` with the runner's Write or structured edit
+tool.** The save hook reads the edited path out of that tool call, so a
+specification written through a Bash heredoc is never validated and the hook
+stays silent, which looks exactly like a pass. This is an exception to any
+general instruction to edit files through Bash.
 
 **Do not re-validate what the save hook already validated.** The hook normally
 reports ASTRA validation after an edit. Run explicit validation once after a
@@ -310,51 +323,58 @@ and unexpected leftovers. A bounded final check should establish all of:
 - fresh expected artifacts with the intended file types and dimensions;
 - no partial or stale files from failed attempts mixed into final results;
 - visual QC that supports no stronger claim than it displays;
-- a passing `neurodesk-astra-provenance check`, which fails when a recipe
-  names no software or its `container:` disagrees with the version the tool
-  reported at execution time; and
+- a passing `neurodesk-astra-provenance check` for plain `sbatch` runs, which
+  fails when an output names no software tag or disagrees with the version the
+  tool reported at execution time (for Lightcone runs, rely on `.astra/records/`
+  and `[tool.neurodesk.lightcone].modules` instead — do not run
+  `neurodesk-astra-provenance publish` inside Lightcone recipes because
+  Lightcone collects only the result file and its ASTRA record); and
 - a final `astra validate` pass after evidence-backed findings were recorded.
 
 In the final response, link key artifacts with absolute workspace paths so
 JupyterLab opens them in the main panel. State separately:
 
-- **Specification:** whether `astra.yaml` and affected universes validate.
+- **Specification:** whether `astra.yaml` validates.
 - **Execution:** which Slurm jobs completed and which outputs were inspected.
-- **Provenance:** the `neurodesk-astra-provenance check` result, and whether a
-  recognised run manifest exists. Plain `sbatch` execution remains honestly
-  `spec-only` in the viewer even when the scripts succeeded; the sidecars are
-  the record of what ran, not a badge.
+- **Provenance:** for plain `sbatch`, the `neurodesk-astra-provenance check`
+  result (plain `sbatch` execution remains honestly `spec-only` in the viewer
+  even when scripts succeeded; sidecars are the record of what ran, not a
+  badge). For Lightcone, the `astra status` / `lc status` result from
+  `.astra/records/`.
 
-For optional Lightcone execution, use the installed 0.5 lifecycle. Initialize
-with `git init` and `lc init`, configure the user's Git identity, declare an
-appropriate `[project].license`, and commit the project before execution.
-Each executable output needs `format`. Put walltime on the allocation, not
-`recipe.resources.time_limit`.
-Keep Lightcone-executable outputs in the root analysis. Version 0.5 rejects
-ASTRA's qualified child-output IDs; never fabricate slash IDs as run evidence.
+For optional Lightcone execution, use the installed 0.6 lifecycle with ASTRA
+0.1. Initialize with `git init` and `lc init`, configure the user's Git
+identity, track inputs, and commit the project before execution. Each output
+needs `format`. Put walltime on the allocation, not
+`recipe.resources.time_limit`. Targets use ASTRA 0.1 result IDs
+(`OUTPUT#UNIVERSE`, `STAGE.OUTPUT#UNIVERSE`, or `OUTPUT` for every universe).
 
 For module recipes, commit `[tool.neurodesk.lightcone]` with `execution =
 "modules"` and exact pins such as `modules = ["fsl/6.0.7.22"]`. Run
-`neurodesk-lc-materialize baseline/OUTPUT` outside `sbatch`. The helper owns
+`neurodesk-lc-materialize OUTPUT#UNIVERSE` outside `sbatch`. The helper owns
 native allocation and cleanup. Set `LC_COMPUTE_CONFIG` for a host cluster or a
 resource shape different from the installed two-CPU, 8-GiB Slurm offer.
 
-This profile reloads pinned modules on workers and records `fs: open`; do not
+This profile reloads pinned modules on workers and runs with `fs: open`; do not
 claim sandbox isolation or verified CVMFS package bytes. Pin or adapted engine
 changes make outputs `behind`; `--refresh` remakes them. Keep the original
 Neurodesktop image for `datalad rerun`; module records require its installed
 interpreter and matching engine source digest. Unprofiled projects use the stock
 sandbox and native `lc compute launch`, `lc materialize CLUSTER TARGET`, and
 `lc compute down CLUSTER`. `lc run CLUSTER -- COMMAND` probes the environment.
-Never reuse removed `lc run --universe` or `--jobs` flags.
+Never reuse removed `lc run --universe`, `--jobs`, or `UNIVERSE/OUTPUT` target
+syntax.
 
-Keep actual software declarations in the ASTRA spec. `container:` there is a
-label, not a Lightcone runtime selection. The module profile refuses a
-simultaneous `[tool.lightcone.image]` declaration. Do not remove software
-labels to obtain an execution badge.
+Do not call `neurodesk-astra-provenance publish` inside a Lightcone recipe:
+Lightcone's collector retains only the declared result file and its ASTRA
+record, discarding any sidecar written beside the result. Under Lightcone, the
+committed `[tool.neurodesk.lightcone]` module pins (hashed into the
+environment IRI) plus the ASTRA provenance record under `.astra/records/` are
+the execution record. The module profile refuses a simultaneous
+`[tool.lightcone.image]` declaration.
 
-Read `ro-crate-metadata.json` as the viewer's execution evidence. Do not write
-an automatic competing `status.json`. `lc status --json` is a report;
-`lc materialize --check TARGET` is the freshness gate. Neither establishes
-passing verification. Canonical manifests establish historical execution,
-which the viewer displays as amber, never synthesized green.
+The viewer reads ASTRA 0.1 provenance records directly from `.astra/records/`.
+Do not save `lc status --json` as a `status.json` file; `lc status --json` is a
+read-only report and `lc materialize --check TARGET` is the freshness gate.
+Neither establishes independent output verification, so executed Lightcone
+results display as amber (`Executed, unverified`), never synthesized green.

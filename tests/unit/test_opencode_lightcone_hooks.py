@@ -47,7 +47,11 @@ def run_plugin(tmp_path, monkeypatch):
     scripts = tmp_path / "root/hooks/scripts"
     scripts.mkdir(parents=True)
     log = tmp_path / "payloads.jsonl"
-    for name in ("astra-session-start.sh", "activate-on-read.sh", "validate-on-save.sh"):
+    for name in (
+        "astra-session-start.sh",
+        "lightcone-session-start.sh",
+        "validate-on-save.sh",
+    ):
         (scripts / name).write_text(HOOK.format(log=log, name=name))
     shutil.copy(
         repo_path("config/agents/opencode_lightcone_hooks.js"),
@@ -83,8 +87,9 @@ def test_session_context_reaches_every_model_request(run_plugin):
     assert result["system"] == [
         {"type": "text", "text": "base"},
         {"type": "text", "text": f"astra-session-start.sh: {project}"},
+        {"type": "text", "text": f"lightcone-session-start.sh: {project}"},
     ]
-    assert payloads == [{"cwd": str(project)}]
+    assert payloads == [{"cwd": str(project)}, {"cwd": str(project)}]
 
 
 def test_file_tools_append_hook_context_to_their_results(run_plugin):
@@ -92,29 +97,48 @@ def test_file_tools_append_hook_context_to_their_results(run_plugin):
         completed("edit", "astra.yaml", "Edited"),
         completed("read", "/abs/notes.md", [{"type": "text", "text": "Read"}]),
         completed("write", "out.txt", None),
+        {
+            "tool": "apply_patch",
+            "sessionID": "ses_1",
+            "agent": "build",
+            "messageID": "msg_1",
+            "id": "call_patch",
+            "input": {
+                "patchText": (
+                    "*** Begin Patch\n"
+                    "*** Update File: astra.yaml\n"
+                    "@@\n-label: old\n+label: new\n"
+                    "*** End Patch\n"
+                )
+            },
+            "status": "completed",
+            "result": {"content": [{"type": "text", "text": "Patched"}]},
+        },
         completed("shell", "astra.yaml", "untouched"),
     ]
     result, payloads, project = run_plugin(events)
-    edited, read, written, shell = result["events"]
+    edited, read, written, patched, shell = result["events"]
     spec = str(project / "astra.yaml")
     assert edited["result"] == {
         "content": f"Edited\n\nvalidate-on-save.sh: {spec}",
         "metadata": {"kept": True},
     }
-    assert read["result"]["content"] == [
-        {"type": "text", "text": "Read"},
-        {"type": "text", "text": "activate-on-read.sh: /abs/notes.md"},
-    ]
+    assert read["result"]["content"] == [{"type": "text", "text": "Read"}]
     assert written["result"]["content"] == f"validate-on-save.sh: {project / 'out.txt'}"
+    assert patched["result"]["content"] == [
+        {"type": "text", "text": "Patched"},
+        {"type": "text", "text": f"validate-on-save.sh: {project}"},
+    ]
+    assert "astra.yaml" in payloads[4]["tool_input"]["patchText"]
     assert shell["result"]["content"] == "untouched"
-    assert payloads[1] == {
+    assert payloads[2] == {
         "cwd": str(project),
         "session_id": "ses_1",
         "tool_name": "edit",
         "tool_input": {"path": "astra.yaml", "file_path": spec},
         "tool_response": {"filePath": spec},
     }
-    assert len(payloads) == 4, "only file tools run a hook"
+    assert len(payloads) == 5, "two session hooks plus write/edit/apply_patch"
 
 
 def test_failed_tools_are_left_alone(run_plugin):

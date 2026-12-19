@@ -1,225 +1,238 @@
+"""Execution-evidence contracts for ASTRA 0.1 native records and legacy Lightcone manifests."""
+
+import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 import pytest
 
 from testlib import repo_path
 
-pytest.importorskip("astra.validation")
+pytest.importorskip("astra.api")
 sys.path.insert(0, str(repo_path("extensions/astra-viewer")))
+from astra import api  # noqa: E402
 from neurodesk_astra_view.graph import build_graph  # noqa: E402
-from neurodesk_astra_view.manifest import load_run, RunManifestError  # noqa: E402
+from neurodesk_astra_view.manifest import RunManifestError, load_run  # noqa: E402
 
-FIXTURE = repo_path("tests/fixtures/lightcone-0.5")
+LEGACY_FIXTURE = repo_path("tests/fixtures/lightcone-0.5")
+
+
+def _git(root, *args):
+    result = subprocess.run(
+        ["git", *args],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
 
 
 @pytest.fixture
-def project(tmp_path):
+def astra01_project(tmp_path):
+    """A minimal real ASTRA 0.1.0 git project with two universes and two outputs."""
     root = tmp_path / "project"
-    shutil.copytree(FIXTURE / "project", root)
+    root.mkdir()
+    (root / "data").mkdir()
+    (root / "data/seed.txt").write_text("seed\n", encoding="utf-8")
+    (root / "astra.yaml").write_text(
+        """spec_version: "0.1.0"
+label: Lightcone 0.6 evidence fixture
+inputs:
+  seed:
+    path: data/seed.txt
+decisions:
+  mode:
+    label: Mode
+    options:
+      fast: {label: Fast}
+      slow: {label: Slow}
+outputs:
+  answer:
+    type: data
+    format: txt
+    inputs: [seed]
+    decisions: [mode]
+    recipe:
+      command: "echo 42 {inputs.seed} {decisions.mode} > {output}"
+  pending:
+    type: data
+    format: txt
+    inputs: [seed]
+    decisions: [mode]
+    recipe:
+      command: "echo pending {inputs.seed} {decisions.mode} > {output}"
+universes:
+  baseline:
+    decisions:
+      mode: fast
+  alternative:
+    decisions:
+      mode: slow
+""",
+        encoding="utf-8",
+    )
+    _git(root, "init", "-q")
+    _git(root, "add", "-A")
+    _git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "initial",
+    )
     return root
 
 
-def graph(root, run, universe="baseline"):
-    return build_graph(root / "astra.yaml", root / f"universes/{universe}.yaml", run)
+def _record_answer(root, *, universe="baseline", payload=b"42\n"):
+    resolved = api.resolve(root, offline=True)
+    res = next(r for r in resolved.results if r.id == f"answer#{universe}")
+    out_file = root / res.places[0].file_path
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_bytes(payload)
+    digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+    seed_bytes = (root / "data/seed.txt").read_bytes()
+    seed_digest = "sha256:" + hashlib.sha256(seed_bytes).hexdigest()
+    api.write_records(
+        root,
+        res,
+        digest,
+        len(payload),
+        api.Generation(
+            commit=resolved.head,
+            environment=api.Environment(iri="urn:lightcone:env:sha256:" + "0" * 64),
+            runner=api.Runner(id="lightcone-cli", version="0.6.0"),
+            inputs=(api.RecordedInput("seed", seed_digest, len(seed_bytes)),),
+            started="2026-12-18T10:00:00.000Z",
+            finished="2026-12-18T10:00:01.000Z",
+        ),
+    )
+    return out_file
 
 
-@pytest.mark.parametrize(
-    "state,status", [("current", "ok"), ("behind", "behind"), ("stale", "stale")]
-)
-def test_real_status_preserves_freshness_without_verification(project, state, status):
-    result = graph(project, FIXTURE / f"{state}.json")
-    assert not result["errors"]
+def test_native_astra01_records_load_automatically_with_amber_trust(astra01_project):
+    # Before any record exists, the graph is spec-only.
+    before = build_graph(astra01_project / "astra.yaml", "baseline")
+    assert not before["errors"]
+    assert before["trust"]["level"] == "spec-only"
+
+    out_file = _record_answer(astra01_project)
+
+    # With `.astra/records/` present, no explicit run= argument is needed.
+    after = build_graph(astra01_project / "astra.yaml", "baseline")
+    assert not after["errors"]
+    assert after["meta"]["run_source"] == "astra-0.1"
+    assert after["trust"]["level"] == "executed-unverified"
+    assert after["trust"]["output_integrity"] == "not-run"
     outputs = {
         node["id"].removeprefix("output:root/"): node
-        for node in result["nodes"]
+        for node in after["nodes"]
         if node["kind"] == "output"
     }
-    assert outputs["answer"]["status"] == status
+    assert outputs["answer"]["status"] == "ok"
+    assert outputs["answer"]["published"] is True
+    assert outputs["answer"]["artifact"]["path"] == str(
+        out_file.relative_to(astra01_project)
+    )
     assert outputs["pending"]["status"] == "not_run"
-    assert result["trust"]["level"] == "executed-unverified"
-    assert result["trust"]["output_integrity"] == "not-run"
-    assert not outputs["answer"]["published"]
+
+    # An unmaterialized other universe stays grey spec-only.
+    alt = build_graph(astra01_project / "astra.yaml", "alternative")
+    assert not alt["errors"]
+    assert alt["trust"]["level"] == "spec-only"
 
 
-def test_unmaterialized_other_universe_and_missing_manifest_are_grey(project):
-    assert graph(project, FIXTURE / "never.json")["trust"]["level"] == "spec-only"
-    assert (
-        graph(project, FIXTURE / "current.json", "alternative")["trust"]["level"]
-        == "spec-only"
+def test_native_astra01_modified_and_deleted_bytes_surface_as_stale(
+    astra01_project,
+):
+    out_file = _record_answer(astra01_project)
+
+    # Locally modifying recorded bytes on disk must surface as stale with no preview
+    # (never "ok", never "unfetched", and never breaking the whole graph).
+    out_file.write_text("tampered\n", encoding="utf-8")
+    tampered = build_graph(astra01_project / "astra.yaml", "baseline")
+    assert not tampered["errors"]
+    tampered_answer = next(
+        n for n in tampered["nodes"] if n["id"] == "output:root/answer"
     )
-    (project / "results/baseline/.answer.manifest.json").unlink()
-    assert graph(project, FIXTURE / "current.json")["trust"]["level"] == "spec-only"
-    assert (
-        graph(project, project / "ro-crate-metadata.json")["trust"]["level"]
-        == "spec-only"
+    assert tampered_answer["status"] == "stale"
+    assert tampered_answer["published"] is False
+    assert "modified" in (tampered_answer["run"].get("log_excerpt") or "")
+
+    # Deleting bytes with no annex/LFS stand-in (`kept_by=None`) must mark stale, not unfetched.
+    out_file.unlink()
+    deleted = build_graph(astra01_project / "astra.yaml", "baseline")
+    assert not deleted["errors"]
+    answer = next(n for n in deleted["nodes"] if n["id"] == "output:root/answer")
+    assert answer["status"] == "stale"
+    assert answer["published"] is False
+    assert "absent on disk" in (answer["run"].get("log_excerpt") or "")
+
+
+def test_native_astra01_stale_input_propagates_stale_status(astra01_project):
+    _record_answer(astra01_project)
+    (astra01_project / "data/seed.txt").write_text("changed\n", encoding="utf-8")
+    _git(astra01_project, "add", "data/seed.txt")
+    _git(
+        astra01_project,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "update seed",
     )
 
-
-def test_crate_uses_relationships_and_hashes_actual_output(project):
-    crate = project / "ro-crate-metadata.json"
-    data = json.loads(crate.read_text())
-    for entity in data["@graph"]:
-        entity["name"] = "display names carry no identity"
-    crate.write_text(json.dumps(data))
-    result = graph(project, crate)
+    result = build_graph(astra01_project / "astra.yaml", "baseline")
     assert not result["errors"]
+    answer = next(n for n in result["nodes"] if n["id"] == "output:root/answer")
+    assert answer["status"] == "stale"
     assert result["trust"]["level"] == "executed-unverified"
-    overlay = load_run(crate, project_root=project, universe_id="baseline")
+
+
+def test_saved_lc06_status_snapshot_is_rejected_as_standalone_evidence(astra01_project):
+    snapshot = astra01_project / "status.json"
+    snapshot.write_text(
+        json.dumps(
+            {
+                "environment": "sha256:" + "0" * 64,
+                "online": False,
+                "results": [
+                    {
+                        "result": "answer#baseline",
+                        "state": "ok",
+                        "why": None,
+                        "unfetched": False,
+                        "remotes": [],
+                        "astra": {"state": "unchanged"},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RunManifestError, match="lc status --json"):
+        load_run(snapshot, project_root=astra01_project, universe_id="baseline")
+
+
+def test_legacy_lightcone_05_crate_and_status_still_verify_hashes(tmp_path):
+    """Existing Lightcone 0.5 manifest/crate archives retain fail-closed verification."""
+    root = tmp_path / "legacy"
+    shutil.copytree(LEGACY_FIXTURE / "project", root)
+    crate = root / "ro-crate-metadata.json"
+
+    overlay = load_run(crate, project_root=root, universe_id="baseline")
     record = overlay["records"]["answer"]
     assert Path(record["artifact_path"]).read_bytes() == b"42\n"
     assert record["hermeticity"]["fs"] == "declared"
-    (project / "results/baseline/answer.txt").write_text("tampered")
+
+    (root / "results/baseline/answer.txt").write_text("tampered")
     with pytest.raises(RunManifestError, match="stale hash"):
-        load_run(crate, project_root=project, universe_id="baseline")
-
-
-def test_crate_rejects_symlink_escape_and_accepts_confined_annex_shape(
-    project, tmp_path
-):
-    artifact = project / "results/baseline/answer.txt"
-    content = tmp_path / "object"
-    content.write_bytes(artifact.read_bytes())
-    artifact.unlink()
-    artifact.symlink_to(content)
-    result = graph(project, project / "ro-crate-metadata.json")
-    assert "escapes" in str(result["errors"])
-    artifact.unlink()
-    local = project / ".git/annex/objects/content"
-    local.parent.mkdir(parents=True)
-    local.write_bytes(content.read_bytes())
-    artifact.symlink_to(local)
-    assert not graph(project, project / "ro-crate-metadata.json")["errors"]
-    local.unlink()
-    result = graph(project, project / "ro-crate-metadata.json")
-    assert not result["errors"]
-    assert result["trust"]["level"] == "executed-unverified"
-
-
-@pytest.mark.parametrize(
-    "mutation", ["duplicate", "traversal", "missing-universe", "bad-hash", "foreign"]
-)
-def test_status_boundary(project, mutation):
-    data = json.loads((FIXTURE / "current.json").read_text())
-    row = next(row for row in data["outputs"] if row["output"] == "baseline/answer")
-    if mutation == "duplicate":
-        data["outputs"].append(row.copy())
-    elif mutation == "traversal":
-        row["output"] = "baseline/../answer"
-    elif mutation == "missing-universe":
-        row["output"] = "answer"
-    elif mutation == "bad-hash":
-        row["data_version"] = "sha256:no"
-    else:
-        row["foreign_write"] = "f" * 40
-    path = project / "snapshot.json"
-    path.write_text(json.dumps(data))
-    result = graph(project, path)
-    if mutation == "foreign":
-        assert not result["errors"]
-        answer = next(n for n in result["nodes"] if n["id"] == "output:root/answer")
-        assert answer["status"] == "stale"
-        assert result["trust"]["output_integrity"] == "not-run"
-    else:
-        assert result["errors"]
-
-
-@pytest.mark.parametrize("output", ["sub/deeper/answer", "child.answer"])
-def test_status_rejects_output_ids_the_producer_cannot_materialize(project, output):
-    data = json.loads((FIXTURE / "never.json").read_text())
-    data["outputs"][0]["output"] = f"baseline/{output}"
-    path = project / "snapshot.json"
-    path.write_text(json.dumps(data))
-    with pytest.raises(RunManifestError, match="output id"):
-        load_run(path, project_root=project, universe_id="baseline")
-
-
-@pytest.fixture
-def child_project(project):
-    (project / "astra.yaml").write_text(
-        'version: "0.0.14"\nname: Root\ninputs: []\noutputs: []\n'
-        "analyses:\n  child:\n    inputs:\n      - id: seed\n        type: data\n"
-        "    outputs:\n"
-        "      - id: answer\n        type: data\n        format: txt\n"
-        '        recipe:\n          command: "echo child > {output}"\n'
-    )
-    return project
-
-
-@pytest.mark.parametrize("evidence", ["crate", "status", "manifest"])
-def test_canonical_root_evidence_never_attaches_to_child(child_project, evidence):
-    paths = {
-        "crate": child_project / "ro-crate-metadata.json",
-        "status": FIXTURE / "current.json",
-        "manifest": child_project / "results/baseline/.answer.manifest.json",
-    }
-    result = graph(child_project, paths[evidence])
-    assert not result["errors"]
-    child = next(n for n in result["nodes"] if n["id"] == "output:root/child/answer")
-    assert child["status"] == "unknown"
-    assert not child["published"]
-    assert not child["artifact"]
-    assert "run" not in child
-    assert result["trust"]["level"] == "spec-only"
-
-
-@pytest.mark.parametrize("output", ["child/answer", "child.answer"])
-def test_canonical_rejects_impossible_nested_execution(child_project, output):
-    path = child_project / "results/baseline/.answer.manifest.json"
-    data = json.loads(path.read_text())
-    data["output_id"] = output
-    path.write_text(json.dumps(data))
-    result = graph(child_project, path)
-    assert result["errors"]
-    assert result["trust"]["level"] == "spec-only"
-
-
-def test_legacy_unique_local_id_still_matches_child(child_project):
-    path = child_project / "legacy.json"
-    path.write_text(json.dumps({"outputs": [{"output_id": "answer", "status": "ok"}]}))
-    result = graph(child_project, path)
-    assert not result["errors"]
-    child = next(n for n in result["nodes"] if n["id"] == "output:root/child/answer")
-    assert child["status"] == "ok"
-    assert result["trust"]["level"] == "executed-unverified"
-
-
-def test_duplicate_crate_entities_and_manifest_tampering_fail_closed(project):
-    crate = project / "ro-crate-metadata.json"
-    data = json.loads(crate.read_text())
-    data["@graph"].append(data["@graph"][0])
-    crate.write_text(json.dumps(data))
-    assert "duplicate" in str(graph(project, crate)["errors"])
-    shutil.copyfile(FIXTURE / "project/ro-crate-metadata.json", crate)
-    manifest = project / "results/baseline/.answer.manifest.json"
-    data = json.loads(manifest.read_text())
-    data["recipe"] = "fabricated recipe"
-    manifest.write_text(json.dumps(data))
-    assert "stale hash" in str(graph(project, crate)["errors"])
-
-
-def test_module_attestation_remains_unverified(project):
-    for name, pin in [
-        ("module-manifest.json", "1.0"),
-        ("module-refresh-manifest.json", "1.1"),
-    ]:
-        target = project / name
-        shutil.copyfile(FIXTURE / name, target)
-        overlay = load_run(target, project_root=project, universe_id="baseline")
-        assert overlay["trust"]["level"] == "executed-unverified"
-        assert overlay["trust"]["output_integrity"] == "not-run"
-        record = overlay["records"]["answer"]
-        assert record["hermeticity"]["fs"] == "open"
-        assert record["hermeticity"]["modules"] == [f"neurodesk-fixture/{pin}"]
-
-
-def test_unfetched_annex_pointer_is_never_previewed(project):
-    artifact = project / "results/baseline/answer.txt"
-    artifact.write_text("/annex/objects/SHA256E-s3--unfetched.txt\n")
-    overlay = load_run(
-        project / "ro-crate-metadata.json", project_root=project, universe_id="baseline"
-    )
-    assert overlay["trust"]["level"] == "executed-unverified"
-    assert overlay["records"]["answer"]["artifact_path"] is None
+        load_run(crate, project_root=root, universe_id="baseline")

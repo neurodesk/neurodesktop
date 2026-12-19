@@ -363,3 +363,19 @@ vulnerabilities:
       Improper config-space access validation in the kernel Xen pciback driver.
       linux-libc-dev only installs kernel headers; containers run the host
       kernel, so the image ships none of the affected backend code.
+  - id: CVE-2026-146177
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Denial of service via folio reference count overflow in the kernel
+      networking stack. linux-libc-dev only installs kernel headers; containers
+      run the host kernel, so the image ships none of the affected kernel code.
+  - id: CVE-2026-146221
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
+    expired_at: 2027-01-19
+    statement: >-
+      Denial of service via memory corruption during BPF SYN cookie handling in
+      the kernel. linux-libc-dev only installs kernel headers; containers run
+      the host kernel, so the image ships none of the affected BPF code.

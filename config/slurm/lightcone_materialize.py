@@ -29,17 +29,13 @@ def materialize(args) -> int:
         raise project.ProjectError(
             "declare [tool.neurodesk.lightcone] for this module helper"
         )
-    if not project.license_of(root):
-        raise project.ProjectError(
-            "declare [project].license to maintain RO-Crate execution evidence"
-        )
     dataset.require_committer(root)
     if dataset.status(root):
         raise project.ProjectError("commit author changes before materializing")
-    for name in ("status.json", "manifest.json", "run-manifest.json"):
+    for name in ("status.json", "manifest.json", "run-manifest.json", "ro-crate-metadata.json"):
         if (root / name).exists():
             raise project.ProjectError(
-                f"remove competing evidence {name}; Lightcone maintains ro-crate-metadata.json"
+                f"remove competing legacy evidence {name}; Lightcone 0.6 maintains ASTRA records under .astra/records/"
             )
     env = {**os.environ, **neurodesk_modules.module_environment(declared, root)}
     env.pop("BASH_ENV", None)
@@ -119,7 +115,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, interrupted)
 
     parser = argparse.ArgumentParser(prog="neurodesk lightcone materialize", description=__doc__)
-    parser.add_argument("targets", nargs="+", help="universe/output or universe")
+    parser.add_argument("targets", nargs="+", help="result id (output#universe) or output id")
     parser.add_argument("--project", default=".")
     parser.add_argument("--cpus", type=int, default=2)
     parser.add_argument("--memory", type=float, default=8)

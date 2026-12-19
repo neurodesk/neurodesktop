@@ -303,7 +303,7 @@ def test_file_browser_astra_document_refreshes_saved_spec_and_run(tmp_path):
             wait_for(
                 bidi,
                 context,
-                "document.querySelector('.astra-universe')?.textContent==='universe: bet-f-0-5'",
+                "document.querySelector('.astra-universe')?.textContent==='universe: bet_f_0_3'",
             )
             click(
                 bidi,
@@ -315,7 +315,7 @@ def test_file_browser_astra_document_refreshes_saved_spec_and_run(tmp_path):
                 "outputs": [
                     {
                         "output_id": "boundary_qc",
-                        "universe_id": "bet-f-0-5",
+                        "universe_id": "bet_f_0_3",
                         "status": "ok",
                     }
                 ],
@@ -341,7 +341,7 @@ def test_file_browser_astra_document_refreshes_saved_spec_and_run(tmp_path):
                     const documentView = document.querySelector('.nd-astra-document');
                     return documentView?.textContent.includes('Refreshed BET analysis')
                         && documentView.querySelector('.astra-trust')?.textContent === 'Executed, unverified'
-                        && documentView.querySelector('.nd-astra-universe-bar select')?.value === 'analysis/universes/bet-f-0-5.yaml'
+                        && documentView.querySelector('.nd-astra-universe-bar select')?.value === 'bet_f_0_3'
                         && documentView.querySelector('[data-mode="evidence"]')?.classList.contains('active')
                         && Boolean(documentView.querySelector('svg .astra-node'));
                 })()""",

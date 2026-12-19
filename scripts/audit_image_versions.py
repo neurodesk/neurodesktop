@@ -116,6 +116,7 @@ CATALOG = (
     CatalogEntry("arg:CODEX_ACP_VERSION", "npm:@agentclientprotocol/codex-acp", "npm"),
     CatalogEntry("arg:CLAUDE_AGENT_ACP_VERSION", "npm:@agentclientprotocol/claude-agent-acp", "npm"),
     CatalogEntry("arg:LIGHTCONE_CLI_VERSION", "pypi:lightcone-cli", "pypi"),
+    CatalogEntry("arg:LIGHTCONE_GIT_ANNEX_VERSION", "pypi:git-annex", "pypi"),
     CatalogEntry("arg:NODE_TAR_VERSION", "npm:tar", "npm"),
     CatalogEntry(
         "requirement:pypi:pydra",

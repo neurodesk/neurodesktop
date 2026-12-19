@@ -1,7 +1,9 @@
-version: "0.0.14"
-name: "External analysis fixture"
-inputs: []
-outputs: []
+spec_version: "0.1.0"
+label: "External analysis fixture"
 analyses:
   child:
     path: child
+universes:
+  child_a:
+    decisions:
+      child.child_choice: a

@@ -32,10 +32,11 @@ import yaml
 from testlib import run_cmd
 
 
-ASTRA_TOOLS_VERSION = "0.2.18"
+ASTRA_TOOLS_VERSION = "0.3.0"
+LIGHTCONE_CLI_VERSION = "0.6.0"
 
 SKILLS_CHECKOUT = Path("/opt/neurodesktop/agent-skills")
-HOOK_SCRIPTS = SKILLS_CHECKOUT / "plugins/reproduction/hooks/scripts"
+HOOK_SCRIPTS = SKILLS_CHECKOUT / "plugins/lightcone/hooks/scripts"
 OPENCODE_SKILLS = Path(
     "/opt/jovyan_defaults/.config/opencode/skills"
 )
@@ -166,11 +167,12 @@ def scripted_model(tool_calls):
         worker.join()
 
 
-def run_hook(script, payload, env=None):
+def run_hook(script, payload, *, cwd=None, env=None):
     """Feed a hook script a Claude/Codex hook payload and return its output."""
     quoted = json.dumps(payload).replace("'", "'\\''")
     return run_cmd(
         f"printf '%s' '{quoted}' | bash {HOOK_SCRIPTS / script}",
+        cwd=cwd,
         env=env,
         timeout=120,
     )
@@ -226,27 +228,34 @@ def test_pinned_astra_cli_wins_with_one_image_owned_install():
 
     code, output = run_cmd("UV_TOOL_DIR=/opt/uv/tools uv tool list")
     assert code == 0, output
-    assert "lightcone-cli v0.5.0" in output
+    assert f"lightcone-cli v{LIGHTCONE_CLI_VERSION}" in output
     assert "- lc" in output
+
+    # apt's git-annex must remain on PATH ahead of lightcone-cli's wheel shims.
+    code, output = run_cmd("command -v git-annex")
+    assert code == 0, output
+    assert output == "/usr/bin/git-annex"
 
 
 def test_skill_toolchain_pins_match_the_installed_toolchain():
-    """The skill must teach the schema that the installed `astra` validates."""
-    pins = (HOOK_SCRIPTS / "astra-pins.sh").read_text(encoding="utf-8")
-    tools_pin = re.search(r'ASTRA_TOOLS_PIN="([^"]+)"', pins).group(1)
-    spec_pin = re.search(r'ASTRA_SPEC_PIN="([^"]+)"', pins).group(1)
+    """The patched hooks must invoke the image-owned astra offline and pin lc 0.6."""
+    astra_start = (HOOK_SCRIPTS / "astra-session-start.sh").read_text(encoding="utf-8")
+    validate_save = (HOOK_SCRIPTS / "validate-on-save.sh").read_text(encoding="utf-8")
+    lc_start = (HOOK_SCRIPTS / "lightcone-session-start.sh").read_text(encoding="utf-8")
 
-    assert tools_pin == importlib.metadata.version("astra-tools"), (
-        "the pinned agent-skills commit teaches a different astra-tools than "
-        "the image installs; bump AGENT_SKILLS_REF and the image pins together"
-    )
-    assert spec_pin == importlib.metadata.version("astra-spec")
+    assert "/opt/conda/bin/astra info" in astra_start
+    assert "uvx astra-tools" not in astra_start
+    assert "/opt/conda/bin/astra validate" in validate_save
+    assert "uvx astra-tools" not in validate_save
+    assert f'required_spec="lightcone-cli=={LIGHTCONE_CLI_VERSION}"' in lc_start
+    assert importlib.metadata.version("astra-tools") == ASTRA_TOOLS_VERSION
+    assert importlib.metadata.version("astra-spec") == "0.1.0"
 
 
-def test_reproduction_plugin_is_installed_and_enabled_for_codex_and_claude():
+def test_lightcone_plugin_is_installed_and_enabled_for_codex_and_claude():
     code, output = run_cmd("codex plugin list", env=CODEX_ENV, timeout=30)
     assert code == 0, output
-    assert "reproduction@lightcone-research" in output
+    assert "lightcone@lightcone-research" in output
     assert "installed, enabled" in output
 
     code, output = run_cmd(
@@ -255,7 +264,7 @@ def test_reproduction_plugin_is_installed_and_enabled_for_codex_and_claude():
         timeout=30,
     )
     assert code == 0, output
-    assert "reproduction@lightcone-research" in output
+    assert "lightcone@lightcone-research" in output
     assert "enabled" in output
 
 
@@ -286,7 +295,7 @@ def test_codex_wrapper_preserves_plugin_registration_after_mcp_refresh(tmp_path)
     )
     assert code == 0, output
     code, output = run_cmd(
-        "/usr/bin/codex plugin add reproduction@lightcone-research",
+        "/usr/bin/codex plugin add lightcone@lightcone-research",
         cwd=work,
         env=env,
         timeout=30,
@@ -305,12 +314,12 @@ def test_codex_wrapper_preserves_plugin_registration_after_mcp_refresh(tmp_path)
             "/usr/local/sbin/codex plugin list", cwd=work, env=env, timeout=30
         )
         assert code == 0, output
-        assert "reproduction@lightcone-research" in output
+        assert "lightcone@lightcone-research" in output
         assert "installed, enabled" in output
 
 
-def test_reproduction_is_the_only_lightcone_plugin_installed_by_default():
-    """The self-contained plugin avoids a second ASTRA registration."""
+def test_lightcone_is_the_only_lightcone_plugin_installed_by_default():
+    """The self-contained lightcone plugin avoids a second ASTRA registration."""
     installed = json.loads(
         Path(
             "/opt/jovyan_defaults/.claude/plugins/installed_plugins.json"
@@ -318,18 +327,48 @@ def test_reproduction_is_the_only_lightcone_plugin_installed_by_default():
     )
 
     names = json.dumps(installed)
-    assert "reproduction" in names
+    assert "lightcone@lightcone-research" in names
     assert "astra@lightcone-research" not in names
 
 
-def test_opencode_finds_every_reproduction_skill_in_a_restored_home(tmp_path):
+def test_restore_home_defaults_migrates_retired_reproduction_plugin(tmp_path):
+    """Existing homes seeded by an older image migrate cleanly to lightcone."""
+    home = tmp_path / "home"
+    (home / ".claude/plugins/cache/lightcone-research/reproduction").mkdir(parents=True)
+    (home / ".codex/plugins/cache/lightcone-research/reproduction").mkdir(parents=True)
+    for skill in ("reproduce", "assess-reproducibility", "figure-comparison"):
+        d = home / ".config/opencode/skills" / skill
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(f"name: {skill}\n")
+    (home / ".claude/settings.json").write_text(
+        json.dumps({"enabledPlugins": {"reproduction@lightcone-research": True}})
+    )
+    (home / ".claude/plugins/installed_plugins.json").write_text(
+        json.dumps({"version": 2, "plugins": {"reproduction@lightcone-research": []}})
+    )
+    (home / ".codex/config.toml").write_text(
+        '[plugins."reproduction@lightcone-research"]\nenabled = true\n'
+    )
+
+    code, output = run_cmd(
+        "bash /opt/neurodesktop/restore_home_defaults.sh",
+        env={"HOME": str(home)},
+        timeout=300,
+    )
+    assert code == 0, output
+
+    settings = json.loads((home / ".claude/settings.json").read_text())
+    assert "reproduction@lightcone-research" not in settings["enabledPlugins"]
+    assert settings["enabledPlugins"]["lightcone@lightcone-research"] is True
+    assert "reproduction@lightcone-research" not in (home / ".codex/config.toml").read_text()
+    assert '[plugins."lightcone@lightcone-research"]' in (home / ".codex/config.toml").read_text()
+    for retired in ("reproduce", "assess-reproducibility", "figure-comparison"):
+        assert not (home / ".config/opencode/skills" / retired).exists()
+
+
+def test_opencode_finds_every_lightcone_skill_in_a_restored_home(tmp_path):
     """OpenCode discovers the portable skills from HOME."""
-    skill_names = {
-        "astra",
-        "assess-reproducibility",
-        "reproduce",
-        "figure-comparison",
-    }
+    skill_names = {"astra", "lightcone", "upgrade", "feedback"}
     for skill in skill_names:
         source = OPENCODE_SKILLS / skill / "SKILL.md"
         assert source.is_file()
@@ -380,10 +419,9 @@ def test_opencode_finds_every_reproduction_skill_in_a_restored_home(tmp_path):
 def test_opencode_adapter_runs_the_upstream_astra_hooks(tmp_path, monkeypatch):
     """An OpenCode 2 session must return hook context to the model.
 
-    A scripted model reads the ASTRA spec twice and then rewrites it unchanged.
-    The requests OpenCode sends back prove that the session-start context
-    reached the system prompt, that the first read activated the skill once,
-    and that the save ran validation.
+    A scripted model rewrites the ASTRA spec unchanged. The requests OpenCode
+    sends back prove that both SessionStart hooks reached the system prompt and
+    that the save ran offline validation via the image-owned astra CLI.
     """
     assert OPENCODE_HOOKS.is_file()
     assert not OPENCODE_HOOKS.is_symlink()
@@ -401,8 +439,6 @@ def test_opencode_adapter_runs_the_upstream_astra_hooks(tmp_path, monkeypatch):
     shutil.copytree(BET_PROJECT, project)
     spec = project / "astra.yaml"
     script = [
-        ("read", {"path": str(spec)}),
-        ("read", {"path": str(spec)}),
         ("write", {"path": str(spec), "content": spec.read_text(encoding="utf-8")}),
     ]
     # Simulate an interactive JupyterLab terminal where PWD points outside
@@ -427,21 +463,19 @@ def test_opencode_adapter_runs_the_upstream_astra_hooks(tmp_path, monkeypatch):
         )
     assert result.returncode == 0, result.stdout + result.stderr
     turns = [request for request in requests if request.get("tools")]
-    assert len(turns) == 4, [request["messages"][-1] for request in requests]
+    assert len(turns) == 2, [request["messages"][-1] for request in requests]
     system = "\n".join(
         str(message["content"]) for message in turns[0]["messages"]
         if message["role"] == "system"
     )
     assert "ASTRA project" in system
+    assert "Lightcone CLI ready" in system
     results = [
         json.dumps(message["content"]) for message in turns[-1]["messages"]
         if message["role"] == "tool"
     ]
-    assert len(results) == 3, results
-    first_read, second_read, written = results
-    assert "astra skill" in first_read
-    assert "astra skill" not in second_read
-    assert "validation passed" in written
+    assert len(results) == 1, results
+    assert "validation passed" in results[0]
 
 
 def test_validate_on_save_hook_reports_a_passing_project(tmp_path):
@@ -451,21 +485,17 @@ def test_validate_on_save_hook_reports_a_passing_project(tmp_path):
     code, output = run_hook(
         "validate-on-save.sh",
         {"tool_input": {"file_path": str(project / "astra.yaml")}},
+        cwd=project,
     )
 
     assert code == 0, output
     context = json.loads(output)["hookSpecificOutput"]["additionalContext"]
     assert "validation passed" in context
-    assert "not validated" not in context, "the hook fell back to the uv path"
+    assert "not validated" not in context
 
 
 def test_validate_on_save_hook_surfaces_a_real_validation_failure(tmp_path):
-    """A dangling insight reference is a semantic error, so `astra` exits 1.
-
-    Note that a *version* mismatch is not usable here: upstream `astra
-    validate` treats it as a warning and still exits 0. The viewer's adapter
-    deliberately hard-fails it instead, which is why the two tiers disagree.
-    """
+    """A dangling insight reference is a semantic error, so `astra` exits 1."""
     project = tmp_path / "project"
     shutil.copytree(BET_PROJECT, project)
     spec = project / "astra.yaml"
@@ -479,7 +509,9 @@ def test_validate_on_save_hook_surfaces_a_real_validation_failure(tmp_path):
     )
 
     code, output = run_hook(
-        "validate-on-save.sh", {"tool_input": {"file_path": str(spec)}}
+        "validate-on-save.sh",
+        {"tool_input": {"file_path": str(spec)}},
+        cwd=project,
     )
 
     assert code == 0, output
@@ -493,36 +525,21 @@ def test_validate_on_save_hook_ignores_unrelated_files(tmp_path):
     unrelated.write_text("a: 1\n", encoding="utf-8")
 
     code, output = run_hook(
-        "validate-on-save.sh", {"tool_input": {"file_path": str(unrelated)}}
+        "validate-on-save.sh",
+        {"tool_input": {"file_path": str(unrelated)}},
+        cwd=tmp_path,
     )
 
     assert code == 0
     assert output == ""
 
 
-def test_activate_on_read_hook_nudges_once_per_session(tmp_path):
-    payload = {
-        "tool_input": {"file_path": str(BET_PROJECT / "astra.yaml")},
-        "session_id": "astra-skill-image-test",
-    }
-    env = {"TMPDIR": str(tmp_path)}
-
-    code, first = run_hook("activate-on-read.sh", payload, env=env)
-    assert code == 0, first
-    context = json.loads(first)["hookSpecificOutput"]["additionalContext"]
-    assert "astra skill" in context
-
-    code, second = run_hook("activate-on-read.sh", payload, env=env)
-    assert code == 0, second
-    assert second == "", "the nudge must fire once per session, not per read"
-
-
 def test_provenance_helper_runs_from_its_own_shebang(tmp_path):
     """The unit tier invokes it through the test interpreter, not `#!`.
 
     So only the image can prove that `/opt/conda/bin/python` exists, that the
-    command is on PATH and executable, and that `check` finds the PyYAML it
-    needs to read a specification.
+    command is on PATH and executable, and that `check` finds the PyYAML/astra
+    it needs to read an ASTRA 0.1 specification.
     """
     code, output = run_cmd("command -v neurodesk-astra-provenance")
     assert code == 0, output
@@ -532,8 +549,8 @@ def test_provenance_helper_runs_from_its_own_shebang(tmp_path):
     shutil.copytree(BET_PROJECT, project)
     spec = project / "astra.yaml"
     specification = yaml.safe_load(spec.read_text(encoding="utf-8"))
-    for declared_output in specification["outputs"]:
-        declared_output["recipe"]["container"] = "neurodesk fsl/6.0.7.22"
+    for declared_output in specification["outputs"].values():
+        declared_output["tags"] = ["neurodesk:fsl/6.0.7.22"]
     spec.write_text(
         yaml.safe_dump(specification, sort_keys=False),
         encoding="utf-8",
@@ -557,18 +574,36 @@ def test_provenance_helper_runs_from_its_own_shebang(tmp_path):
     assert record["tool"]["versions"], record
 
     # The recorded Python version is not the FSL release the spec declares.
-    # The other three outputs are still unrecorded, so assert on the wording
-    # that only a disagreement produces.
     code, output = run_cmd(f"neurodesk-astra-provenance check {project}")
     assert code == 1, output
-    assert "bet_brain: declared 'neurodesk fsl/6.0.7.22' but" in output
+    assert "bet_brain: declared 'fsl/6.0.7.22' but" in output
     assert "recorded versions" in output
 
 
-def test_retained_plugin_has_no_obsolete_lightcone_execution_guidance():
-    root = Path("/opt/neurodesktop/agent-skills/plugins/reproduction")
-    bodies = [path.read_text() for path in root.rglob("*")
-              if path.is_file() and path.suffix in {".md", ".sh"}]
-    assert bodies
-    for obsolete in ("lc run --universe", "lc run --jobs", "lc verify", ".lightcone-manifest.json"):
-        assert not any(obsolete in body for body in bodies), obsolete
+def test_lightcone_plugin_has_no_obsolete_guidance_or_network_uvx_calls():
+    root = Path("/opt/neurodesktop/agent-skills/plugins/lightcone")
+    files = [
+        path
+        for path in root.rglob("*")
+        if path.is_file() and path.suffix in {".md", ".sh"}
+    ]
+    assert files
+    for path in files:
+        body = path.read_text()
+        for obsolete in (
+            "lc run --universe",
+            "lc run --jobs",
+            ".lightcone-manifest.json",
+            "uvx astra-tools",
+            "uv tool install lightcone-cli==",
+            "uv tool install --force lightcone-cli==",
+            "uv tool install $required_spec",
+            "uv tool install --force $required_spec",
+        ):
+            assert obsolete not in body, (path, obsolete)
+        if path.suffix == ".sh":
+            assert "lc verify" not in body, path
+            assert "install it (https://docs.astral.sh/uv/" not in body, path
+        else:
+            # Prose may explicitly state "no `lc verify`"; forbid actual command lines.
+            assert not re.search(r"(?m)^\s*lc verify\b", body), path

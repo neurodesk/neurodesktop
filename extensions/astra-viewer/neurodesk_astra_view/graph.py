@@ -9,7 +9,13 @@ from typing import Any
 from .adapter import AdapterError, adapt_project
 from .gaps import detect_gaps
 from .layout import assign_layout
-from .manifest import RunManifestError, load_run, spec_only_trust
+from .manifest import (
+    RunManifestError,
+    load_astra_status,
+    load_run,
+    spec_only_trust,
+    standalone_draft_trust,
+)
 from .preview import PreviewError, preview_artifact
 from .projection import project_graph
 
@@ -42,6 +48,7 @@ def _node(entity: dict[str, Any], kind: str, **extra: Any) -> dict[str, Any]:
         "owner",
         "owner_kind",
         "artifact_ref",
+        "result_id",
     }
     value = {key: item for key, item in entity.items() if key not in excluded}
     value.update(
@@ -302,24 +309,35 @@ def _build_valid_graph(project: dict[str, Any], run_path: str | Path | None):
             if output_id:
                 _edge(edges, "claims", output_id, evidence["owner"])
 
-    overlay = None
+    overlay = load_astra_status(
+        project.get("astra_status"), project_root=project["project_root"]
+    )
     matched: dict[str, dict[str, Any]] = {}
     canonical_run_ids: set[str] = set()
-    if run_path is not None:
+    if overlay is None and run_path is not None:
         overlay = load_run(
             run_path,
             project_root=project["project_root"],
             universe_id=project["universe_id"],
         )
-        matched, canonical_run_ids = _match_run_records(
-            project["outputs"],
-            overlay["records"],
-            exact_scope=overlay["source"] == "lightcone-0.5",
-        )
-        if overlay["source"] == "lightcone-0.5" and not any(
-            record.get("executed") for record in matched.values()
-        ):
-            overlay["trust"] = spec_only_trust()
+    if overlay is not None:
+        if overlay["source"] == "astra-0.1":
+            matched = {
+                output_id: record
+                for output_id, record in overlay["records"].items()
+                if output_id in output_nodes
+            }
+            canonical_run_ids = set(matched)
+        else:
+            matched, canonical_run_ids = _match_run_records(
+                project["outputs"],
+                overlay["records"],
+                exact_scope=overlay["source"] == "lightcone-0.5",
+            )
+            if overlay["source"] == "lightcone-0.5" and not any(
+                record.get("executed") for record in matched.values()
+            ):
+                overlay["trust"] = spec_only_trust()
         for output_id, record in matched.items():
             node = output_nodes[output_id]
             node["status"] = record["status"]
@@ -411,10 +429,16 @@ def _build_valid_graph(project: dict[str, Any], run_path: str | Path | None):
         "valid": True,
         "schema_version": project["schema_version"],
         "universe_id": project["universe_id"],
+        "universes": list(project.get("universes") or []),
         "analysis_name": root_analysis["label"] if root_analysis else None,
+        "analysis_key": project.get("analysis_key") or "",
         "baseline": project["baseline"],
+        "shadowed": bool(project.get("shadowed")),
         "run_source": overlay["source"] if overlay else None,
     }
+    default_trust = (
+        standalone_draft_trust() if project.get("shadowed") else spec_only_trust()
+    )
     return {
         "nodes": nodes,
         "edges": edges,
@@ -422,7 +446,7 @@ def _build_valid_graph(project: dict[str, Any], run_path: str | Path | None):
         "gaps": gaps,
         "warnings": list(project.get("version_warnings") or []),
         "errors": [],
-        "trust": overlay["trust"] if overlay else spec_only_trust(),
+        "trust": overlay["trust"] if overlay else default_trust,
         "meta": meta,
     }
 

@@ -11,8 +11,8 @@ EXAMPLE = Path("/opt/neurodesktop/examples/astra-bet")
 
 def test_astra_viewer_and_schema_dependencies_are_installed_at_exact_versions():
     assert importlib.metadata.version("neurodesk-astra-view") == "0.1.0"
-    assert importlib.metadata.version("astra-spec") == "0.0.14"
-    assert importlib.metadata.version("astra-tools") == "0.2.18"
+    assert importlib.metadata.version("astra-spec") == "0.1.0"
+    assert importlib.metadata.version("astra-tools") == "0.3.0"
     assert importlib.metadata.version("anywidget") == "0.11.0"
     assert importlib.metadata.version("ipywidgets") == "8.1.9"
 
@@ -22,18 +22,16 @@ def test_astra_viewer_and_schema_dependencies_are_installed_at_exact_versions():
 
 
 def test_shipped_bet_example_validates_and_builds_all_three_viewer_modes():
-    code, output = run_cmd("astra validate astra.yaml", cwd=EXAMPLE)
+    code, output = run_cmd("astra validate", cwd=EXAMPLE)
     assert code == 0, output
-    assert "Schema validation passed" in output
-    assert "version mismatch" not in output.lower()
+    assert "valid, 0 error(s)" in output
 
     from neurodesk_astra_view import AstraView, build_graph
 
-    graph = build_graph(
-        EXAMPLE / "astra.yaml", EXAMPLE / "universes/bet-f-0-5.yaml"
-    )
+    graph = build_graph(EXAMPLE / "astra.yaml", "bet_f_0_5")
     assert graph["errors"] == []
     assert graph["trust"]["level"] == "spec-only"
+    assert graph["trust"]["label"] == "Not executed"
     assert {node["kind"] for node in graph["nodes"]} >= {
         "input",
         "output",
@@ -65,7 +63,7 @@ def test_shipped_bet_example_validates_and_builds_all_three_viewer_modes():
     for mode in ("flow", "decisions", "evidence"):
         widget = AstraView(
             EXAMPLE / "astra.yaml",
-            universe=EXAMPLE / "universes/bet-f-0-5.yaml",
+            universe="bet_f_0_5",
             mode=mode,
         )
         assert widget.mode == mode
@@ -151,9 +149,8 @@ def test_run_evidence_beside_a_spec_is_read_by_the_installed_viewer(tmp_path):
 
     project = tmp_path / "astra-bet"
     shutil.copytree(EXAMPLE, project)
-    universe = project / "universes/bet-f-0-5.yaml"
 
-    assert build_graph(project / "astra.yaml", universe)["trust"][
+    assert build_graph(project / "astra.yaml", "bet_f_0_5")["trust"][
         "level"
     ] == "spec-only"
 
@@ -167,7 +164,7 @@ def test_run_evidence_beside_a_spec_is_read_by_the_installed_viewer(tmp_path):
                 "outputs": [
                     {
                         "output_id": "boundary_qc",
-                        "universe_id": "bet-f-0-5",
+                        "universe_id": "bet_f_0_5",
                         "status": "ok",
                         "artifact": "results/boundary_qc.png",
                     }
@@ -178,7 +175,7 @@ def test_run_evidence_beside_a_spec_is_read_by_the_installed_viewer(tmp_path):
     )
 
     graph = build_graph(
-        project / "astra.yaml", universe, project / "run-manifest.json"
+        project / "astra.yaml", "bet_f_0_5", project / "run-manifest.json"
     )
     assert graph["errors"] == []
     assert graph["trust"]["level"] == "executed-unverified"

@@ -8,21 +8,37 @@ import pytest
 from testlib import repo_path
 
 pytest.importorskip(
-    "astra.validation",
-    reason="astra-tools/astra-spec are not installed; see docs/testing.md",
+    "astra.api",
+    reason="astra-tools/astra-spec 0.1 are not installed; see docs/testing.md",
 )
 sys.path.insert(0, str(repo_path("extensions/astra-viewer")))
 
 
 @pytest.fixture(scope="module")
 def document_graph(tmp_path_factory):
+    import shutil
     from neurodesk_astra_view import build_graph
 
-    graph = build_graph(
-        repo_path("tests/fixtures/astra-bet/astra.yaml"),
-        repo_path("tests/fixtures/astra-bet/universes/bet-f-0-5.yaml"),
+    project = tmp_path_factory.mktemp("astra-document") / "project"
+    shutil.copytree(repo_path("tests/fixtures/astra-bet"), project)
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=project, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        cwd=project,
+        check=True,
     )
-    target = tmp_path_factory.mktemp("astra-document") / "graph.json"
+    graph = build_graph(project / "astra.yaml", "bet_f_0_5")
+    target = project.parent / "graph.json"
     target.write_text(json.dumps(graph))
     return target
 

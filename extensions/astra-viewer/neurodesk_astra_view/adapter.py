@@ -1,14 +1,20 @@
-"""The only viewer module coupled to the released ASTRA YAML schema."""
+"""The only viewer module coupled to the released ASTRA 0.1 schema and API."""
 
 from __future__ import annotations
 
-import copy
 import importlib.metadata
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 from typing import Any
 
+import yaml
 
-ASTRA_SPEC_VERSION = "0.0.14"
+
+ASTRA_SPEC_VERSION = "0.1.0"
+ASTRA_TOOLS_VERSION = "0.3.0"
 
 
 class AdapterError(ValueError):
@@ -17,232 +23,12 @@ class AdapterError(ValueError):
 
 def _astra_api():
     try:
-        from astra.helpers import load_yaml
-        from astra.validation import (
-            validate_analysis,
-            validate_analysis_data,
-            validate_universe,
-            validate_universe_data,
-        )
+        from astra import api
     except ImportError as error:  # pragma: no cover - packaging failure in the image
         raise AdapterError(
-            "astra-tools is unavailable; Neurodesktop requires astra-tools==0.2.18"
+            f"astra-tools is unavailable; Neurodesktop requires astra-tools=={ASTRA_TOOLS_VERSION}"
         ) from error
-    return (
-        load_yaml,
-        validate_analysis_data,
-        validate_analysis,
-        validate_universe_data,
-        validate_universe,
-    )
-
-
-def _messages(errors: list[Any]) -> list[str]:
-    return [str(error) for error in errors]
-
-
-def _require_no_errors(errors: list[Any], label: str) -> None:
-    if errors:
-        raise AdapterError(f"{label}: {'; '.join(_messages(errors))}")
-
-
-class _Drift:
-    """Warnings gathered while reading a spec, plus whether it needed adopting.
-
-    `adopted` has to be its own fact rather than "are there any warnings":
-    a merely stale `version:` string changes nothing about how the released
-    validators read the spec, while a retired spelling does.
-    """
-
-    def __init__(self) -> None:
-        self.warnings: list[str] = []
-        self.adopted = False
-
-    def warn(self, message: str) -> None:
-        self.warnings.append(message)
-
-    def adopt(self, message: str) -> None:
-        self.adopted = True
-        self.warnings.append(message)
-
-
-#: Narrative sections, in the order they read as one prose description.
-#: astra-spec RFC-0002 ("decouple analysis reports from astra.yaml") replaced
-#: the sectioned `narrative` map with a single free-prose `description`.
-_NARRATIVE_ORDER = ("summary", "methods", "inputs", "outputs", "findings")
-
-
-def _narrative_prose(narrative: Any) -> str | None:
-    if isinstance(narrative, str):
-        return narrative.strip() or None
-    if not isinstance(narrative, dict):
-        return None
-    ordered = [key for key in _NARRATIVE_ORDER if narrative.get(key)]
-    ordered += [
-        key for key in narrative if key not in _NARRATIVE_ORDER and narrative[key]
-    ]
-    prose = "\n\n".join(str(narrative[key]).strip() for key in ordered)
-    return prose or None
-
-
-def _adopt_retired_fields(
-    data: dict[str, Any], label: str, drift: _Drift
-) -> dict[str, Any]:
-    """Read a pre-RFC-0002 analysis instead of refusing it.
-
-    A spec written before the retirement is not wrong about its own analysis;
-    it is only spelled in a schema that has moved on. Refusing to draw it
-    tells the reader nothing they can act on, and the viewer is often the
-    place they find out at all — so the drift is reported as a warning and the
-    graph is still built, exactly as a declared-version drift already is.
-
-    `narrative` carried the write-up the reader most wants on screen, so its
-    sections are folded into `description` rather than dropped.
-    """
-    if not isinstance(data, dict):
-        return data
-    adopted = dict(data)
-
-    # An inline sub-analysis is validated as part of its parent, so its own
-    # retired spellings have to be adopted here — by the time the recursion
-    # reaches that child, the parent would already have been rejected.
-    inline = {
-        child_id: child
-        for child_id, child in (adopted.get("analyses") or {}).items()
-        if isinstance(child, dict) and not child.get("path")
-    }
-    if inline:
-        children = dict(adopted["analyses"])
-        for child_id, child in inline.items():
-            children[child_id] = _adopt_retired_fields(
-                child, f"{label}/{child_id}", drift
-            )
-        adopted["analyses"] = children
-
-    narrative = adopted.pop("narrative", None)
-    if narrative is not None:
-        prose = _narrative_prose(narrative)
-        if prose and not adopted.get("description"):
-            adopted["description"] = prose
-            drift.adopt(
-                f"{label} uses the retired 'narrative' field; its text is shown "
-                f"as the analysis description (astra-spec {ASTRA_SPEC_VERSION} "
-                f"replaced 'narrative' with 'description')"
-            )
-        else:
-            drift.adopt(
-                f"{label} uses the retired 'narrative' field; 'description' is "
-                f"shown instead (astra-spec {ASTRA_SPEC_VERSION} replaced "
-                f"'narrative' with 'description')"
-            )
-
-    # Anything else the installed schema rejects outright at the top level is
-    # dropped so the rest of the analysis can still be read. Only top-level
-    # keys: a stray key deep inside a decision or output is far likelier to be
-    # an authoring mistake than schema drift, and silently discarding content
-    # there would hide it.
-    for _ in range(len(adopted)):
-        rejected = {
-            message.split(":", 1)[0].strip()
-            for message in _messages(_astra_api()[1](adopted))
-            if "Extra inputs are not permitted" in message
-        }
-        removable = sorted(key for key in rejected if key in adopted and "." not in key)
-        if not removable:
-            break
-        for key in removable:
-            adopted.pop(key)
-        drift.adopt(
-            f"{label} declares {', '.join(repr(key) for key in removable)}, which "
-            f"astra-spec {ASTRA_SPEC_VERSION} does not define; ignored for the graph"
-        )
-    return adopted
-
-
-def _qualify_ancestor_insights(
-    data: dict[str, Any], label: str, ancestors: list[set[str]], drift: _Drift
-) -> None:
-    """Rewrite option insight references that name an ancestor's insight.
-
-    astra-tools scoped `Option.insights` to the declaring node and now requires
-    `../` to reach an ancestor. A bare reference in an older spec meant "search
-    upwards", so pointing it at the ancestor that actually holds the insight
-    reproduces the original meaning rather than guessing at one. A reference
-    that already resolves locally is untouched, so the two readings only ever
-    differ where the old spec had no other possible target.
-    """
-    if not ancestors:
-        return
-    local = set(data.get("prior_insights") or {})
-    qualified = 0
-    for decision in (data.get("decisions") or {}).values():
-        if not isinstance(decision, dict):
-            continue
-        for option in (decision.get("options") or {}).values():
-            if not isinstance(option, dict) or not option.get("insights"):
-                continue
-            rewritten = []
-            for reference in option["insights"]:
-                depth = next(
-                    (
-                        index + 1
-                        for index, scope in enumerate(ancestors)
-                        if reference in scope
-                    ),
-                    None,
-                )
-                if (
-                    isinstance(reference, str)
-                    and not reference.startswith("../")
-                    and reference not in local
-                    and depth is not None
-                ):
-                    rewritten.append("../" * depth + reference)
-                    qualified += 1
-                else:
-                    rewritten.append(reference)
-            option["insights"] = rewritten
-    if qualified:
-        drift.adopt(
-            f"{label}: {qualified} option insight reference(s) name an insight "
-            "declared further up the tree; read as '../' references (astra-tools "
-            "now scopes option insights to the declaring analysis)"
-        )
-
-
-def _without_resolved_paths(data: dict[str, Any]) -> dict[str, Any]:
-    """Drop the `path` marker from sub-analyses whose content is already inlined.
-
-    The released semantic validator re-reads every `path:` sub-analysis from
-    disk, which would step straight back onto the retired spelling this module
-    just adopted. Handing it the resolved tree keeps it validating what the
-    graph is actually built from — but a node carrying both `path` and inline
-    content trips the validator's mutual-exclusivity check.
-    """
-    result = copy.deepcopy(data)
-
-    def strip(node: dict[str, Any]) -> None:
-        children = node.get("analyses") or {}
-        for child in children.values():
-            if isinstance(child, dict):
-                if child.keys() - {"path"}:
-                    child.pop("path", None)
-                strip(child)
-
-    strip(result)
-    return result
-
-
-def _confined_file(path: Path, root: Path, label: str) -> Path:
-    try:
-        resolved = path.resolve(strict=True)
-    except OSError as error:
-        raise AdapterError(f"{label} is unavailable: {path}: {error}") from error
-    if not resolved.is_relative_to(root):
-        raise AdapterError(f"{label} escapes the ASTRA project root: {path}")
-    if not resolved.is_file():
-        raise AdapterError(f"{label} is not a regular file: {path}")
-    return resolved
+    return api
 
 
 def _installed_schema_version() -> str:
@@ -257,262 +43,248 @@ def _installed_schema_version() -> str:
     return installed
 
 
-def _check_version(
-    data: dict[str, Any], label: str, *, required: bool, drift: _Drift
-) -> None:
-    """Record a declared-version drift instead of refusing to render.
+def _clean_git_env(*, isolate_config: bool = False) -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}
+    }
+    if isolate_config:
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
 
-    `astra validate` warns and validates against the installed release; the
-    viewer follows suit so a spec scaffolded against a stale example still
-    renders. If the spec genuinely uses a different schema, the installed
-    validators fail it on their own and the warning explains why.
-    """
-    version = data.get("version")
+
+def _git_toplevel(directory: Path) -> Path | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            env=_clean_git_env(),
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    try:
+        return Path(result.stdout.strip()).resolve(strict=True)
+    except OSError:
+        return None
+
+
+def _is_git_tracked(repo_top: Path, target: Path) -> bool:
+    try:
+        rel = target.relative_to(repo_top).as_posix()
+    except ValueError:
+        return False
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_top), "ls-files", "--error-unmatch", "--", rel],
+            capture_output=True,
+            text=True,
+            env=_clean_git_env(),
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def _load_raw_yaml(path: Path, label: str) -> dict[str, Any]:
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as error:
+        raise AdapterError(f"cannot read {label} at {path}: {error}") from error
+    if not isinstance(loaded, dict):
+        raise AdapterError(f"{label} is not a YAML mapping: {path}")
+    return loaded
+
+
+def _check_declared_version(raw: dict[str, Any], label: str, warnings: list[str]) -> None:
+    if "spec_version" not in raw and "version" in raw:
+        old = raw.get("version")
+        warnings.append(
+            f"{label} uses pre-0.1 ASTRA syntax (version: {old!r}); "
+            f"astra-spec {ASTRA_SPEC_VERSION} requires spec_version: \"{ASTRA_SPEC_VERSION}\""
+        )
+        raise AdapterError(
+            f"{label} predates ASTRA 0.1 (it declares 'version:' instead of 'spec_version:'). "
+            "Migrate to ASTRA 0.1.0 by changing 'version:' to 'spec_version: \"0.1.0\"', "
+            "converting inputs/outputs to maps, and moving universes/*.yaml into 'universes:' "
+            "(or use the Lightcone upgrade skill where installed)."
+        )
+    version = raw.get("spec_version")
     if version is None:
-        if required:
-            drift.warn(
-                f"{label} does not declare an ASTRA spec version; the graph "
-                f"reflects installed astra-spec {ASTRA_SPEC_VERSION}"
-            )
+        warnings.append(
+            f"{label} does not declare spec_version; astra-spec {ASTRA_SPEC_VERSION} is installed"
+        )
         return
-    if version != ASTRA_SPEC_VERSION:
-        drift.warn(
-            f"{label} declares ASTRA spec version {version!r}, but astra-spec "
-            f"{ASTRA_SPEC_VERSION} is installed; the graph reflects the "
-            f"installed version"
+    if str(version) != ASTRA_SPEC_VERSION:
+        warnings.append(
+            f"{label} declares ASTRA spec_version {version!r}, but astra-spec "
+            f"{ASTRA_SPEC_VERSION} is installed"
         )
 
 
-def _resolve_analysis_tree(
-    data: dict[str, Any],
-    *,
-    source_dir: Path,
-    project_root: Path,
-    scope: tuple[str, ...],
-    source_dirs: dict[tuple[str, ...], Path],
-    active_files: set[Path],
-    drift: _Drift,
-    ancestor_insights: list[set[str]] | None = None,
-) -> dict[str, Any]:
-    load_yaml, validate_analysis_data, _, _, _ = _astra_api()
-    label = f"analysis {'/'.join(scope)}"
-    # Record the version drift before schema validation: if the installed
-    # schema then rejects the spec, the warning is the context that explains
-    # the failure.
-    _check_version(
-        data,
-        label,
-        required=scope == ("root",),
-        drift=drift,
-    )
-    # Adopt retired spellings before validating, so a spec that predates a
-    # schema change is reported as drift rather than rejected outright.
-    data = _adopt_retired_fields(data, label, drift)
-    _require_no_errors(
-        validate_analysis_data(data), f"invalid ASTRA schema at {'/'.join(scope)}"
-    )
-    source_dirs[scope] = source_dir
-
-    resolved = copy.deepcopy(data)
-    ancestor_insights = list(ancestor_insights or [])
-    _qualify_ancestor_insights(resolved, label, ancestor_insights, drift)
-    child_ancestors = [set(data.get("prior_insights") or {}), *ancestor_insights]
-    children: dict[str, Any] = {}
-    for child_id, child in (data.get("analyses") or {}).items():
-        child_scope = (*scope, child_id)
-        external_path = child.get("path") if isinstance(child, dict) else None
-        if external_path:
-            child_file = _confined_file(
-                source_dir / str(external_path) / "astra.yaml",
-                project_root,
-                f"analysis {child_id}",
-            )
-            if child_file in active_files:
-                raise AdapterError(f"external analysis cycle reaches {child_file}")
-            loaded = load_yaml(child_file)
-            if not isinstance(loaded, dict):
-                raise AdapterError(f"analysis {child_id} is not a YAML mapping")
-            active_files.add(child_file)
-            child_resolved = _resolve_analysis_tree(
-                loaded,
-                source_dir=child_file.parent,
-                project_root=project_root,
-                scope=child_scope,
-                source_dirs=source_dirs,
-                active_files=active_files,
-                drift=drift,
-                ancestor_insights=child_ancestors,
-            )
-            active_files.remove(child_file)
-            child_resolved["path"] = str(external_path)
-            children[child_id] = child_resolved
-        else:
-            if not isinstance(child, dict):
-                raise AdapterError(f"inline analysis {child_id} is not a mapping")
-            children[child_id] = _resolve_analysis_tree(
-                child,
-                source_dir=source_dir,
-                project_root=project_root,
-                scope=child_scope,
-                source_dirs=source_dirs,
-                active_files=active_files,
-                drift=drift,
-                ancestor_insights=child_ancestors,
-            )
-    if children:
-        resolved["analyses"] = children
-    return resolved
-
-
-def _merge_mapping(
-    inherited: dict[str, Any], inline: dict[str, Any], label: str
-) -> dict[str, Any]:
-    result = copy.deepcopy(inherited)
-    for key, value in inline.items():
-        if key in result and result[key] != value:
-            raise AdapterError(f"{label} conflicts for {key}")
-        result[key] = copy.deepcopy(value)
-    return result
-
-
-def _universe_reference_path(name: str, analysis_dir: Path, project_root: Path) -> Path:
-    candidate = Path(name)
-    if candidate.is_absolute() or any(part == ".." for part in candidate.parts):
-        raise AdapterError(f"child universe reference is not confined: {name}")
-    if candidate.suffix not in {".yaml", ".yml"}:
-        candidate = candidate.with_suffix(".yaml")
-    return _confined_file(
-        analysis_dir / "universes" / candidate,
-        project_root,
-        f"child universe {name}",
-    )
-
-
-def _resolve_universe_tree(
-    universe: dict[str, Any],
-    analysis: dict[str, Any],
-    *,
-    project_root: Path,
-    source_dirs: dict[tuple[str, ...], Path],
-    scope: tuple[str, ...] = ("root",),
-    active_files: set[Path] | None = None,
-) -> dict[str, Any]:
-    load_yaml, _, _, validate_universe_data, _ = _astra_api()
-    active_files = active_files if active_files is not None else set()
-    result = copy.deepcopy(universe)
-    result_children: dict[str, Any] = {}
-    analysis_children = analysis.get("analyses") or {}
-
-    for child_id, child_node in (universe.get("analyses") or {}).items():
-        if child_id not in analysis_children:
-            result_children[child_id] = copy.deepcopy(child_node)
+def _format_diagnostics(
+    diagnostics: tuple[Any, ...], *, root_filename: str | None = None
+) -> str:
+    parts = []
+    for diag in diagnostics:
+        if diag.level != "error":
             continue
-        if not isinstance(child_node, dict):
-            raise AdapterError(f"universe node {child_id} is not a mapping")
-        child_scope = (*scope, child_id)
-        merged = copy.deepcopy(child_node)
-        reference = child_node.get("universe")
-        active_reference = None
-        if reference:
-            ref_path = _universe_reference_path(
-                str(reference), source_dirs[child_scope], project_root
-            )
-            if ref_path in active_files:
-                raise AdapterError(f"child universe cycle reaches {ref_path}")
-            referenced = load_yaml(ref_path)
-            if not isinstance(referenced, dict):
-                raise AdapterError(f"child universe {ref_path} is not a YAML mapping")
-            _require_no_errors(
-                validate_universe_data(referenced),
-                f"invalid child universe schema at {ref_path}",
-            )
-            active_files.add(ref_path)
-            active_reference = ref_path
-            merged["decisions"] = _merge_mapping(
-                referenced.get("decisions") or {},
-                child_node.get("decisions") or {},
-                f"child universe {child_id} decision",
-            )
-            merged["analyses"] = _merge_mapping(
-                referenced.get("analyses") or {},
-                child_node.get("analyses") or {},
-                f"child universe {child_id} analysis",
-            )
-        merged = _resolve_universe_tree(
-            merged,
-            analysis_children[child_id],
-            project_root=project_root,
-            source_dirs=source_dirs,
-            scope=child_scope,
-            active_files=active_files,
+        loc = diag.location
+        filename = loc.file
+        if root_filename and filename == "astra.yaml":
+            filename = root_filename
+        place = filename
+        if loc.line is not None:
+            place += f":{loc.line}"
+            if loc.column is not None:
+                place += f":{loc.column}"
+        parts.append(f"{place} {diag.code}: {diag.message}")
+    return "; ".join(parts)
+
+
+def _stage_shadow_repo(
+    spec: Path,
+    source_root: Path,
+    enclosing_repo: Path | None,
+    shadow_root: Path,
+) -> None:
+    """Create an isolated temporary git repository for a standalone draft.
+
+    Copies only YAML specs (never following symlinks, never copying
+    ``.gitattributes``) and stages tiny placeholders for existing confined
+    inputs so ``astra.api.validate`` and ``resolve`` run without mutating
+    the user's directory or copying large data files.
+    """
+    git_env = _clean_git_env(isolate_config=True)
+    try:
+        subprocess.run(
+            ["git", "init", "-q", "--template="],
+            cwd=shadow_root,
+            env=git_env,
+            check=True,
+            capture_output=True,
+            timeout=15,
         )
-        if active_reference is not None:
-            active_files.remove(active_reference)
-        result_children[child_id] = merged
-    if result_children:
-        result["analyses"] = result_children
-    return result
+        subprocess.run(
+            ["git", "config", "core.hooksPath", "/dev/null"],
+            cwd=shadow_root,
+            env=git_env,
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise AdapterError(f"cannot initialize temporary ASTRA shadow repository: {error}") from error
 
+    visited: set[Path] = set()
+    to_add: list[str] = []
 
-def _condition_state(when: Any, selections: dict[str, str]) -> bool | None:
-    if not when:
-        return True
-    conditions = [when] if isinstance(when, str) else list(when)
-    result = True
-    for condition in conditions:
-        negate = str(condition).startswith("~")
-        reference = str(condition).lstrip("~")
-        if "." not in reference:
-            return None
-        decision_id, option_id = reference.split(".", 1)
-        if decision_id not in selections:
-            return None
-        matched = selections[decision_id] == option_id
-        result = result and (not matched if negate else matched)
-    return result
+    def copy_analysis(src_file: Path, rel_dir: Path) -> None:
+        real_src = src_file.resolve(strict=True)
+        if real_src in visited:
+            return
+        visited.add(real_src)
+        dest_dir = shadow_root / rel_dir
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_file = dest_dir / "astra.yaml"
+        shutil.copyfile(real_src, dest_file)
+        to_add.append(dest_file.relative_to(shadow_root).as_posix())
 
+        try:
+            raw = yaml.safe_load(real_src.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError):
+            return
+        if not isinstance(raw, dict):
+            return
 
-def _baseline_universe_node(
-    analysis: dict[str, Any], ancestor_selections: dict[str, str] | None = None
-) -> dict[str, Any]:
-    ancestor_selections = dict(ancestor_selections or {})
-    local: dict[str, str] = {}
-    pending = dict(analysis.get("decisions") or {})
-    while pending:
-        progressed = False
-        for decision_id, decision in list(pending.items()):
-            if decision.get("from"):
-                pending.pop(decision_id)
-                progressed = True
-                continue
-            state = _condition_state(
-                decision.get("when"), {**ancestor_selections, **local}
+        inputs = raw.get("inputs")
+        if isinstance(inputs, dict):
+            for entry in inputs.values():
+                if not isinstance(entry, dict):
+                    continue
+                raw_path = entry.get("path")
+                if not isinstance(raw_path, str) or not raw_path or raw_path.startswith("/"):
+                    continue
+                candidate_rel = Path(raw_path)
+                if ".." in candidate_rel.parts:
+                    continue
+                src_input = src_file.parent / candidate_rel
+                dest_input = dest_dir / candidate_rel
+                if not dest_input.resolve().is_relative_to(shadow_root.resolve()):
+                    continue
+                if src_input.is_symlink():
+                    # Recreate confined symlink without following it (preserves stand-in shape).
+                    link_target = os.readlink(src_input)
+                    is_annex_standin = ".git/annex/objects/" in link_target
+                    resolved_target = (src_input.parent / link_target).resolve()
+                    if not is_annex_standin and not resolved_target.is_relative_to(
+                        source_root
+                    ):
+                        continue
+                    if enclosing_repo is not None and spec.name == "astra.yaml":
+                        if not _is_git_tracked(enclosing_repo, src_input):
+                            continue
+                    dest_input.parent.mkdir(parents=True, exist_ok=True)
+                    if not dest_input.exists() and not dest_input.is_symlink():
+                        os.symlink(link_target, dest_input)
+                        to_add.append(dest_input.relative_to(shadow_root).as_posix())
+                elif src_input.is_file():
+                    resolved_input = src_input.resolve()
+                    if not resolved_input.is_relative_to(source_root):
+                        continue
+                    if enclosing_repo is not None and spec.name == "astra.yaml":
+                        if not _is_git_tracked(enclosing_repo, src_input):
+                            continue
+                    dest_input.parent.mkdir(parents=True, exist_ok=True)
+                    if not dest_input.exists():
+                        dest_input.write_bytes(b"")
+                        to_add.append(dest_input.relative_to(shadow_root).as_posix())
+
+        analyses = raw.get("analyses")
+        if isinstance(analyses, dict):
+            for decl in analyses.values():
+                if not isinstance(decl, dict) or decl.get("url") or decl.get("commit"):
+                    continue
+                sub_path = decl.get("path")
+                if not isinstance(sub_path, str) or not sub_path or sub_path.startswith("/"):
+                    continue
+                if ".." in Path(sub_path).parts:
+                    continue
+                child_file = src_file.parent / sub_path / "astra.yaml"
+                if child_file.is_file():
+                    resolved_child = child_file.resolve()
+                    if resolved_child.is_relative_to(source_root):
+                        copy_analysis(child_file, rel_dir / sub_path)
+
+    copy_analysis(spec, Path("."))
+    if to_add:
+        try:
+            subprocess.run(
+                ["git", "add", "--", *sorted(set(to_add))],
+                cwd=shadow_root,
+                env=git_env,
+                check=True,
+                capture_output=True,
+                timeout=15,
             )
-            if state is None:
-                continue
-            pending.pop(decision_id)
-            progressed = True
-            if not state:
-                continue
-            default = decision.get("default")
-            if default is None:
-                raise AdapterError(
-                    f"baseline universe needs a default for active decision {decision_id}"
-                )
-            local[decision_id] = default
-        if not progressed:
+        except (OSError, subprocess.SubprocessError) as error:
             raise AdapterError(
-                "baseline universe contains decisions whose conditions cannot be evaluated"
-            )
+                f"cannot stage temporary ASTRA shadow repository: {error}"
+            ) from error
 
-    node: dict[str, Any] = {"decisions": local}
-    children = {}
-    effective = {**ancestor_selections, **local}
-    for child_id, child in (analysis.get("analyses") or {}).items():
-        children[child_id] = _baseline_universe_node(child, effective)
-    if children:
-        node["analyses"] = children
-    return node
+
+def _scope_for_key(key: str) -> tuple[str, ...]:
+    if not key:
+        return ("root",)
+    return ("root", *key.split("."))
 
 
 def _scope_name(scope: tuple[str, ...]) -> str:
@@ -523,309 +295,510 @@ def _entity_id(kind: str, scope: tuple[str, ...], local_id: str) -> str:
     return f"{kind}:{_scope_name(scope)}/{local_id}"
 
 
-def _universe_nodes_by_scope(
-    node: dict[str, Any], scope: tuple[str, ...] = ("root",)
-) -> dict[tuple[str, ...], dict[str, Any]]:
-    result = {scope: node}
-    for child_id, child in (node.get("analyses") or {}).items():
-        result.update(_universe_nodes_by_scope(child, (*scope, child_id)))
-    return result
+def _ref_to_entity_id(ref: str) -> str:
+    """Convert an astra-tools ref (`[key.]collection.id`) into a viewer entity id."""
+    parts = ref.split(".")
+    if len(parts) < 2:
+        return ref
+    collection = parts[-2]
+    local_id = parts[-1]
+    key_parts = parts[:-2]
+    scope = ("root", *key_parts)
+    kind_map = {
+        "inputs": "input",
+        "outputs": "output",
+        "decisions": "decision",
+        "prior_insights": "insight",
+        "findings": "finding",
+        "switches": "switch",
+    }
+    kind = kind_map.get(collection, collection)
+    return _entity_id(kind, scope, local_id)
 
 
-def _collect_entities(
-    analysis: dict[str, Any],
-    universe_nodes: dict[tuple[str, ...], dict[str, Any]],
-    all_universe_nodes: list[dict[tuple[str, ...], dict[str, Any]]],
-    *,
-    scope: tuple[str, ...] = ("root",),
-    parent: str | None = None,
-    inherited: dict[str, str] | None = None,
-    result: dict[str, Any] | None = None,
+def _universe_local_id(ref: str) -> str:
+    return ref.removeprefix("universes.")
+
+
+def _serialize_resources(resources: Any) -> dict[str, Any] | None:
+    if resources is None:
+        return None
+    data = {
+        key: getattr(resources, key)
+        for key in ("cpus", "memory", "time_limit", "disk", "gpus")
+        if getattr(resources, key) is not None
+    }
+    return data or None
+
+
+def _serialize_status(
+    resolved: Any,
+    status_report: Any,
+    selected_universe_ref: str | None,
 ) -> dict[str, Any]:
-    result = result or {"analyses": [], "inputs": [], "outputs": [], "decisions": [], "insights": [], "evidence": []}
-    inherited = dict(inherited or {})
-    scope_id = _scope_name(scope)
-    analysis_id = f"analysis:{scope_id}"
-    universe_node = universe_nodes.get(scope, {})
-    local_selections = dict(universe_node.get("decisions") or {})
-    effective = {**inherited, **local_selections}
-    for decision_id, decision in (analysis.get("decisions") or {}).items():
-        reference = decision.get("from")
-        if reference:
-            target_id = str(reference).rsplit("/", 1)[-1]
-            if target_id in inherited:
-                effective[decision_id] = inherited[target_id]
-
-    result["analyses"].append(
-        {
-            "id": analysis_id,
-            "local_id": scope[-1],
-            "scope": scope_id,
-            "parent": parent,
-            "label": analysis.get("name") or scope[-1],
-            "description": analysis.get("description"),
-            "has_inputs": bool(analysis.get("inputs")),
-            "has_decisions": bool(analysis.get("decisions")),
-            "has_outputs": bool(analysis.get("outputs")),
+    """Extract plain JSON-safe status data so no `astra` objects leave adapter.py."""
+    by_output_entity: dict[str, dict[str, Any]] = {}
+    for res in resolved.results:
+        if res.universe is not None and res.universe != selected_universe_ref:
+            continue
+        if res.universe is not None and selected_universe_ref is None:
+            continue
+        st = status_report.statuses.get(res.id)
+        if st is None:
+            continue
+        output_entity_id = _ref_to_entity_id(res.output)
+        place = res.places[0] if res.places else None
+        record_data = None
+        if st.record is not None:
+            gen = st.record.generated_by
+            record_data = {
+                "address": st.record.address,
+                "content_hash": st.record.content_hash,
+                "size": st.record.size,
+                "commit": gen.commit,
+                "environment_iri": gen.environment.iri,
+                "runner_id": gen.runner.id,
+                "runner_version": gen.runner.version,
+                "started": gen.started,
+                "finished": gen.finished,
+            }
+        by_output_entity[output_entity_id] = {
+            "result_id": res.id,
+            "state": st.state,
+            "bytes_state": st.bytes.state if st.bytes is not None else None,
+            "kept_by": st.bytes.kept_by if st.bytes is not None else None,
+            "file_path": place.file_path if place is not None else None,
+            "record_path": place.record_path if place is not None else None,
+            "command": res.command,
+            "record": record_data,
+            "why": [diag.message for diag in st.why],
+            "stale_inputs": list(st.stale_inputs),
         }
+    return {
+        "head": status_report.head,
+        "results": by_output_entity,
+    }
+
+
+def _collect_from_resolved(
+    resolved: Any,
+    selected_universe: Any | None,
+) -> dict[str, Any]:
+    """Normalize an ``astra.model.ResolvedAnalysis`` into viewer entities."""
+    entities: dict[str, Any] = {
+        "analyses": [],
+        "inputs": [],
+        "outputs": [],
+        "decisions": [],
+        "insights": [],
+        "evidence": [],
+    }
+    selected_universe_ref = selected_universe.ref if selected_universe is not None else None
+    selections: dict[str, str] = (
+        dict(selected_universe.selection) if selected_universe is not None else {}
     )
 
-    for item in analysis.get("inputs") or []:
-        result["inputs"].append(
+    # Index results by (output.ref, universe.ref) and by output.ref for fallbacks.
+    result_by_key: dict[tuple[str, str | None], Any] = {}
+    results_by_output: dict[str, list[Any]] = {}
+    result_output_ref: dict[str, str] = {}
+    for res in resolved.results:
+        result_by_key[(res.output, res.universe)] = res
+        results_by_output.setdefault(res.output, []).append(res)
+        result_output_ref[res.id] = res.output
+
+    # Build switch lookup so spec-only mode (no universe selected) can expand switch targets.
+    switches_by_ref: dict[str, Any] = {}
+    for analysis in resolved.analyses:
+        for switch in analysis.switches or ():
+            switches_by_ref[switch.ref] = switch
+
+    analysis_by_key = {a.key: a for a in resolved.analyses}
+    root_analysis = analysis_by_key.get("", resolved.analyses[0])
+
+    def parent_analysis_id(key: str) -> str | None:
+        if not key:
+            return None
+        parts = key.split(".")
+        while len(parts) > 1:
+            parts.pop()
+            candidate = ".".join(parts)
+            if candidate in analysis_by_key:
+                return f"analysis:{_scope_name(_scope_for_key(candidate))}"
+        return "analysis:root"
+
+    def expand_authored_target(target_ref: str, seen: set[str] | None = None) -> list[str]:
+        seen = seen or set()
+        if target_ref in seen:
+            return []
+        seen.add(target_ref)
+        if target_ref in switches_by_ref:
+            found: list[str] = []
+            for authored in switches_by_ref[target_ref].cases.values():
+                for resolved_id in expand_authored_target(authored.target, seen):
+                    if resolved_id not in found:
+                        found.append(resolved_id)
+            return found
+        return [_ref_to_entity_id(target_ref)]
+
+    for analysis in resolved.analyses:
+        scope = _scope_for_key(analysis.key)
+        scope_id = _scope_name(scope)
+        analysis_id = f"analysis:{scope_id}"
+        entities["analyses"].append(
             {
-                "id": _entity_id("input", scope, item["id"]),
-                "local_id": item["id"],
-                "scope": scope,
-                "parent": analysis_id,
-                "label": item.get("label") or item["id"],
-                "description": item.get("description"),
-                "sub_kind": item.get("type"),
-                "source": item.get("source"),
-                "from": item.get("from"),
+                "id": analysis_id,
+                "local_id": scope[-1],
+                "scope": scope_id,
+                "parent": parent_analysis_id(analysis.key),
+                "label": analysis.label or scope[-1],
+                "description": analysis.description,
+                "has_inputs": bool(analysis.inputs),
+                "has_decisions": bool(analysis.decisions),
+                "has_outputs": bool(analysis.outputs),
             }
         )
 
-    for decision_id, decision in (analysis.get("decisions") or {}).items():
-        selected = local_selections.get(decision_id)
-        if decision.get("from"):
-            selected = effective.get(decision_id)
-        result["decisions"].append(
-            {
-                "id": _entity_id("decision", scope, decision_id),
-                "local_id": decision_id,
-                "scope": scope,
-                "parent": analysis_id,
-                "label": decision.get("label") or decision_id,
-                "description": decision.get("rationale"),
-                "when": decision.get("when"),
-                "when_satisfied": _condition_state(decision.get("when"), effective),
-                "selected": selected,
-                "options": [
-                    {
-                        "id": option_id,
-                        "label": option.get("label") or option_id,
-                        "description": option.get("description"),
-                        "selected": option_id == selected,
-                        "insights": list(option.get("insights") or []),
-                    }
-                    for option_id, option in (decision.get("options") or {}).items()
-                ],
-                "from": decision.get("from"),
-            }
-        )
-
-    all_effective: list[dict[str, str]] = []
-    for nodes in all_universe_nodes:
-        selections: dict[str, str] = {}
-        for depth in range(1, len(scope) + 1):
-            selections.update(nodes.get(scope[:depth], {}).get("decisions") or {})
-        all_effective.append(selections)
-
-    for item in analysis.get("outputs") or []:
-        recipe = item.get("recipe") or None
-        result["outputs"].append(
-            {
-                "id": _entity_id("output", scope, item["id"]),
-                "local_id": item["id"],
-                "scope": scope,
-                "parent": analysis_id,
-                "label": item.get("label") or item["id"],
-                "description": item.get("description"),
-                "sub_kind": "dataset" if item.get("type") == "data" else item.get("type"),
-                "input_refs": list(item.get("inputs") or []),
-                "decision_refs": list(item.get("decisions") or []),
-                "from": item.get("from"),
-                "recipe": recipe.get("command") if recipe else None,
-                "container": (recipe or {}).get("container") or analysis.get("container"),
-                "resources": copy.deepcopy((recipe or {}).get("resources")),
-                "when": item.get("when"),
-                "when_satisfied": _condition_state(item.get("when"), effective),
-                "when_all_universes": [
-                    _condition_state(item.get("when"), selections)
-                    for selections in all_effective
-                ],
-                "effective_selections": effective,
-            }
-        )
-
-    for insight_kind, collection_name in (("insight", "prior_insights"), ("finding", "findings")):
-        for insight_id, insight in (analysis.get(collection_name) or {}).items():
-            internal_id = _entity_id(insight_kind, scope, insight_id)
-            result["insights"].append(
+        for item in analysis.inputs:
+            local_id = item.ref.rsplit(".", 1)[-1]
+            entities["inputs"].append(
                 {
-                    "id": internal_id,
-                    "local_id": insight_id,
+                    "id": _ref_to_entity_id(item.ref),
+                    "local_id": local_id,
                     "scope": scope,
                     "parent": analysis_id,
-                    "kind": insight_kind,
-                    "label": insight.get("label") or insight_id,
-                    "description": insight.get("claim"),
-                    "created_at": str(insight.get("created_at")),
+                    "label": item.label or local_id,
+                    "description": item.description,
+                    "sub_kind": "data",
+                    "source": item.path,
+                    "from": None,
                 }
             )
-            for evidence in insight.get("evidence") or []:
-                sources = int(bool(evidence.get("doi"))) + int(bool(evidence.get("artifact")))
-                warnings = [] if sources == 1 else ["evidence-source-cardinality"]
-                result["evidence"].append(
+
+        for decision in analysis.decisions:
+            local_id = decision.ref.rsplit(".", 1)[-1]
+            selected = selections.get(decision.ref)
+            entities["decisions"].append(
+                {
+                    "id": _ref_to_entity_id(decision.ref),
+                    "local_id": local_id,
+                    "scope": scope,
+                    "parent": analysis_id,
+                    "label": decision.label or local_id,
+                    "description": decision.rationale,
+                    "when": None,
+                    "when_satisfied": True,
+                    "selected": selected,
+                    "options": [
+                        {
+                            "id": option.id,
+                            "label": option.label or option.id,
+                            "description": option.description,
+                            "selected": option.id == selected,
+                            "excluded": option.excluded,
+                            "insights": [_ref_to_entity_id(ref) for ref in option.insights],
+                        }
+                        for option in decision.options
+                    ],
+                    "from": None,
+                }
+            )
+
+        for output in analysis.outputs:
+            local_id = output.ref.rsplit(".", 1)[-1]
+            matching_result = (
+                result_by_key.get((output.ref, selected_universe_ref))
+                if selected_universe_ref is not None
+                else None
+            ) or result_by_key.get((output.ref, None))
+
+            input_refs: list[str] = []
+            if matching_result is not None:
+                for src in matching_result.inputs:
+                    if src.input is not None:
+                        target_id = _ref_to_entity_id(src.input)
+                    elif src.result is not None:
+                        upstream_out = result_output_ref.get(src.result)
+                        target_id = _ref_to_entity_id(upstream_out) if upstream_out else None
+                    else:
+                        target_id = None
+                    if target_id and target_id not in input_refs:
+                        input_refs.append(target_id)
+            else:
+                for authored in output.inputs or ():
+                    for target_id in expand_authored_target(authored.target):
+                        if target_id not in input_refs:
+                            input_refs.append(target_id)
+
+            output_results = results_by_output.get(output.ref) or []
+            fallback_result = output_results[0] if output_results else None
+            switch_inputs = [
+                authored.target
+                for authored in (output.inputs or ())
+                if authored.target in switches_by_ref
+            ]
+            # In ASTRA 0.1, an output reading a switch has no result in a universe
+            # whose selected option has no case in that switch.
+            if switch_inputs and root_analysis.universes:
+                when_expr: list[str] | None = switch_inputs
+                when_satisfied = matching_result is not None if selected_universe_ref else True
+                when_all = [
+                    (output.ref, u.ref) in result_by_key or (output.ref, None) in result_by_key
+                    for u in root_analysis.universes
+                ]
+            else:
+                when_expr = None
+                when_satisfied = True
+                when_all = [True]
+            recipe_command = (
+                matching_result.command
+                if matching_result is not None and matching_result.command
+                else (fallback_result.command if fallback_result is not None else None)
+            )
+            entities["outputs"].append(
+                {
+                    "id": _ref_to_entity_id(output.ref),
+                    "local_id": local_id,
+                    "scope": scope,
+                    "parent": analysis_id,
+                    "label": output.label or local_id,
+                    "description": output.description,
+                    "sub_kind": "dataset" if output.type == "data" else output.type,
+                    "format": output.format,
+                    "input_refs": input_refs,
+                    "decision_refs": [_ref_to_entity_id(ref) for ref in output.decisions],
+                    "from": None,
+                    "recipe": recipe_command,
+                    "container": None,
+                    "resources": _serialize_resources(output.resources),
+                    "when": when_expr,
+                    "when_satisfied": when_satisfied,
+                    "when_all_universes": when_all,
+                    "effective_selections": selections,
+                    "result_id": matching_result.id if matching_result is not None else None,
+                }
+            )
+
+        for insight_kind, collection_name, items in (
+            ("insight", "prior_insights", analysis.prior_insights),
+            ("finding", "findings", analysis.findings),
+        ):
+            for insight in items:
+                local_id = insight.ref.rsplit(".", 1)[-1]
+                internal_id = _ref_to_entity_id(insight.ref)
+                entities["insights"].append(
                     {
-                        "id": _entity_id(
-                            "evidence", scope, f"{collection_name}/{insight_id}/{evidence['id']}"
-                        ),
-                        "local_id": evidence["id"],
+                        "id": internal_id,
+                        "local_id": local_id,
                         "scope": scope,
                         "parent": analysis_id,
-                        "owner": internal_id,
-                        "owner_kind": insight_kind,
-                        "label": evidence.get("doi") or evidence.get("artifact") or evidence["id"],
-                        "description": (evidence.get("quote") or {}).get("exact"),
-                        "doi": evidence.get("doi"),
-                        "artifact_ref": evidence.get("artifact"),
-                        "warnings": warnings,
+                        "kind": insight_kind,
+                        "label": insight.label or local_id,
+                        "description": insight.claim,
+                        "created_at": None,
                     }
                 )
+                for index, evidence in enumerate(insight.evidence):
+                    sources = int(bool(evidence.doi)) + int(bool(evidence.artifact))
+                    warnings = [] if sources == 1 else ["evidence-source-cardinality"]
+                    artifact_ref = None
+                    if evidence.bindings:
+                        chosen = next(
+                            (
+                                b
+                                for b in evidence.bindings
+                                if b.universe == selected_universe_ref or b.universe is None
+                            ),
+                            evidence.bindings[0],
+                        )
+                        if chosen.output:
+                            artifact_ref = _ref_to_entity_id(chosen.output)
+                    elif evidence.artifact:
+                        artifact_ref = evidence.artifact.split("#", 1)[0]
+                    entities["evidence"].append(
+                        {
+                            "id": _entity_id(
+                                "evidence", scope, f"{collection_name}/{local_id}/{index}"
+                            ),
+                            "local_id": f"{local_id}_{index}",
+                            "scope": scope,
+                            "parent": analysis_id,
+                            "owner": internal_id,
+                            "owner_kind": insight_kind,
+                            "label": evidence.doi or evidence.artifact or f"evidence_{index}",
+                            "description": evidence.quote.exact if evidence.quote else None,
+                            "doi": evidence.doi,
+                            "artifact_ref": artifact_ref,
+                            "warnings": warnings,
+                        }
+                    )
 
-    for child_id, child in (analysis.get("analyses") or {}).items():
-        _collect_entities(
-            child,
-            universe_nodes,
-            all_universe_nodes,
-            scope=(*scope, child_id),
-            parent=analysis_id,
-            inherited=effective,
-            result=result,
-        )
-    return result
-
-
-def _load_universe(
-    path: Path,
-    *,
-    project_root: Path,
-    analysis: dict[str, Any],
-    source_dirs: dict[tuple[str, ...], Path],
-) -> dict[str, Any]:
-    load_yaml, _, _, validate_universe_data, validate_universe = _astra_api()
-    universe_path = _confined_file(path, project_root, "universe")
-    data = load_yaml(universe_path)
-    if not isinstance(data, dict):
-        raise AdapterError(f"universe {universe_path} is not a YAML mapping")
-    _require_no_errors(validate_universe_data(data), f"invalid universe schema at {universe_path}")
-    resolved = _resolve_universe_tree(
-        data,
-        analysis,
-        project_root=project_root,
-        source_dirs=source_dirs,
-        active_files={universe_path},
-    )
-    _require_no_errors(validate_universe(resolved, analysis), f"invalid universe at {universe_path}")
-    return resolved
+    return entities
 
 
 def adapt_project(
-    spec_path: str | Path, universe_path: str | Path | None = None
+    spec_path: str | Path, universe_id: str | Path | None = None
 ) -> dict[str, Any]:
-    """Validate, confine, resolve, and normalize an ASTRA project."""
-
-    drift = _Drift()
+    """Validate, confine, resolve, and normalize an ASTRA 0.1.0 project."""
+    warnings: list[str] = []
     try:
-        return _adapt_project(spec_path, universe_path, drift)
+        return _adapt_project(spec_path, universe_id, warnings)
     except AdapterError as error:
-        # Let the caller surface the drift next to the failure it explains.
-        error.version_warnings = list(drift.warnings)
+        error.version_warnings = list(warnings)
         raise
 
 
 def _adapt_project(
     spec_path: str | Path,
-    universe_path: str | Path | None,
-    drift: _Drift,
+    universe_id: str | Path | None,
+    warnings: list[str],
 ) -> dict[str, Any]:
-    load_yaml, _, validate_analysis, _, validate_universe = _astra_api()
+    api = _astra_api()
     _installed_schema_version()
+
     try:
         spec = Path(spec_path).expanduser().resolve(strict=True)
     except OSError as error:
         raise AdapterError(f"ASTRA spec is unavailable: {spec_path}: {error}") from error
     if not spec.is_file():
         raise AdapterError(f"ASTRA spec is not a regular file: {spec}")
+
+    raw = _load_raw_yaml(spec, spec.name)
+    _check_declared_version(raw, spec.name, warnings)
+
+    enclosing_repo = _git_toplevel(spec.parent)
+    shadowed = False
+    analysis_key = ""
     project_root = spec.parent
-    raw = load_yaml(spec)
-    if not isinstance(raw, dict):
-        raise AdapterError("ASTRA spec is not a YAML mapping")
-    source_dirs: dict[tuple[str, ...], Path] = {}
-    resolved_analysis = _resolve_analysis_tree(
-        raw,
-        source_dir=project_root,
-        project_root=project_root,
-        scope=("root",),
-        source_dirs=source_dirs,
-        active_files={spec},
-        drift=drift,
-    )
-    # With nothing adopted, semantics run on the spec exactly as written —
-    # the validator resolves `path:` children itself and nothing has changed
-    # underneath it. Once a retired spelling has been adopted, that same
-    # re-read would walk back onto the old spelling and fail, so semantics
-    # run on the tree the graph is actually built from.
-    semantic_subject = (
-        _without_resolved_paths(resolved_analysis) if drift.adopted else raw
-    )
-    _require_no_errors(
-        validate_analysis(semantic_subject, base_path=project_root),
-        "invalid ASTRA semantics",
-    )
+    astra_status = None
 
-    baseline = universe_path is None
-    if baseline:
-        universe = {"id": "baseline", **_baseline_universe_node(resolved_analysis)}
-        _require_no_errors(
-            validate_universe(universe, resolved_analysis),
-            "invalid derived baseline universe",
-        )
-        selected_path = None
-    else:
-        candidate = Path(universe_path).expanduser()
-        if not candidate.is_absolute():
-            candidate = project_root / candidate
-        selected_path = _confined_file(candidate, project_root, "universe")
-        universe = _load_universe(
-            selected_path,
-            project_root=project_root,
-            analysis=resolved_analysis,
-            source_dirs=source_dirs,
-        )
+    # Case A: top of its own git repo (`astra.yaml`).
+    # Case B: declared sub-analysis inside a git repo whose top has `astra.yaml`.
+    # Case C: standalone draft (`*.astra.yaml` or outside an ASTRA git repo).
+    use_real_repo = False
+    if spec.name == "astra.yaml" and enclosing_repo is not None:
+        if enclosing_repo == spec.parent:
+            use_real_repo = True
+            project_root = enclosing_repo
+        elif (enclosing_repo / "astra.yaml").is_file():
+            use_real_repo = True
+            project_root = enclosing_repo
 
-    all_universes = [universe]
-    universe_dir = project_root / "universes"
-    if universe_dir.is_dir():
-        for candidate in sorted((*universe_dir.glob("*.yaml"), *universe_dir.glob("*.yml"))):
-            resolved_candidate = candidate.resolve(strict=True)
-            if selected_path is not None and resolved_candidate == selected_path:
-                continue
-            loaded = _load_universe(
-                resolved_candidate,
-                project_root=project_root,
-                analysis=resolved_analysis,
-                source_dirs=source_dirs,
+    if use_real_repo:
+        try:
+            report = api.validate(project_root, offline=True)
+        except Exception as error:
+            raise AdapterError(f"ASTRA validation failed: {error}") from error
+        for diag in report.diagnostics:
+            if diag.level == "warning":
+                warnings.append(f"{diag.location.file}: {diag.message}")
+        if not report.valid:
+            raise AdapterError(
+                f"invalid ASTRA project: {_format_diagnostics(report.diagnostics)}"
             )
-            all_universes.append(loaded)
+        try:
+            resolved = api.resolve(project_root, offline=True)
+        except Exception as error:
+            raise AdapterError(f"ASTRA resolution failed: {error}") from error
+        if spec.parent != project_root:
+            matched = next(
+                (
+                    a
+                    for a in resolved.analyses
+                    if (project_root / a.folder).resolve() == spec.parent
+                ),
+                None,
+            )
+            if matched is None:
+                raise AdapterError(
+                    f"{spec} is inside an ASTRA repository ({project_root}) but is not declared in its root astra.yaml"
+                )
+            analysis_key = matched.key
+        try:
+            status_report = api.status(project_root, offline=True)
+        except Exception as error:
+            raise AdapterError(f"ASTRA status check failed: {error}") from error
+    else:
+        shadowed = True
+        warnings.append("standalone draft; not at the top of an ASTRA repository")
+        with tempfile.TemporaryDirectory(prefix="neurodesk-astra-shadow-") as tmpdir:
+            shadow_root = Path(tmpdir)
+            _stage_shadow_repo(spec, spec.parent, enclosing_repo, shadow_root)
+            try:
+                report = api.validate(shadow_root, offline=True)
+            except Exception as error:
+                raise AdapterError(f"ASTRA validation failed: {error}") from error
+            for diag in report.diagnostics:
+                if diag.level == "warning":
+                    fname = spec.name if diag.location.file == "astra.yaml" else diag.location.file
+                    warnings.append(f"{fname}: {diag.message}")
+            if not report.valid:
+                raise AdapterError(
+                    f"invalid ASTRA project: {_format_diagnostics(report.diagnostics, root_filename=spec.name)}"
+                )
+            try:
+                resolved = api.resolve(shadow_root, offline=True)
+            except Exception as error:
+                raise AdapterError(f"ASTRA resolution failed: {error}") from error
+        status_report = None
 
-    universe_nodes = _universe_nodes_by_scope(universe)
-    all_universe_nodes = [_universe_nodes_by_scope(item) for item in all_universes]
-    entities = _collect_entities(
-        resolved_analysis,
-        universe_nodes,
-        all_universe_nodes,
-    )
+    root_analysis = next((a for a in resolved.analyses if a.key == ""), resolved.analyses[0])
+    available_universes = [
+        {"id": _universe_local_id(u.ref), "label": u.label or _universe_local_id(u.ref)}
+        for u in root_analysis.universes
+    ]
+    universe_by_id = {_universe_local_id(u.ref): u for u in root_analysis.universes}
+
+    selected_universe = None
+    selected_universe_id: str | None = None
+    baseline = True
+
+    if universe_id is None:
+        if root_analysis.universes:
+            selected_universe = root_analysis.universes[0]
+            selected_universe_id = _universe_local_id(selected_universe.ref)
+            baseline = True
+    elif str(universe_id) == "":
+        selected_universe = None
+        selected_universe_id = None
+        baseline = True
+    else:
+        requested = str(universe_id)
+        if requested not in universe_by_id:
+            names = ", ".join(u["id"] for u in available_universes) or "none"
+            if "/" in requested or requested.endswith((".yaml", ".yml")):
+                raise AdapterError(
+                    f"unknown ASTRA universe {requested!r}; ASTRA 0.1.0 retired separate "
+                    f"universes/*.yaml files — pass an in-file universe id instead (available: {names})"
+                )
+            raise AdapterError(
+                f"unknown ASTRA universe {requested!r}; available: {names}"
+            )
+        selected_universe = universe_by_id[requested]
+        selected_universe_id = requested
+        baseline = False
+
+    if status_report is not None:
+        astra_status = _serialize_status(
+            resolved,
+            status_report,
+            selected_universe.ref if selected_universe is not None else None,
+        )
+
+    entities = _collect_from_resolved(resolved, selected_universe)
     entities.update(
         {
             "project_root": str(project_root),
             "spec_path": str(spec),
-            "universe_id": universe.get("id") or "baseline",
-            "universe_path": str(selected_path) if selected_path else None,
+            "universe_id": selected_universe_id,
+            "universes": available_universes,
+            "universe_path": None,
+            "analysis_key": analysis_key,
             "baseline": baseline,
+            "shadowed": shadowed,
+            "astra_status": astra_status,
             "schema_version": ASTRA_SPEC_VERSION,
-            "version_warnings": list(drift.warnings),
+            "version_warnings": list(warnings),
         }
     )
     return entities

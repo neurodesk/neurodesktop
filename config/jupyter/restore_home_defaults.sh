@@ -217,6 +217,25 @@ setup_git_config() {
     fi
 }
 
+# Migrate retired Lightcone `reproduction` plugin state to `lightcone`
+migrate_lightcone_plugins() {
+    local helper="/opt/neurodesktop/migrate_lightcone_plugins.py"
+    local py_bin=""
+
+    if [ ! -f "$helper" ]; then
+        return 0
+    fi
+    if [ -x /opt/conda/bin/python ]; then
+        py_bin="/opt/conda/bin/python"
+    elif command -v python3 >/dev/null 2>&1; then
+        py_bin="$(command -v python3)"
+    else
+        return 0
+    fi
+
+    "$py_bin" "$helper" "$HOME_DIR" "$DEFAULTS_DIR" || log_warn "Lightcone plugin migration failed"
+}
+
 # Main restoration logic
 restore_defaults() {
     # Check if defaults directory exists
@@ -263,6 +282,7 @@ restore_defaults() {
     done < <(find "$DEFAULTS_DIR" -type f -print0)
 
     # Handle special cases
+    migrate_lightcone_plugins
     handle_bashrc_append
     create_directories
     setup_ssh_directory

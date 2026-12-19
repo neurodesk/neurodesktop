@@ -721,8 +721,8 @@ ARG UV_VERSION="0.13.14"
 ARG JUPYTER_AI_VERSION="3.2.0"
 ARG JUPYTER_COLLABORATION_VERSION="4.4.2"
 ARG JUPYTER_COLLABORATION_REF="3bf11cb7b271b554998105a11e6c9b8c3e376615"
-ARG ASTRA_SPEC_VERSION="0.0.14"
-ARG ASTRA_TOOLS_VERSION="0.2.18"
+ARG ASTRA_SPEC_VERSION="0.1.0"
+ARG ASTRA_TOOLS_VERSION="0.3.0"
 ARG ANYWIDGET_VERSION="0.11.0"
 ARG IPYNIIVUE_VERSION="2.4.4"
 ARG SNAKEMAKE_VERSION="9.27.2"
@@ -1229,8 +1229,9 @@ RUN --mount=type=bind,source=scripts/verify_codex_acp_compatibility.cjs,target=/
 # environment's Python so the driver and workers share one runtime.
 # ASTRA_SPEC_VERSION and ASTRA_TOOLS_VERSION are still in scope from their
 # single declaration above; do not redeclare them here.
-ARG LIGHTCONE_CLI_VERSION="0.5.0"
-ARG LIGHTCONE_CLI_SHA256="ebac3ebd1cf5e5466c38af54286590fedbe5c6ba3dede3bd204e53bb7d6c3bfd"
+ARG LIGHTCONE_CLI_VERSION="0.6.0"
+ARG LIGHTCONE_CLI_SHA256="52e70c3e16c7e7cc9602e05ca185b11bbd9afd699bc058c55a538636f26dbad7"
+ARG LIGHTCONE_GIT_ANNEX_VERSION="10.20261208"
 RUN --mount=type=bind,source=config/lightcone,target=/tmp/lightcone-adapter,ro \
     curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 \
     "https://files.pythonhosted.org/packages/source/l/lightcone-cli/lightcone_cli-${LIGHTCONE_CLI_VERSION}.tar.gz" \
@@ -1239,17 +1240,24 @@ RUN --mount=type=bind,source=config/lightcone,target=/tmp/lightcone-adapter,ro \
     && mkdir -p /tmp/lightcone-cli-src \
     && tar -xzf /tmp/lightcone-cli.tar.gz -C /tmp/lightcone-cli-src --strip-components=1 \
     && /opt/conda/bin/python /tmp/lightcone-adapter/patch_modules.py /tmp/lightcone-cli-src \
-    && UV_TOOL_DIR=/opt/uv/tools UV_TOOL_BIN_DIR=/usr/local/bin \
+    # Keep lightcone-cli's console scripts in a private bin dir and link only `lc`
+    # onto PATH so its pinned transitive git-annex wheel shims never shadow apt's
+    # /usr/bin/git-annex (which must still satisfy Lightcone 0.6's >=10.20250721 floor).
+    && UV_TOOL_DIR=/opt/uv/tools UV_TOOL_BIN_DIR=/opt/uv/bin \
     /opt/conda/bin/uv tool install /tmp/lightcone-cli-src \
     --with "astra-tools==${ASTRA_TOOLS_VERSION}" \
     --with "astra-spec==${ASTRA_SPEC_VERSION}" \
+    --with "git-annex==${LIGHTCONE_GIT_ANNEX_VERSION}" \
     # --no-cache keeps uv's wheel cache out of this layer; without it the
     # Dask graph would be baked into the image a second time.
     --no-cache \
     --python /opt/conda/bin/python --no-python-downloads \
+    && ln -sf /opt/uv/bin/lc /usr/local/bin/lc \
+    && test "$(command -v git-annex)" = "/usr/bin/git-annex" \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' git-annex)" ge "10.20250721" \
     && test "$(lc --version)" = "lc, version ${LIGHTCONE_CLI_VERSION}" \
     && /opt/uv/tools/lightcone-cli/bin/python -c \
-    "import importlib.metadata as m; assert m.version('astra-tools') == '${ASTRA_TOOLS_VERSION}'; assert m.version('astra-spec') == '${ASTRA_SPEC_VERSION}'" \
+    "import importlib.metadata as m; assert m.version('astra-tools') == '${ASTRA_TOOLS_VERSION}'; assert m.version('astra-spec') == '${ASTRA_SPEC_VERSION}'; assert m.version('git-annex') == '${LIGHTCONE_GIT_ANNEX_VERSION}'" \
     && PATH=/opt/uv/tools/lightcone-cli/bin:${PATH} dask --version \
     && rm -rf /tmp/lightcone-cli-src /tmp/lightcone-cli.tar.gz
 
@@ -1537,48 +1545,43 @@ RUN --mount=type=bind,source=config/itksnap/UserPreferences.xml,target=/tmp/itks
     && chown root:users /opt/jovyan_defaults/.vnc/passwd \
     && chmod 640 /opt/jovyan_defaults/.vnc/passwd
 
-# Seed the ASTRA marketplace plugin for all three bundled coding agents.
+# Seed the Lightcone marketplace plugin for all three bundled coding agents.
 # Register a fixed local checkout so image builds do not follow a moving
 # marketplace branch and runtime use does not require a network fetch.
 #
-# The self-contained `reproduction` plugin bundles the `astra` skill and hooks
-# alongside assess-reproducibility, reproduce, and figure-comparison. Install
-# it instead of installing both plugins, which would duplicate ASTRA.
+# The self-contained `lightcone` plugin bundles the `astra` skill and hooks
+# alongside `lightcone`, `upgrade`, and `feedback`. Install it alone instead
+# of installing `astra` beside it, which would duplicate ASTRA.
 # Fetch the pinned commit directly rather than cloning a branch: GitHub
 # serves any commit still reachable from a ref (including PR refs), so this
 # keeps working after the source branch is merged and deleted, and pulls no
 # history.
-ARG AGENT_SKILLS_REF="4ded682be8487d8aa05831678ef84ef12068d50d"
-RUN git init -q /opt/neurodesktop/agent-skills \
+ARG AGENT_SKILLS_REF="f7fc9fa95d38014435073219d4bbc1bf88887d3e"
+RUN --mount=type=bind,source=config/agents/patch_agent_skills.py,target=/tmp/patch_agent_skills.py,ro \
+    git init -q /opt/neurodesktop/agent-skills \
     && git -C /opt/neurodesktop/agent-skills remote add origin https://github.com/LightconeResearch/agent-skills.git \
     && retry git -C /opt/neurodesktop/agent-skills fetch --depth 1 origin "${AGENT_SKILLS_REF}" \
     && git -C /opt/neurodesktop/agent-skills checkout --detach FETCH_HEAD \
     && test "$(git -C /opt/neurodesktop/agent-skills rev-parse HEAD)" = "${AGENT_SKILLS_REF}" \
-    # This reviewed plugin teaches ASTRA specifications, not lc execution.
-    # The image analysis contract supplies the native Lightcone 0.5 workflow.
-    # Keep its resolver pins aligned with the image's current ASTRA packages.
-    && ASTRA_PINS=/opt/neurodesktop/agent-skills/plugins/reproduction/hooks/scripts/astra-pins.sh \
-    && grep -qx 'ASTRA_TOOLS_PIN="0.2.11"' "${ASTRA_PINS}" \
-    && grep -qx 'ASTRA_SPEC_PIN="0.0.12"' "${ASTRA_PINS}" \
-    && sed -i \
-    -e "s/^ASTRA_TOOLS_PIN=.*/ASTRA_TOOLS_PIN=\"${ASTRA_TOOLS_VERSION}\"/" \
-    -e "s/^ASTRA_SPEC_PIN=.*/ASTRA_SPEC_PIN=\"${ASTRA_SPEC_VERSION}\"/" \
-    "${ASTRA_PINS}" \
+    # Adapt the plugin for offline Neurodesktop use BEFORE registering it with
+    # Codex and Claude (both copy the plugin into their caches on install).
+    && /opt/conda/bin/python /tmp/patch_agent_skills.py /opt/neurodesktop/agent-skills \
+        "${ASTRA_TOOLS_VERSION}" "${LIGHTCONE_CLI_VERSION}" \
     && HOME=/opt/jovyan_defaults CODEX_HOME=/opt/jovyan_defaults/.codex \
     /usr/bin/codex plugin marketplace add /opt/neurodesktop/agent-skills \
     && HOME=/opt/jovyan_defaults CODEX_HOME=/opt/jovyan_defaults/.codex \
-    /usr/bin/codex plugin add reproduction@lightcone-research \
+    /usr/bin/codex plugin add lightcone@lightcone-research \
     && HOME=/opt/jovyan_defaults DISABLE_TELEMETRY=1 \
     /opt/jovyan_defaults/.local/bin/claude plugin marketplace add /opt/neurodesktop/agent-skills \
     && HOME=/opt/jovyan_defaults DISABLE_TELEMETRY=1 \
-    /opt/jovyan_defaults/.local/bin/claude plugin install reproduction@lightcone-research \
+    /opt/jovyan_defaults/.local/bin/claude plugin install lightcone@lightcone-research \
     # OpenCode has no Lightcone marketplace client, but it discovers portable
-    # skills from ~/.config/opencode/skills. Copy the reproduction plugin's
+    # skills from ~/.config/opencode/skills. Copy the lightcone plugin's
     # complete skill closure so all three agents read identical guidance.
     && install -d -m 0755 /opt/jovyan_defaults/.config/opencode/skills \
-    && cp -a /opt/neurodesktop/agent-skills/plugins/reproduction/skills/. \
+    && cp -a /opt/neurodesktop/agent-skills/plugins/lightcone/skills/. \
     /opt/jovyan_defaults/.config/opencode/skills/ \
-    && for skill in astra assess-reproducibility reproduce figure-comparison; do \
+    && for skill in astra lightcone upgrade feedback; do \
     test -f "/opt/jovyan_defaults/.config/opencode/skills/${skill}/SKILL.md"; \
     grep -qx "name: ${skill}" "/opt/jovyan_defaults/.config/opencode/skills/${skill}/SKILL.md"; \
     done \
@@ -1620,6 +1623,7 @@ RUN --mount=type=bind,source=config/jupyter/restore_home_defaults.sh,target=/tmp
     --mount=type=bind,source=config/agents/codex_exec,target=/tmp/agents/codex_exec,ro \
     --mount=type=bind,source=config/agents/opencode_prune_sessions.py,target=/tmp/agents/opencode_prune_sessions.py,ro \
     --mount=type=bind,source=config/agents/opencode_update_config.py,target=/tmp/agents/opencode_update_config.py,ro \
+    --mount=type=bind,source=config/agents/migrate_lightcone_plugins.py,target=/tmp/agents/migrate_lightcone_plugins.py,ro \
     --mount=type=bind,source=config/agents/patch_nbi.py,target=/tmp/agents/patch_nbi.py,ro \
     --mount=type=bind,source=scripts/t3_neurodesk_setup.py,target=/tmp/t3_neurodesk_setup.py,ro \
     install -m 0755 -o root -g users /tmp/restore_home_defaults.sh /opt/neurodesktop/restore_home_defaults.sh \
@@ -1645,6 +1649,8 @@ RUN --mount=type=bind,source=config/jupyter/restore_home_defaults.sh,target=/tmp
     && ln -s /opt/neurodesktop/t3_neurodesk_setup.py /usr/local/bin/t3_neurodesk_setup \
     # Startup cleanup: drop sessions whose working directory has been deleted.
     && install -m 0755 -o root -g users /tmp/agents/opencode_prune_sessions.py /opt/neurodesktop/opencode_prune_sessions.py \
+    # Existing-home migration from retired Lightcone `reproduction` plugin to `lightcone`.
+    && install -m 0755 -o root -g users /tmp/agents/migrate_lightcone_plugins.py /opt/neurodesktop/migrate_lightcone_plugins.py \
     # Anchored Notebook Intelligence patch (see patch_nbi.py): make the
     # settings panel fetch fresh capabilities on open instead of auto-saving
     # its stale client-side cache over the OpenCode model sync. The script
@@ -1760,11 +1766,18 @@ RUN --mount=type=bind,source=config/jupyter,target=/tmp/jupyter,ro \
     && install -m 0644 /tmp/tests/conftest.py /opt/tests/conftest.py \
     && install -m 0644 /tmp/tests/testlib.py /opt/tests/testlib.py \
     && install -m 0644 /tmp/tests/pytest.ini /opt/tests/pytest.ini \
-    # Read-only worked ASTRA example; users copy it out before editing. It is
-    # also the spec the viewer and agent-skill image tests validate against,
-    # so the example cannot silently rot.
+    # Read-only worked ASTRA 0.1 example; users copy it out before editing.
+    # ASTRA 0.1 requires a git repository with tracked inputs, and system
+    # safe.directory lets the notebook user validate the root-owned copy.
     && install -d -m 0755 /opt/neurodesktop/examples \
     && cp -a /tmp/tests/fixtures/astra-bet /opt/neurodesktop/examples/ \
+    && git -C /opt/neurodesktop/examples/astra-bet init -q \
+    && git -C /opt/neurodesktop/examples/astra-bet add -A \
+    && GIT_AUTHOR_DATE="2026-12-18T00:00:00Z" GIT_COMMITTER_DATE="2026-12-18T00:00:00Z" \
+        git -C /opt/neurodesktop/examples/astra-bet \
+        -c user.name="Neurodesk" -c user.email="neurodesk@example.invalid" \
+        commit -qm "Initial ASTRA 0.1 BET example" \
+    && git config --system --add safe.directory /opt/neurodesktop/examples/astra-bet \
     && chown -R root:users /opt/neurodesktop/examples \
     && install -m 0755 /tmp/generate_jupyter_config.py /opt/neurodesktop/scripts/generate_jupyter_config.py \
     && cp -a /tmp/jupyter/webapp_wrapper/. /opt/neurodesktop/webapp_wrapper/ \

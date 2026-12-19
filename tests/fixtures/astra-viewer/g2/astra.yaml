@@ -1,6 +1,8 @@
-version: "0.0.14"
-name: "Disconnected analysis fixture"
-inputs: []
+spec_version: "0.1.0"
+label: "Disconnected analysis fixture"
 outputs:
-  - id: disconnected
+  disconnected:
     type: report
+    format: md
+    recipe:
+      command: "echo report > {output}"
