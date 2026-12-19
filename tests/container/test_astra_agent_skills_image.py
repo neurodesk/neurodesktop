@@ -595,7 +595,10 @@ def test_lightcone_plugin_has_no_obsolete_guidance_or_network_uvx_calls():
             "lc run --jobs",
             ".lightcone-manifest.json",
             "uvx astra-tools",
-            "uv tool install lightcone-cli",
+            "uv tool install lightcone-cli==",
+            "uv tool install --force lightcone-cli==",
+            "uv tool install $required_spec",
+            "uv tool install --force $required_spec",
         ):
             assert obsolete not in body, (path, obsolete)
         if path.suffix == ".sh":

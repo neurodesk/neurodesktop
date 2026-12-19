@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 
@@ -95,7 +96,7 @@ def project(tmp_path, recipe, *, modules=False, fmt="txt"):
 
 def test_lc06_installed_native_contract():
     assert command(Path.cwd(), LC, "--version").strip() == "lc, version 0.6.0"
-    assert command(Path.cwd(), "command", "-v", "git-annex").strip() == "/usr/bin/git-annex"
+    assert shutil.which("git-annex") == "/usr/bin/git-annex"
     assert Path("/usr/local/bin/neurodesk-lc-materialize").is_file()
     assert not Path("/opt/neurodesktop/astra_lc_run.sbatch").exists()
     command(
