@@ -468,3 +468,34 @@ def test_worker_installs_trusted_locked_eslint():
     assert "COPY javascript-lint/package.json javascript-lint/package-lock.json /opt/javascript-lint/" in worker
     assert "npm ci --prefix /opt/javascript-lint --ignore-scripts --no-audit --no-fund" in worker
     assert "libc6-dev" in worker
+
+
+def test_unchanged_canary_executes_frozen_baseline_and_collects_candidate(tmp_path):
+    baseline, workspace = tmp_path / "baseline", tmp_path / "workspace"
+    write_baseline(baseline)
+    write_candidate(workspace, "good\n")
+    marker = tmp_path / "candidate_executed"
+    (workspace / "tests" / "unit" / "test_candidate.py").write_text(
+        f"from pathlib import Path\ndef test_candidate():\n    Path({str(marker)!r}).write_text('ran')\n"
+    )
+    (workspace / "tests" / "pytest.ini").write_text("[pytest]\naddopts = -p no:cacheprovider\n")
+    (workspace / "tests" / "conftest.py").write_text("")
+
+    result = subprocess.run(
+        [
+            sys.executable, str(VALIDATOR),
+            "--baseline", str(baseline),
+            "--workspace", str(workspace),
+            "--unchanged-canary",
+        ],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+
+    assert result.returncode == 0, result.stdout
+    assert "1 passed" in result.stdout
+    assert not marker.exists(), "unchanged canary must not execute candidate tests a second time"
+    records = json.loads(result.stdout.split("VALIDATION_SUMMARY ")[-1])
+    assert [(r["stage"], r["status"]) for r in records] == [
+        ("frozen_baseline", "passed"),
+        ("candidate", "passed"),
+    ]
