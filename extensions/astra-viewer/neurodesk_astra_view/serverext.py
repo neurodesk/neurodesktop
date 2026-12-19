@@ -61,19 +61,24 @@ def _json_safe(value: Any) -> Any:
 
 def _confine_run_directory(root: Path, run_path: Path) -> None:
     """Reject symlinks inside a confined run directory that escape *root* or *run_path*."""
-    root_str = os.path.realpath(root)
-    dir_str = os.path.realpath(run_path)
-    if not (dir_str == root_str or dir_str.startswith(root_str + os.sep)):
+    root_str = os.path.normpath(os.path.realpath(root))
+    dir_str = os.path.normpath(os.path.realpath(run_path))
+    if dir_str == root_str:
+        safe_dir = root_str
+    elif dir_str.startswith(root_str + os.sep):
+        safe_dir = dir_str
+    else:
         raise ValueError("run directory escapes the workspace")
-    if not os.path.isdir(dir_str):
+    if not os.path.isdir(safe_dir):
         return
     for name in _RUN_CANDIDATES:
-        candidate = os.path.join(dir_str, name)
+        candidate = os.path.normpath(os.path.join(safe_dir, name))
+        if not candidate.startswith(safe_dir + os.sep):
+            raise ValueError(f"run evidence escapes the workspace: {name}")
         if os.path.lexists(candidate):
-            resolved = os.path.realpath(candidate)
-            if not (
-                resolved.startswith(root_str + os.sep)
-                and resolved.startswith(dir_str + os.sep)
+            resolved = os.path.normpath(os.path.realpath(candidate))
+            if not resolved.startswith(root_str + os.sep) or not resolved.startswith(
+                safe_dir + os.sep
             ):
                 raise ValueError(f"run evidence escapes the workspace: {name}")
 
