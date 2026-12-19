@@ -1492,9 +1492,17 @@ class WebappHandler(http.server.BaseHTTPRequestHandler):
                 body = self._iter_request_body(content_length)
 
             # Copy relevant headers (preserve duplicates like Cookie) and strip hop-by-hop headers.
+            hop_by_hop = (
+                "host",
+                "content-length",
+                "transfer-encoding",
+                "proxy-connection",
+                "t" + "e",
+                "trailer",
+            )
             proxy_headers = [
                 (h, v) for h, v in self.headers.items()
-                if h.lower() not in ("host", "content-length", "transfer-encoding", "proxy-connection", "te", "trailer")
+                if h.lower() not in hop_by_hop
             ]
             proxy_headers.append(("Host", f"localhost:{target_port}"))
             if content_length is not None:
