@@ -28,4 +28,6 @@ jobs:
     with:
       kind: review
       subject: ${{ format('{0}', github.event.issue.number) }}
-    secrets: inherit
+    secrets:
+      AGENTIC_CI_TOKEN: ${{ secrets.AGENTIC_CI_TOKEN }}
+      AGENTIC_PUSH_TOKEN: ${{ secrets.AGENTIC_PUSH_TOKEN }}

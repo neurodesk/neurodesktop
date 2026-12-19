@@ -4,13 +4,14 @@ from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
+import re
 import shutil
 import tarfile
 import tempfile
 import uuid
 
 from . import data
-from .core import (CONNECT_HINT, JobError, atomic, checksum, digest, git, identifier,
+from .core import (CONNECT_HINT, GIT_METADATA, JobError, atomic, checksum, digest, git, identifier,
                    read, relative, request, site as checked_site, timestamp, verify)
 from .remote import staged_objects
 from .transport import SSH
@@ -185,8 +186,17 @@ class Client:
                          item["attempt_id"] == existing["attempt_id"]), eligible[0])
         receipt = selected["receipt"]
         if (receipt["request_digest"] != record["request_digest"]
-                or receipt["run_id"] != run_id or receipt["attempt_id"] != selected["attempt_id"]):
+                or receipt["run_id"] != run_id or receipt["attempt_id"] != selected["attempt_id"]
+                or not isinstance(receipt.get("attempt_id"), str)
+                or not re.fullmatch(r"[0-9]+-[0-9]+-[a-f0-9]{32}", receipt["attempt_id"])):
             raise JobError("Publication receipt does not match the requested run")
+        required_outputs = set(record["manifest"]["request"].get("outputs") or [])
+        if not isinstance(receipt.get("files"), dict) or not required_outputs.issubset(receipt["files"]):
+            raise JobError("Publication receipt is missing declared outputs")
+        for name in receipt["files"]:
+            rel = relative(name)
+            if Path(rel).name in GIT_METADATA:
+                raise JobError(f"Outputs may not contain Git metadata: {name}")
         verify(directory / "input", record["manifest"]["files"])
         if existing:
             if existing["attempt_id"] != selected["attempt_id"]:

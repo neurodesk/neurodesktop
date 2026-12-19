@@ -45,36 +45,25 @@ HOST_POOL="${NEURODESKTOP_CVMFS_HOST_POOL:-${DEFAULT_HOST_POOL}}"
 # Keep in sync with config/cvmfs/neurodesk.ardc.edu.au.conf.
 FALLBACK_SERVER_URL="http://cvmfs-frankfurt.neurodesk.org/cvmfs/@fqrn@;http://cvmfs-sydney.neurodesk.org/cvmfs/@fqrn@;http://cvmfs-jetstream.neurodesk.org/cvmfs/@fqrn@;http://cvmfs-toronto.neurodesk.org/cvmfs/@fqrn@;http://s1brisbane-cvmfs.openhtc.io/cvmfs/@fqrn@;http://s1nikhef-cvmfs.openhtc.io/cvmfs/@fqrn@"
 
-log() { echo "[cvmfs-select] $*"; }
-
-restore_home_cache_ownership() {
-    local cache_path home_uid
-
-    [ "$(id -u)" -eq 0 ] || return 0
-    case "${NB_UID:-}" in ''|*[!0-9]*) return 0 ;; esac
-    case "${NB_GID:-}" in ''|*[!0-9]*) return 0 ;; esac
-    [ -d "${HOME}" ] || return 0
-    home_uid=$(stat -c "%u" "${HOME}" 2>/dev/null || true)
-    [ "${home_uid}" = "${NB_UID}" ] || return 0
-    case "${CACHE_FILE}" in
-        "${HOME}"/*) ;;
-        *) return 0 ;;
-    esac
-
-    cache_path="${CACHE_FILE}"
-    while [ "${cache_path}" != "${HOME}" ]; do
-        if [ -e "${cache_path}" ] && ! chown "${NB_UID}:${NB_GID}" "$cache_path"; then
-            log "WARNING: could not restore notebook-user ownership of ${cache_path}"
-        fi
-        cache_path=$(dirname "${cache_path}")
-    done
-}
-
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [ "${EUID:-1}" -eq 0 ]; then
+    PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+    export PATH
+    if [ -x /usr/bin/python3 ]; then
+        /usr/bin/python3 -I "${script_dir}/cvmfs_server_select.py" \
+            --host-pool "$HOST_POOL" --target-config "$TARGET_CONFIG" \
+            --cache-file "$CACHE_FILE" --ttl "$TTL_SECONDS" \
+            --fallback "$FALLBACK_SERVER_URL" "$@"
+    else
+        python3 -I "${script_dir}/cvmfs_server_select.py" \
+            --host-pool "$HOST_POOL" --target-config "$TARGET_CONFIG" \
+            --cache-file "$CACHE_FILE" --ttl "$TTL_SECONDS" \
+            --fallback "$FALLBACK_SERVER_URL" "$@"
+    fi
+    exit $?
+fi
 python3 "${script_dir}/cvmfs_server_select.py" \
     --host-pool "$HOST_POOL" --target-config "$TARGET_CONFIG" \
     --cache-file "$CACHE_FILE" --ttl "$TTL_SECONDS" \
     --fallback "$FALLBACK_SERVER_URL" "$@"
-result=$?
-restore_home_cache_ownership
-exit "$result"
+exit $?

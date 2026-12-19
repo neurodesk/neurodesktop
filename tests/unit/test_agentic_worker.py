@@ -350,7 +350,7 @@ def proposal(worker, git_repo, tmp_path):
     worker.write_json(output / "result.json", valid_result(pending_validation=["Container image tests"]))
     proof = {"passed": True, "patch_sha256": hashlib.sha256((output / "change.patch").read_bytes()).hexdigest()}
     (output / "validation.txt").write_text(json.dumps(proof) + "\n12 passed in 1.0s\n")
-    task = {"kind": "issue", "subject": "42", "repo": "owner/repo", "run_id": "100", "branch": "agentic/issue-42-100", "base_sha": base, "base_branch": "main"}
+    task = {"kind": "issue", "subject": "42", "repo": "owner/repo", "run_id": "100", "branch": "agentic/issue-42-100", "base_sha": base, "pr_base_sha": base, "validation_sha": base, "base_branch": "main"}
     return task, output, git_repo, remote
 
 

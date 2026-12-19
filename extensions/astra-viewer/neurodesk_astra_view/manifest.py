@@ -788,14 +788,15 @@ def load_run(
         raise RunManifestError(
             f"run evidence is unavailable: {run_path}: {error}"
         ) from error
+    root = Path(project_root).resolve(strict=True)
     if resolved.is_dir():
         resolved = _directory_run_file(resolved)
+    resolved = _confined_artifact(resolved, root, "run evidence")
     if not resolved.is_file():
         raise RunManifestError(f"run evidence is not a file: {resolved}")
     data = _load_json(resolved)
     if not isinstance(data, dict):
         raise RunManifestError("run evidence must be a JSON object")
-    root = Path(project_root).resolve(strict=True)
     # Reject raw Lightcone 0.6 `lc status --json` snapshots as standalone evidence:
     # ASTRA 0.1 reads provenance records directly from `.astra/records/`.
     if (

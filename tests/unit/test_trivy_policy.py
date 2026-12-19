@@ -27,12 +27,13 @@ def test_every_exception_is_scoped_to_packages_and_expires():
     findings = load_policy()["vulnerabilities"]
 
     assert len({finding["id"] for finding in findings}) == len(findings)
-    latest_expiry = date.today() + timedelta(days=MAX_EXCEPTION_DAYS)
+    today = date.today()
+    latest_expiry = today + timedelta(days=MAX_EXCEPTION_DAYS)
     for finding in findings:
         assert finding["purls"], finding["id"]
         assert all("@" in purl for purl in finding["purls"]), finding["id"]
         assert isinstance(finding["expired_at"], date), finding["id"]
-        assert finding["expired_at"] <= latest_expiry, finding["id"]
+        assert today <= finding["expired_at"] <= latest_expiry, finding["id"]
         assert finding["statement"].strip(), finding["id"]
 
 

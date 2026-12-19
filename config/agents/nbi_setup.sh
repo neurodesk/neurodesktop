@@ -228,8 +228,13 @@ for section in ("chat_model", "inline_completion_model"):
     user_model_id = get_prop(user_section.get("properties"), "model_id")
 
     if not base_url or not user_model_id:
-        # Preserve the user's existing api_key value if non-empty.
-        existing_api_key = get_prop(user_section.get("properties"), "api_key")
+        # Preserve an existing api_key only when the section already targeted
+        # llm.neurodesk.org; never migrate a third-party key into the Neurodesk default.
+        existing_api_key = (
+            get_prop(user_section.get("properties"), "api_key")
+            if is_neurodesk_endpoint(base_url)
+            else ""
+        )
         cfg[section] = json.loads(json.dumps(default_section))
         if existing_api_key:
             for prop in cfg[section].get("properties", []):
@@ -339,7 +344,7 @@ import json
 import os
 import sys
 from provider_security import is_neurodesk_endpoint
-from urllib import error, request
+from urllib import error, parse, request
 
 runtime_dir = os.environ.get("JUPYTER_RUNTIME_DIR") or os.path.join(
     os.path.expanduser("~"), ".local", "share", "jupyter", "runtime"
@@ -347,14 +352,36 @@ runtime_dir = os.environ.get("JUPYTER_RUNTIME_DIR") or os.path.join(
 mcp_changed = os.environ.get("NBI_MCP_SYNC_CHANGED", "0") == "1"
 
 
+class _NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_LOCAL_OPENER = request.build_opener(request.ProxyHandler({}), _NoRedirect())
+
+
+def _is_loopback_http_url(url):
+    parsed = parse.urlsplit(url)
+    return (
+        parsed.scheme in ("http", "https")
+        and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+        and not parsed.username
+        and not parsed.password
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
 def call_nbi(base_url, token, path, method):
+    if not _is_loopback_http_url(base_url):
+        raise ValueError("Refusing non-loopback Jupyter server URL")
     req = request.Request(f"{base_url}/{path}", method=method)
     if token:
         req.add_header("Authorization", f"token {token}")
     if method == "POST":
         req.add_header("Content-Type", "application/json")
         req.data = b"{}"
-    with request.urlopen(req, timeout=5) as resp:
+    with _LOCAL_OPENER.open(req, timeout=5) as resp:
         return resp.status
 
 

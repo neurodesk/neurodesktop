@@ -30,12 +30,13 @@ def configure_server(path: Path, port: int) -> None:
     root = tree.getroot()
     if root.tag != "Server":
         raise ConfigurationError("server.xml root must be Server")
+    all_connectors = list(root.iter("Connector"))
     connectors = [
         element
-        for element in root.iter("Connector")
+        for element in all_connectors
         if element.get("protocol") == "HTTP/1.1"
     ]
-    if len(connectors) != 1:
+    if len(all_connectors) != 1 or len(connectors) != 1:
         raise ConfigurationError(
             "server.xml must contain exactly one active HTTP/1.1 connector"
         )

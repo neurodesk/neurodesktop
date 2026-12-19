@@ -1,8 +1,6 @@
 name: on-opening-issue
 
-permissions:
-  contents: read
-  pull-requests: write
+permissions: {}
 
 on:
   issues:
@@ -10,7 +8,6 @@ on:
 
 jobs:
   add-issue-to-project:
-    uses: NeuroDesk/neurodesk.github.io/.github/workflows/add-issue-to-project.yml@main
+    uses: NeuroDesk/neurodesk.github.io/.github/workflows/add-issue-to-project.yml@8bd16701045f0c3c829ac1d27352e62f469eaa3c # main
     secrets:
       PAT: ${{ secrets.NEURODESK_GITHUB_TOKEN_ISSUE_AUTOMATION }}
-    

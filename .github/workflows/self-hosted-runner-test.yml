@@ -1,5 +1,7 @@
 name: Self-hosted Runner Test
 
+permissions: {}
+
 # Two modes, one workflow:
 #   sanity        — ~15s smoke test. "Is the pool alive and does DinD work?"
 #   ca-validation — multi-node Cluster Autoscaler soak. Run this after a cluster
@@ -164,6 +166,10 @@ jobs:
       # cluster-side ToBeDeletedByClusterAutoscaler taint.
       - name: Hold the node (heartbeat every 30s)
         run: |
+          if [[ ! "$HOLD_MINUTES" =~ ^[1-9][0-9]*$ ]]; then
+            echo "HOLD_MINUTES must be a positive integer" >&2
+            exit 1
+          fi
           END=$(( $(date +%s) + HOLD_MINUTES * 60 ))
           while [ "$(date +%s)" -lt "$END" ]; do
             echo "heartbeat $(date -u +%H:%M:%SZ) role=${{ matrix.role }} pod=$(hostname)"

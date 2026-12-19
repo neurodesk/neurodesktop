@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -143,7 +144,8 @@ static void answer_selection(
     if (extended_words > 0 && (size_t)extended_words - 1 > request_words) {
         request_words = (size_t)extended_words - 1;
     }
-    size_t payload_words = request_words - sz_xChangePropertyReq / 4;
+    size_t header_words = sz_xChangePropertyReq / 4;
+    size_t payload_words = request_words > header_words ? request_words - header_words : 0;
 
     XSelectionEvent response;
     memset(&response, 0, sizeof(response));
@@ -156,7 +158,7 @@ static void answer_selection(
     response.property = None;
 
     unsigned char *converted = NULL;
-    if (request->target == XA_STRING) {
+    if (text != NULL && request->target == XA_STRING) {
         converted = to_latin1(text, length, &length);
         text = converted;
     }
@@ -176,7 +178,8 @@ static void answer_selection(
             PropModeReplace, (unsigned char *)supported,
             (int)(sizeof(supported) / sizeof(supported[0])));
         response.property = property;
-    } else if ((request->target == utf8 || (request->target == XA_STRING && converted != NULL)) &&
+    } else if (text != NULL &&
+               (request->target == utf8 || (request->target == XA_STRING && converted != NULL)) &&
                (length + 3) / 4 <= payload_words) {
         XChangeProperty(
             display, request->requestor, property, request->target, 8, // codespell:ignore requestor
@@ -232,6 +235,9 @@ static int run_bridge(Display *display, Window window, Atom clipboard, Atom targ
             if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != 0) {
                 goto disconnected;
             }
+            struct timeval timeout = {.tv_sec = 5, .tv_usec = 0};
+            (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
             connecting = 0;
         }
         if (!connecting && (pollfds[1].revents & POLLIN)) {

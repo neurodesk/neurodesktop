@@ -14,7 +14,7 @@ from testlib import repo_path
 
 
 @pytest.mark.parametrize("machine,asset_arch", [("x86_64", "64bit"), ("aarch64", "ARM64")])
-@pytest.mark.parametrize("failure", ["", "checksum", "missing-checksum", "download"])
+@pytest.mark.parametrize("failure", ["", "checksum", "pinned-mismatch", "missing-checksum", "download"])
 def test_install_verified_native_scanner(tmp_path, machine, asset_arch, failure):
     assets = tmp_path / "assets"
     assets.mkdir()
@@ -25,9 +25,8 @@ def test_install_verified_native_scanner(tmp_path, machine, asset_arch, failure)
         entry.mode = 0o755
         entry.size = len(executable)
         bundle.addfile(entry, io.BytesIO(executable))
-    digest = hashlib.sha256((assets / archive).read_bytes()).hexdigest()
-    if failure == "checksum":
-        digest = "0" * 64
+    real_digest = hashlib.sha256((assets / archive).read_bytes()).hexdigest()
+    digest = "0" * 64 if failure == "checksum" else real_digest
     checksums = f"{digest}  {archive}\n" if failure != "missing-checksum" else ""
     (assets / "trivy_0.70.0_checksums.txt").write_text(checksums)
     commands = tmp_path / "bin"
@@ -49,12 +48,20 @@ cp "$ASSETS/$asset" "$output"
     for command in commands.iterdir():
         command.chmod(0o755)
     path_file = tmp_path / "github-path"
+    env = {
+        **os.environ,
+        "PATH": f"{commands}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_PATH": str(path_file),
+        "ASSETS": str(assets),
+        "FAILURE": failure,
+    }
+    if failure != "pinned-mismatch":
+        env["NEURODESKTOP_TRIVY_EXPECTED_SHA256"] = real_digest
     result = subprocess.run(
         ["bash", str(repo_path(".github/scripts/install_trivy.sh"))],
         capture_output=True, text=True, timeout=10,
-        env={**os.environ, "PATH": f"{commands}:{os.environ['PATH']}",
-             "RUNNER_TEMP": str(tmp_path), "GITHUB_PATH": str(path_file),
-             "ASSETS": str(assets), "FAILURE": failure},
+        env=env,
     )
     assert not list(tmp_path.glob("trivy-download.*"))
     if failure:

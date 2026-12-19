@@ -411,16 +411,17 @@ def test_uncollectable_outputs_are_not_published(jobs, cluster, site, tmp_path, 
 
 def test_helper_upgrade_can_restage_an_unsubmitted_run(scheduler, tmp_path):
     value, accepted, core, remote = scheduler
-    assert remote.prepare(dict(value, helper="/upgraded-helper.pyz")) == {"prepared": True}
+    upgraded = str(Path(value["site"]["state_root"]) / "helpers" / ("1" * 64 + ".pyz"))
+    assert remote.prepare(dict(value, helper=upgraded)) == {"prepared": True}
     assert not accepted.exists()
     directory = remote.run_directory(value["site"], value["run_id"])
-    assert core.read(directory / "request.json")["helper"] == "/upgraded-helper.pyz"
+    assert core.read(directory / "request.json")["helper"] == upgraded
     script = Path(os.environ["PATH"].split(":")[0]) / "sbatch"
     script.write_text(f"#!{sys.executable}\nimport pathlib, sys\n"
                       f"pathlib.Path({str(tmp_path / 'script')!r}).write_text(sys.stdin.read())\n"
                       "print('1234')\n")
     remote.submit(value)
-    assert "/upgraded-helper.pyz" in (tmp_path / "script").read_text()
+    assert upgraded in (tmp_path / "script").read_text()
 
 
 @pytest.fixture
@@ -449,7 +450,7 @@ print('1234')
     stored.parent.mkdir(parents=True)
     stored.write_bytes(b"image")
     value = {"site": site, "run_id": "1" * 32, "request_digest": core.digest(manifest),
-             "manifest": manifest, "helper": "/helper.pyz"}
+             "manifest": manifest, "helper": str(Path(site["state_root"]) / "helpers" / ("0" * 64 + ".pyz"))}
     remote.prepare(value)
     return value, accepted, core, remote
 

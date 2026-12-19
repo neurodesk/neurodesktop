@@ -6,6 +6,15 @@
 
 set -o pipefail
 
+# Never resolve root commands through user-writable directories such as
+# /opt/conda/bin or ~/.local/bin. Preserve the caller PATH only for the
+# unprivileged Lmod cache warm-up step.
+if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+    NEURODESKTOP_USER_PATH="${NEURODESKTOP_USER_PATH:-${PATH:-/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}}"
+    export NEURODESKTOP_USER_PATH
+    export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+fi
+
 DEFERRED_LOG="/tmp/neurodesktop-deferred-startup.log"
 DEFERRED_LOCK="/tmp/neurodesktop-deferred-startup.lock"
 DEFERRED_DONE="/tmp/neurodesktop-deferred-startup.done"
@@ -26,7 +35,11 @@ _phase_end()   { local elapsed=$(( $(date +%s%3N) - _PHASE_T0 )); echo "[TIMING]
 
 # ── Wait for Jupyter ─────────────────────────────────────────────────────────
 _phase_start "wait-for-jupyter"
-if ! python3 /opt/neurodesktop/wait_for_jupyter.py; then
+_wait_python=(python3)
+if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -x /usr/bin/python3 ]; then
+    _wait_python=(/usr/bin/python3 -I)
+fi
+if ! "${_wait_python[@]}" /opt/neurodesktop/wait_for_jupyter.py; then
     echo "[deferred] Jupyter did not become available within 120s. Proceeding anyway."
 fi
 _phase_end "wait-for-jupyter"
@@ -61,6 +74,11 @@ start_cvmfs() {
 
     # Needs to be kept in sync with config/cvmfs/default.local
     CACHE_DIR="${HOME}/cvmfs_cache"
+    if [ -L "$CACHE_DIR" ]; then
+        echo "[deferred] [WARN] Refusing symlinked CVMFS cache directory at $CACHE_DIR"
+        _phase_end "cvmfs-mount"
+        return 0
+    fi
     if [ ! -d "$CACHE_DIR" ]; then
         echo "[deferred] Creating CVMFS cache directory at $CACHE_DIR"
         mkdir -p "$CACHE_DIR"

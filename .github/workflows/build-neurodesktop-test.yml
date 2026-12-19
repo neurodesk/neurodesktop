@@ -7,11 +7,7 @@ name: Build neurodesktop-test
 # Github Packages: https://github.com/NeuroDesk/neurodesktop/pkgs/container/neurodesktop%2Fneurodesktop
 
 permissions:
-  actions: write
-  contents: write
-  issues: write
-  pull-requests: write
-  packages: write
+  contents: read
 
 concurrency:
   group: build-neurodesktop-test-publish
@@ -46,6 +42,9 @@ jobs:
   build-image:
     needs: prepare-build
     runs-on: ${{ matrix.platform.runs_on }}
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -222,6 +221,9 @@ jobs:
   merge-manifests:
     needs: [prepare-build, build-image, test-image, scan-image]
     runs-on: neurodesk-syd-arcrunner-neurodesktop
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Set environment variables
         run: |
@@ -290,8 +292,14 @@ jobs:
       - name: Install crane
         if: ${{ env.DOCKERHUB_ORG != '' || env.QUAY_ORG != '' }}
         run: |
-          curl -sL https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz \
-            | sudo tar -xz -C /usr/local/bin crane
+          CRANE_SHA256="c14340087103ba9dadf61d45acd20675490fd0ccbd56ac7901fc1b502137f44b"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          curl --fail --show-error --silent --location --retry 5 --retry-all-errors \
+            https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz \
+            --output "$work/crane.tar.gz"
+          printf '%s  %s\n' "$CRANE_SHA256" "$work/crane.tar.gz" | sha256sum --check --strict -
+          sudo tar -xz -C /usr/local/bin -f "$work/crane.tar.gz" crane
           crane version
       - name: Copy dated multi-arch manifest to DockerHub
         if: ${{ env.DOCKERHUB_ORG != '' }}
@@ -347,6 +355,9 @@ jobs:
   test-image:
     name: test-image (${{ matrix.arch }} / ${{ matrix.profile.test_profile }})
     needs: build-image
+    permissions:
+      contents: read
+      packages: read
     # arm64 tests RUN the container, so they need a native arm64 runner
     # (Blacksmith); amd64 stays on the GitHub-hosted runner.
     runs-on: ${{ matrix.arch == 'arm64' && 'blacksmith-8vcpu-ubuntu-2404-arm' || 'ubuntu-22.04' }}
@@ -502,6 +513,9 @@ jobs:
   scan-image:
     name: scan-image (${{ matrix.arch }})
     needs: build-image
+    permissions:
+      contents: read
+      packages: read
     # Trivy scans image layers (it does not RUN the container), so a per-arch
     # arm64 image can be scanned from an x86 runner.
     runs-on: ubuntu-22.04

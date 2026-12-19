@@ -4,6 +4,12 @@
 # each, which takes about a minute from a distant mirror. Afterwards `ml av`
 # reads one cache file. Launched in the background; never fails startup.
 
+_user_path="${NEURODESKTOP_USER_PATH:-${PATH}}"
+if [ "${1:-}" != "--build" ] && [ "${EUID:-1}" -eq 0 ]; then
+    PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+    export PATH
+fi
+
 MODULES_DIR="${NEURODESKTOP_WARM_MODULES_DIR:-/cvmfs/neurodesk.ardc.edu.au/neurodesk-modules/}"
 LMOD_INIT="${NEURODESKTOP_WARM_LMOD_INIT:-/usr/share/lmod/lmod/init/bash}"
 ENV_SCRIPT="${NEURODESKTOP_WARM_ENV_SCRIPT:-/opt/neurodesktop/environment_variables.sh}"
@@ -50,8 +56,9 @@ if [ "$(id -u)" -eq 0 ]; then
         log "Notebook user ${user} has no home directory; skipping."
         exit 0
     fi
-    # Start from a clean environment rather than root's startup variables.
-    run=(runuser -u "$user" -- env -i PATH="$PATH" LANG="${LANG:-C.UTF-8}"
+    # Start from a clean environment rather than root's startup variables,
+    # keeping the notebook user's conda-enabled PATH for Lmod/python3.
+    run=(runuser -u "$user" -- env -i PATH="$_user_path" LANG="${LANG:-C.UTF-8}"
          HOME="$home" USER="$user" NB_USER="$user"
          NEURODESKTOP_WARM_LMOD_INIT="$LMOD_INIT" NEURODESKTOP_WARM_ENV_SCRIPT="$ENV_SCRIPT"
          "${run[@]}")

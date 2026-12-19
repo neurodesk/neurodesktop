@@ -531,6 +531,30 @@ def failure_context(repo, body, *, occurrences=None):
     return pack_failure_evidence(evidence)
 
 
+TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+TRUSTED_BOT_LOGINS = frozenset({"github-actions[bot]", "coderabbitai[bot]"})
+
+
+def _trusted_feedback_item(item):
+    """Drop comments/reviews explicitly attributed to untrusted external actors."""
+    if not isinstance(item, dict):
+        return False
+    login = (item.get("user") or {}).get("login")
+    if login in TRUSTED_BOT_LOGINS:
+        return True
+    association = item.get("author_association")
+    if association is None:
+        return True
+    return association in TRUSTED_AUTHOR_ASSOCIATIONS
+
+
+def _same_repo_pull(pull, repo):
+    head_repo = ((pull.get("head") or {}).get("repo") or {}).get("full_name")
+    if not head_repo:
+        return True
+    return head_repo.lower() == repo.lower()
+
+
 def prepare(kind, subject, repo, run_id, output):
     if kind not in {"issue", "maintenance", "review"}:
         raise ValueError("Unknown task kind")
@@ -584,8 +608,11 @@ def prepare(kind, subject, repo, run_id, output):
                     occurrences.pop(0)
             task["context"] = {
                 "issue": issue,
-                "comments": comments,
-                "open_pull_requests": [{"number": p["number"], "title": p["title"]} for p in pulls],
+                "comments": [c for c in comments if _trusted_feedback_item(c)],
+                "open_pull_requests": [
+                    {"number": p["number"], "title": p["title"]}
+                    for p in pulls if _same_repo_pull(p, repo)
+                ],
                 "failure_evidence": failure_context(repo, issue.get("body") or "", occurrences=occurrences),
             }
     elif kind == "maintenance":
@@ -599,11 +626,13 @@ def prepare(kind, subject, repo, run_id, output):
     else:
         pr = api(f"repos/{repo}/pulls/{subject}")
         head_sha = (pr.get("head") or {}).get("sha") or ""
+        pr_base_sha = (pr.get("base") or {}).get("sha") or ""
         valid = (
             pr["state"] == "open" and pr["user"]["login"] == "github-actions[bot]"
             and (pr["head"].get("repo") or {}).get("full_name", "").lower() == repo.lower()
             and pr["head"]["ref"].startswith("agentic/")
             and bool(re.fullmatch(r"[0-9a-f]{40}", head_sha))
+            and (not pr_base_sha or bool(re.fullmatch(r"[0-9a-f]{40}", pr_base_sha)))
             and "agentic-workflow" in {label["name"] for label in pr["labels"]}
         )
         commits = pages(f"repos/{repo}/pulls/{subject}/commits?per_page=100")
@@ -612,6 +641,8 @@ def prepare(kind, subject, repo, run_id, output):
         ) >= MAX_REVIEW_COMMITS
         task["branch"] = pr["head"]["ref"]
         task["base_sha"] = head_sha
+        if re.fullmatch(r"[0-9a-f]{40}", pr_base_sha):
+            task["pr_base_sha"] = pr_base_sha
         issue_marker = re.fullmatch(r"<!-- neurodesktop-agentic:issue:([1-9]\d*) -->", (pr.get("body") or "").split("\n")[0])
         if valid and issue_marker:
             source_issue = api(f"repos/{repo}/issues/{issue_marker[1]}")
@@ -621,11 +652,14 @@ def prepare(kind, subject, repo, run_id, output):
                 task["incident_subject"] = issue_marker[1]
                 task["skip"] |= not incident_pull(pr, {**task, "kind": "issue", "subject": issue_marker[1]})
                 task["skip"] |= source_issue.get("state") != "open" or bool(record.get("recovery"))
+        all_reviews = pages(f"repos/{repo}/pulls/{subject}/reviews?per_page=100")
+        all_review_comments = pages(f"repos/{repo}/pulls/{subject}/comments?per_page=100")
+        all_comments = pages(f"repos/{repo}/issues/{subject}/comments?per_page=100")
         task["context"] = {
             "pull_request": pr,
-            "reviews": pages(f"repos/{repo}/pulls/{subject}/reviews?per_page=100"),
-            "review_comments": pages(f"repos/{repo}/pulls/{subject}/comments?per_page=100"),
-            "comments": pages(f"repos/{repo}/issues/{subject}/comments?per_page=100"),
+            "reviews": [r for r in all_reviews if _trusted_feedback_item(r)],
+            "review_comments": [c for c in all_review_comments if _trusted_feedback_item(c)],
+            "comments": [c for c in all_comments if _trusted_feedback_item(c)],
         }
         task["skip"] |= not any(
             review.get("user", {}).get("login") == "coderabbitai[bot]"
@@ -862,7 +896,7 @@ def run_candidate(task, workspace, control, output, auth, model):
                 "-c", 'forced_login_method="chatgpt"',
                 "-c", 'cli_auth_credentials_store="file"',
                 "-c", 'model_reasoning_effort="high"',
-                "-c", 'web_search="live"',
+                "-c", 'web_search="live"' if task.get("kind") == "maintenance" else 'web_search="disabled"',
                 "--output-schema", "/control/result.schema.json",
                 "--output-last-message", "/output/result.json",
             ] + permission_args() + ["-"]
@@ -1138,7 +1172,18 @@ def push_branch(branch, workspace, token=None):
 
 
 def workflow_base(task, workspace):
-    base = task.get("context", {}).get("pull_request", {}).get("base", {}).get("sha", task["base_sha"])
+    if task.get("kind") == "review":
+        base = (
+            task.get("pr_base_sha")
+            or task.get("context", {}).get("pull_request", {}).get("base", {}).get("sha")
+            or task.get("validation_sha")
+        )
+        if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
+            raise ValueError("Review task is missing a validated pull request base SHA")
+    else:
+        base = task["base_sha"]
+        if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
+            raise ValueError("Task is missing a validated base SHA")
     if base != task["base_sha"]:
         git("fetch", "origin", base, cwd=workspace)
     return base

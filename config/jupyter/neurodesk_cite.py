@@ -13,7 +13,9 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -210,20 +212,47 @@ def default_output() -> Path:
     return Path.home() / "CITATIONS.md"
 
 
+MAX_CATALOGUE_BYTES = 16 * 1024 * 1024
+
+
 def write_atomically(path: Path, text: str) -> None:
-    """Replace *path* in one step; the file gets the usual umask permissions."""
+    """Replace *path* in one step using an exclusive temporary file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
+    umask = os.umask(0)
+    os.umask(umask)
+    mode = 0o666 & ~umask
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            os.fchmod(stream.fileno(), mode)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _validate_catalogue_url(url: str) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme == "https" and parsed.hostname:
+        return
+    if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+        return
+    if parsed.scheme == "file" and parsed.path and not parsed.netloc:
+        return
+    raise ValueError(f"Unsupported catalogue URL scheme or host: {url}")
 
 
 def load_catalogue(url: str, cache: Path) -> dict[ModuleKey, CatalogueEntry]:
     """Fetch the catalogue, refreshing the cache, or fall back to the cache."""
     try:
+        _validate_catalogue_url(url)
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_SECONDS) as response:
-            raw = response.read().decode("utf-8")
+            raw_bytes = response.read(MAX_CATALOGUE_BYTES + 1)
+            if len(raw_bytes) > MAX_CATALOGUE_BYTES:
+                raise ValueError("Catalogue response exceeded maximum allowed size")
+            raw = raw_bytes.decode("utf-8")
         catalogue = parse_catalogue(json.loads(raw))
     except (OSError, ValueError) as error:
         try:

@@ -2,6 +2,11 @@
 # Called by root startup; no notebook-user sudo access is needed.
 set -euo pipefail
 
+if [ "${EUID:-1}" -eq 0 ]; then
+    PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+    export PATH
+fi
+
 cpuinfo=/proc/cpuinfo
 runtime=/run/neurodesktop/cpuinfo
 

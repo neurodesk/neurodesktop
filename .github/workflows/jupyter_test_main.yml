@@ -6,7 +6,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 jobs:
   test-jupyterhub:
@@ -53,21 +52,29 @@ jobs:
     
     steps:
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      with:
+        persist-credentials: false
     
     - name: Install Required Tools
       run: |
         echo "Installing required tools..."
         sudo apt-get update
         sudo apt-get install -y jq
-        wget -qO /tmp/websocat https://github.com/vi/websocat/releases/latest/download/websocat.x86_64-unknown-linux-musl
-        sudo chmod +x /tmp/websocat
-        sudo mv /tmp/websocat /usr/local/bin/websocat
+        WEBSOCAT_VERSION="v1.14.2"
+        WEBSOCAT_SHA256="cd26f92cb507f620e2d54fe6e126f4dc191f3eee90f2b53bccf07eac0645ec84"
+        work=$(mktemp -d)
+        trap 'rm -rf "$work"' EXIT
+        curl --fail --show-error --silent --location --retry 5 --retry-all-errors \
+          "https://github.com/vi/websocat/releases/download/${WEBSOCAT_VERSION}/websocat.x86_64-unknown-linux-musl" \
+          --output "$work/websocat"
+        printf '%s  %s\n' "$WEBSOCAT_SHA256" "$work/websocat" | sha256sum --check --strict -
+        sudo install -m 0755 "$work/websocat" /usr/local/bin/websocat
 
     - name: Setup Configuration
       run: |
         echo "=== JupyterHub API Testing Started ==="
-        echo "User: ${{ vars[matrix.user_var] || matrix.default_user }}"
-        echo "API URL: ${{ vars[matrix.url_var] || matrix.default_url }}"
+        echo "User: $USER"
+        echo "API URL: $API_URL"
 
     - name: Start JupyterHub Server
       run: |
@@ -75,17 +82,22 @@ jobs:
         SERVER_API_URL="${API_URL}/hub/api/users/${USER}"
         SERVER_START_URL="${SERVER_API_URL}/server"
 
+        hub_curl() {
+          printf 'header = "Authorization: token %s"\n' "$ADMIN_TOKEN" \
+            | curl --config - "$@"
+        }
+
         # Reduce the Hub's user model to the default server's state, or
         # nothing when the response is not a user model.
         server_state() {
-          curl -s -k -H "Authorization: token $ADMIN_TOKEN" "$SERVER_API_URL" 2>/dev/null \
+          hub_curl -s "$SERVER_API_URL" 2>/dev/null \
             | bash .github/workflows/jupyterhub_server_state.sh || true
         }
 
         # Check if server is already running and stop it
         echo "Checking if server is already running..."
-        STATUS_CODE=$(curl -s -k -o /dev/null -w '%{http_code}' \
-          -H "Authorization: token $ADMIN_TOKEN" "$SERVER_API_URL" 2>/dev/null || true)
+        STATUS_CODE=$(hub_curl -s -o /dev/null -w '%{http_code}' \
+          "$SERVER_API_URL" 2>/dev/null || true)
         if [ "$STATUS_CODE" = "403" ]; then
           echo "❌ Authentication failed - 403 Forbidden. Check your API token."
           exit 1
@@ -95,7 +107,7 @@ jobs:
 
         if [ "$STATE" = "ready" ] || [ "$STATE" = "starting" ]; then
           echo "Server is running, stopping it first..."
-          curl -s -k -X DELETE -H "Authorization: token $ADMIN_TOKEN" "$SERVER_START_URL"
+          hub_curl -s -X DELETE "$SERVER_START_URL"
 
           echo "Waiting for server to stop..."
           for i in {1..12}; do
@@ -114,7 +126,7 @@ jobs:
 
         # Start the server
         echo "Starting server for $USER..."
-        START_RESPONSE=$(curl -s -k -X POST -H "Authorization: token $ADMIN_TOKEN" "$SERVER_START_URL" || echo "Failed to start server")
+        START_RESPONSE=$(hub_curl -s -X POST "$SERVER_START_URL" || echo "Failed to start server")
         echo "Start server response: ${START_RESPONSE:0:100}..."
 
         # Wait for server to start
@@ -151,13 +163,6 @@ jobs:
         # Wait for server to fully initialize
         echo "Waiting for server to fully initialize..."
         sleep 15
-        
-        # Export variables for next steps
-        {
-          echo "ADMIN_TOKEN=$ADMIN_TOKEN"
-          echo "USER=$USER"
-          echo "API_URL=$API_URL"
-        } >> "$GITHUB_ENV"
 
     - name: Test Terminal and FSL Functionality
       run: |
@@ -181,9 +186,22 @@ jobs:
         echo "✅ Terminal created: $TERMINAL_NAME"
         sleep 10
         
-        # Setup WebSocket URL
-        clean_api_url=${API_URL#*//}
-        WS_URL="ws://$clean_api_url/user/$USER/terminals/websocket/$TERMINAL_NAME"
+        # Setup WebSocket URL preserving TLS (wss:// for https://).
+        case "$API_URL" in
+          https://*)
+            WS_SCHEME="wss"
+            clean_api_url="${API_URL#https://}"
+            ;;
+          http://localhost*|http://127.0.0.1*)
+            WS_SCHEME="ws"
+            clean_api_url="${API_URL#http://}"
+            ;;
+          *)
+            echo "❌ Refusing non-HTTPS remote API_URL: $API_URL" >&2
+            exit 1
+            ;;
+        esac
+        WS_URL="${WS_SCHEME}://${clean_api_url%/}/user/$USER/terminals/websocket/$TERMINAL_NAME"
         echo "WebSocket URL: $WS_URL"
         
         # Initialize counters
@@ -380,8 +398,9 @@ jobs:
         
         # Cleanup terminal
         echo "Cleaning up terminal session..."
-        curl -k -s -X DELETE -H "Authorization: token $ADMIN_TOKEN" \
-          "$API_URL/user/$USER/api/terminals/$TERMINAL_NAME" || true
+        printf 'header = "Authorization: token %s"\n' "$ADMIN_TOKEN" \
+          | curl --config - -s -X DELETE \
+            "$API_URL/user/$USER/api/terminals/$TERMINAL_NAME" || true
         
         # Export results for final report
         {
@@ -401,15 +420,20 @@ jobs:
         SERVER_API_URL="${API_URL}/hub/api/users/${USER}"
         SERVER_START_URL="${SERVER_API_URL}/server"
 
+        hub_curl() {
+          printf 'header = "Authorization: token %s"\n' "$ADMIN_TOKEN" \
+            | curl --config - "$@"
+        }
+
         server_state() {
-          curl -s -k -H "Authorization: token $ADMIN_TOKEN" "$SERVER_API_URL" 2>/dev/null \
+          hub_curl -s "$SERVER_API_URL" 2>/dev/null \
             | bash .github/workflows/jupyterhub_server_state.sh || true
         }
 
         # Stop the server. The Hub refuses to stop a server that is still
         # spawning, so the request is repeated until the Hub accepts it.
         echo "Stopping server..."
-        curl -s -k -X DELETE -H "Authorization: token $ADMIN_TOKEN" "$SERVER_START_URL" || true
+        hub_curl -s -X DELETE "$SERVER_START_URL" || true
 
         echo "Waiting for server to stop..."
         for i in {1..12}; do
@@ -420,7 +444,7 @@ jobs:
             break
           fi
           if [ "$STATE" != "pending:stop" ]; then
-            curl -s -k -X DELETE -H "Authorization: token $ADMIN_TOKEN" "$SERVER_START_URL" >/dev/null || true
+            hub_curl -s -X DELETE "$SERVER_START_URL" >/dev/null || true
           fi
           echo "Waiting for server to stop (state: ${STATE:-unknown})... (${i}0s elapsed)"
         done

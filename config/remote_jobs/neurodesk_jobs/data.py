@@ -1,9 +1,10 @@
 """Desktop-side DataLad: execution snapshots, result datasets and archives."""
 
 from pathlib import Path
+import re
 import shutil
 
-from .core import JobError, atomic, checksum, git, inventory, run, verify
+from .core import JobError, atomic, checksum, git, inventory, relative, run, verify
 
 
 def identity(path):
@@ -127,18 +128,27 @@ def archive_payload(dataset, target):
 def restore_payload(source, destination, record):
     if checksum(source / "history.bundle") != record["bundle_sha256"]:
         raise JobError("Archive Git bundle checksum mismatch")
+    commit = record.get("commit", "")
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+        raise JobError("Archive commit must be a full Git object hash")
     verify(source / "files", record["files"])
-    run(["git", "clone", source / "history.bundle", destination])
-    git(destination, "checkout", "--detach", record["commit"])
+    destination = Path(destination).expanduser().resolve()
+    bundle = (Path(source) / "history.bundle").resolve()
+    run([
+        "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "clone", "--no-checkout", "--", str(bundle), str(destination),
+    ])
+    git(destination, "checkout", "--detach", commit, "--")
     git(destination, "annex", "init", "--no-autoenable")
     git(destination, "annex", "untrust", "here")
     if identity(destination) != record["id"]:
         raise JobError("Archive dataset identity mismatch")
     for name in record["files"]:
-        target = destination / name
+        rel = relative(name)
+        target = destination / rel
         if target.is_symlink():
             # reinject verifies the annex key before consuming the exported file.
-            git(destination, "annex", "reinject", source / "files" / name, name)
+            git(destination, "annex", "reinject", "--", str((Path(source) / "files" / rel).resolve()), rel)
     verify(destination, record["files"])
     git(destination, "remote", "remove", "origin")
     return destination

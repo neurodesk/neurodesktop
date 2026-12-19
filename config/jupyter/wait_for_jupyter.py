@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import time
 from urllib import error, request
 
@@ -31,12 +32,22 @@ def server_urls(directories):
                 continue
             try:
                 os.kill(int(match[1]), 0)
-                info = json.loads(path.read_text())
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "r", encoding="utf-8") as stream:
+                    meta = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(meta.st_mode) or meta.st_size > 65536:
+                        continue
+                    raw = stream.read(65537)
+                    if len(raw) > 65536:
+                        continue
+                info = json.loads(raw)
+                if not isinstance(info, dict):
+                    continue
                 port = info["port"]
                 if type(port) is not int or not 1 <= port <= 65535:
                     continue
                 base = info.get("base_url") or "/"
-                if not isinstance(base, str) or not base.startswith("/"):
+                if not isinstance(base, str) or not re.fullmatch(r"/[A-Za-z0-9._~/-]*", base):
                     continue
                 scheme = "https" if info.get("secure") else "http"
                 # Probe locally without sending the runtime file's token.

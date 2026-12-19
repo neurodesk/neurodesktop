@@ -2,8 +2,25 @@
 # order: start_notebook.sh -> before_notebook.sh -> #### jupyterlab_startup.sh #### -> jupyter_notebook_config.py
 
 # Prevent duplicate execution during the same container lifetime.
-STARTUP_LOCK_DIR="/tmp/neurodesktop-jupyterlab-startup.lock"
-STARTUP_DONE_FILE="/tmp/neurodesktop-jupyterlab-startup.done"
+# Scope lock/done state per UID inside a mode-0700 directory so co-located users
+# on shared-/tmp HPC nodes cannot collide or skip credential rotation.
+_startup_uid="$(id -u)"
+STARTUP_STATE_DIR="/tmp/neurodesktop-jupyterlab-startup-${_startup_uid}"
+if [ -L "$STARTUP_STATE_DIR" ]; then
+    echo "[WARN] Refusing symlinked startup state dir ${STARTUP_STATE_DIR}; using private runtime dir." >&2
+    STARTUP_STATE_DIR="$(mktemp -d "/tmp/neurodesktop-jupyterlab-startup-${_startup_uid}.XXXXXX")"
+    chmod 0700 "$STARTUP_STATE_DIR" 2>/dev/null || true
+else
+    mkdir -m 0700 "$STARTUP_STATE_DIR" 2>/dev/null || true
+    if [ ! -d "$STARTUP_STATE_DIR" ] || [ -L "$STARTUP_STATE_DIR" ] || [ "$(stat -c '%u' "$STARTUP_STATE_DIR" 2>/dev/null)" != "$_startup_uid" ]; then
+        STARTUP_STATE_DIR="$(mktemp -d "/tmp/neurodesktop-jupyterlab-startup-${_startup_uid}.XXXXXX")"
+        chmod 0700 "$STARTUP_STATE_DIR" 2>/dev/null || true
+    else
+        chmod 0700 "$STARTUP_STATE_DIR" 2>/dev/null || true
+    fi
+fi
+STARTUP_LOCK_DIR="${STARTUP_STATE_DIR}/lock"
+STARTUP_DONE_FILE="${STARTUP_STATE_DIR}/done"
 
 if [ -f "$STARTUP_DONE_FILE" ]; then
     echo "[INFO] jupyterlab_startup already completed. Skipping."
@@ -233,7 +250,7 @@ ensure_codeserver_extension() {
     fi
 
     local ext_dir="${HOME}/.local/share/code-server/extensions"
-    local log_file="/tmp/code-server-${ext_name,,}-extension-install.log"
+    local log_file="${STARTUP_STATE_DIR}/code-server-${ext_name,,}-extension-install.log"
 
     mkdir -p "${ext_dir}"
 
