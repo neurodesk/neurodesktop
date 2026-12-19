@@ -37,8 +37,8 @@ can_chown_dir() {
     fi
     probe_file="${dir}/.neurodesktop-chown-probe-$$"
 
-    if touch "${probe_file}" >/dev/null 2>&1; then
-        if ! chown "${NB_UID}:${NB_GID}" "${probe_file}" >/dev/null 2>&1; then
+    if [ ! -L "${probe_file}" ] && touch "${probe_file}" >/dev/null 2>&1; then
+        if [ -L "${probe_file}" ] || ! chown -h "${NB_UID}:${NB_GID}" "${probe_file}" >/dev/null 2>&1; then
             rm -f "${probe_file}" >/dev/null 2>&1 || true
             return 1
         fi
@@ -46,7 +46,7 @@ can_chown_dir() {
         return 0
     fi
 
-    chown "${owner}" "${dir}" >/dev/null 2>&1
+    chown -h "${owner}" "${dir}" >/dev/null 2>&1
 }
 
 # Function to check and apply chown if necessary

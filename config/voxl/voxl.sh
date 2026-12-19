@@ -98,7 +98,8 @@ start_xvfb() {
     local candidate="$1"
     local ready_file="${state_dir}/xvfb.displayfd"
     : >"${ready_file}"
-    xauth add ":${candidate}" . "$(mcookie)"
+    # Pass the MIT-MAGIC-COOKIE-1 over stdin so it never appears in /proc/*/cmdline.
+    printf 'add :%s . %s\n' "${candidate}" "$(mcookie)" | xauth -f "${xauthority}" source -
     "${xvfb_bin}" ":${candidate}" -displayfd 3 -shmem -screen 0 "${screen_size}x24" -nolisten tcp \
         -auth "${xauthority}" 3>"${ready_file}" >"${state_dir}/xvfb.log" 2>&1 &
     xvfb_pid=$!
@@ -146,7 +147,7 @@ fi
 
 export DISPLAY=":${display_num}"
 xset s off -dpms >/dev/null 2>&1 || true
-setsid "${xstartup}" >"${state_dir}/session.log" 2>&1 &
+setsid env -u VOXL_PASSWORD "${xstartup}" >"${state_dir}/session.log" 2>&1 &
 session_pid=$!
 
 # The Host header is the browser's Jupyter host, which voxl cannot know in

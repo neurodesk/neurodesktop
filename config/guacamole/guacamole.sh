@@ -577,6 +577,10 @@ fi
 # route client connections to real listeners.
 # --------------------------------------------------------------------------
 
+# Clear exported Guacamole/VNC secrets before launching long-lived services so
+# they do not leak into Tomcat, guacd, or desktop session environments.
+unset NEURODESKTOP_GUACAMOLE_PASSWORD NEURODESKTOP_VNC_PASSWORD
+
 /usr/local/tomcat/bin/startup.sh
 
 # Guacamole daemon, started while Tomcat is still deploying - guacd forks and

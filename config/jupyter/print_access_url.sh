@@ -15,6 +15,11 @@
 
 set -o pipefail
 
+if [ "${EUID:-1}" -eq 0 ]; then
+    PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+    export PATH
+fi
+
 if [ "${NEURODESKTOP_PRINT_ACCESS_URL:-1}" = "0" ]; then
     exit 0
 fi
@@ -69,25 +74,46 @@ newest_server_info() {
 # user-facing access URL. Fails (non-zero, no output) on unreadable or
 # incomplete files, e.g. one the server is still writing.
 urls_from_info() {
-    python3 - "$1" <<'PY' 2>/dev/null
+    local -a py_cmd=(python3)
+    if [ "${EUID:-1}" -eq 0 ] && [ -x /usr/bin/python3 ]; then
+        py_cmd=(/usr/bin/python3 -I)
+    fi
+    "${py_cmd[@]}" - "$1" <<'PY' 2>/dev/null
 import json
+import os
+import re
+import stat
 import sys
 
 try:
-    with open(sys.argv[1], encoding="utf-8") as fp:
-        info = json.load(fp)
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "r", encoding="utf-8") as fp:
+        meta = os.fstat(fp.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size > 65536:
+            sys.exit(1)
+        raw = fp.read(65537)
+        if len(raw) > 65536:
+            sys.exit(1)
+    info = json.loads(raw)
 except (OSError, ValueError):
     sys.exit(1)
 
+if not isinstance(info, dict):
+    sys.exit(1)
+
 port = info.get("port")
-if not port:
+if type(port) is not int or not 1 <= port <= 65535:
     sys.exit(1)
 base_url = info.get("base_url") or "/"
+if not isinstance(base_url, str) or not re.fullmatch(r"/[A-Za-z0-9._~/-]*", base_url):
+    sys.exit(1)
 if not base_url.endswith("/"):
     base_url += "/"
 
 access = f"http://localhost:{port}{base_url}lab"
 token = info.get("token") or ""
+if not isinstance(token, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in token):
+    sys.exit(1)
 if token:
     access += f"?token={token}"
 
@@ -106,7 +132,7 @@ while :; do
         # Any HTTP response (even a redirect to the login page) means the
         # server is up; no -f so status codes do not matter.
         if [ -n "${PROBE_URL}" ] && \
-            curl -so /dev/null --connect-timeout 1 --max-time 2 "${PROBE_URL}"; then
+            curl -so /dev/null --noproxy "*" --proto =http,https --connect-timeout 1 --max-time 2 -- "${PROBE_URL}"; then
             break
         fi
     fi

@@ -276,13 +276,20 @@
 
                 // Check for errors
                 if (data.error) {
-                    errorContainer.innerHTML = `
-                        <div class="error">
-                            <strong>Error:</strong> $${data.error}
-                            <br><br>
-                            Please try refreshing the page or contact support if the issue persists.
-                        </div>
-                    `;
+                    const errorBox = document.createElement('div');
+                    errorBox.className = 'error';
+                    const strong = document.createElement('strong');
+                    strong.textContent = 'Error:';
+                    errorBox.appendChild(strong);
+                    errorBox.appendChild(document.createTextNode(' ' + String(data.error)));
+                    errorBox.appendChild(document.createElement('br'));
+                    errorBox.appendChild(document.createElement('br'));
+                    errorBox.appendChild(
+                        document.createTextNode(
+                            'Please try refreshing the page or contact support if the issue persists.'
+                        )
+                    );
+                    errorContainer.replaceChildren(errorBox);
                     return;
                 }
 

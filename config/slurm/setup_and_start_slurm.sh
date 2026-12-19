@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
+if [ "${EUID:-1}" -eq 0 ]; then
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    export PATH
+fi
+
 is_false() {
     local value
     value="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
@@ -443,7 +448,8 @@ setup_slurm_database() {
 
     mysql --socket=/run/mysqld/mysqld.sock -u root <<'EOSQL'
 CREATE DATABASE IF NOT EXISTS slurm_acct_db;
-CREATE USER IF NOT EXISTS 'slurm'@'localhost';
+CREATE USER IF NOT EXISTS 'slurm'@'localhost' IDENTIFIED VIA unix_socket;
+ALTER USER 'slurm'@'localhost' IDENTIFIED VIA unix_socket;
 GRANT ALL ON slurm_acct_db.* TO 'slurm'@'localhost';
 FLUSH PRIVILEGES;
 EOSQL
@@ -556,6 +562,21 @@ NODE_MEMORY_MB="$(detect_memory_limit_mb)"
 PARTITION_NAME="${NEURODESKTOP_SLURM_PARTITION:-neurodesktop}"
 CGROUP_PLUGIN="${NEURODESKTOP_SLURM_CGROUP_PLUGIN:-autodetect}"
 CGROUP_MOUNTPOINT="${NEURODESKTOP_SLURM_CGROUP_MOUNTPOINT:-/sys/fs/cgroup}"
+if [[ ! "${PARTITION_NAME}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "[ERROR] Invalid NEURODESKTOP_SLURM_PARTITION: must match [A-Za-z0-9._-]+" >&2
+    exit 1
+fi
+case "${CGROUP_PLUGIN}" in
+    autodetect|cgroup/v1|cgroup/v2|disabled) ;;
+    *)
+        echo "[ERROR] Invalid NEURODESKTOP_SLURM_CGROUP_PLUGIN: ${CGROUP_PLUGIN}" >&2
+        exit 1
+        ;;
+esac
+if [[ ! "${CGROUP_MOUNTPOINT}" =~ ^/[^[:space:][:cntrl:]]*$ ]]; then
+    echo "[ERROR] Invalid NEURODESKTOP_SLURM_CGROUP_MOUNTPOINT" >&2
+    exit 1
+fi
 USE_CGROUP_MODE=0
 CGROUP_DISABLE_REASON=""
 
@@ -631,6 +652,17 @@ SLURMD_LEGACY_CGROUP_COMPAT_ATTEMPTED=0
 SLURMD_LEGACY_CGROUP_COMPAT_REASON=""
 LEGACY_CGROUP_COMPAT_PLUGIN="${NEURODESKTOP_SLURM_LEGACY_CGROUP_PLUGIN:-cgroup/v1}"
 LEGACY_CGROUP_COMPAT_MOUNTPOINT="${NEURODESKTOP_SLURM_LEGACY_CGROUP_MOUNTPOINT:-/tmp/cgroup}"
+case "${LEGACY_CGROUP_COMPAT_PLUGIN}" in
+    autodetect|cgroup/v1|cgroup/v2|disabled) ;;
+    *)
+        echo "[ERROR] Invalid NEURODESKTOP_SLURM_LEGACY_CGROUP_PLUGIN: ${LEGACY_CGROUP_COMPAT_PLUGIN}" >&2
+        exit 1
+        ;;
+esac
+if [[ ! "${LEGACY_CGROUP_COMPAT_MOUNTPOINT}" =~ ^/[^[:space:][:cntrl:]]*$ ]]; then
+    echo "[ERROR] Invalid NEURODESKTOP_SLURM_LEGACY_CGROUP_MOUNTPOINT" >&2
+    exit 1
+fi
 
 DEF_MEM_PER_CPU=$((NODE_MEMORY_MB / NODE_CPUS))
 if [ "${DEF_MEM_PER_CPU}" -lt 1 ]; then

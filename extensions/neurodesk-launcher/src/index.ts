@@ -628,7 +628,15 @@ const plugin: JupyterFrontEndPlugin<void> = {
         label: title,
         icon: icon,
         execute: () => {
-          window.open(url, newTab ? '_blank' : '_self');
+          const parsed = new URL(url, window.location.href);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return;
+          }
+          if (newTab) {
+            window.open(url, '_blank', 'noopener,noreferrer');
+          } else {
+            window.open(url, '_self');
+          }
         }
       });
 

@@ -10,6 +10,7 @@ import argparse
 from collections import Counter
 import concurrent.futures
 import datetime
+import errno
 import hashlib
 import json
 import math
@@ -22,6 +23,7 @@ import re
 import shlex
 import socket
 import sqlite3
+import stat
 import statistics
 import subprocess
 import sys
@@ -180,8 +182,9 @@ class Benchmark:
         with tempfile.TemporaryDirectory(prefix="cvmfs-probe-") as directory:
             body = Path(directory) / "body"
             try:
+                curl_bin = "/usr/bin/curl" if os.geteuid() == 0 and os.path.exists("/usr/bin/curl") else "curl"
                 proc = subprocess.run(
-                    ["curl", "--silent", "--show-error", "--fail", "--noproxy", "*",
+                    [curl_bin, "--silent", "--show-error", "--fail", "--noproxy", "*",
                      "--connect-timeout", str(min(3, limit)), "--max-time", str(limit),
                      "--max-filesize", str(MAX_BYTES), "--output", str(body),
                      "--write-out",
@@ -430,7 +433,132 @@ def atomic_write(path, content):
         Path(temporary).unlink(missing_ok=True)
 
 
+def _home_cache_context(path):
+    """Return (home, rel_parts, owner) when path sits under HOME, else None."""
+    home_raw = os.environ.get("HOME", "")
+    if not home_raw:
+        return None
+    home = Path(home_raw)
+    try:
+        rel = path.relative_to(home)
+    except ValueError:
+        return None
+    if not rel.parts or any(part in ("", ".", "..") for part in rel.parts):
+        raise OSError(errno.EINVAL, "Invalid cache path under HOME")
+    owner = None
+    if os.geteuid() == 0:
+        nb_uid_raw = os.environ.get("NB_UID", "")
+        nb_gid_raw = os.environ.get("NB_GID", "")
+        if nb_uid_raw.isdecimal() and nb_gid_raw.isdecimal():
+            nb_uid, nb_gid = int(nb_uid_raw), int(nb_gid_raw)
+            home_stat = os.stat(home)
+            if stat.S_ISDIR(home_stat.st_mode) and home_stat.st_uid == nb_uid:
+                owner = (nb_uid, nb_gid)
+    return home, rel.parts, owner
+
+
+def _open_nofollow_dir(base_dir, parts, *, create=False, owner=None):
+    """Traverse/create subdirectories under base_dir without following symlinks."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    current_fd = os.open(base_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            created = False
+            try:
+                next_fd = os.open(part, flags, dir_fd=current_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, 0o755, dir_fd=current_fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, flags, dir_fd=current_fd)
+            if created and owner is not None and os.geteuid() == 0:
+                os.fchown(next_fd, owner[0], owner[1])
+            os.close(current_fd)
+            current_fd = next_fd
+        return current_fd
+    except BaseException:
+        os.close(current_fd)
+        raise
+
+
+def _open_cache_dir(path, *, create=False):
+    """Open cache parent directory safely; refuse symlinks under HOME."""
+    ctx = _home_cache_context(path)
+    if ctx is not None:
+        home, parts, owner = ctx
+        dir_fd = _open_nofollow_dir(home, parts[:-1], create=create, owner=owner)
+        return dir_fd, parts[-1], owner
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    return dir_fd, path.name, None
+
+
+def atomic_write_cache(path, content):
+    """Write the selection cache without following symlinks or unsafe chown."""
+    try:
+        dir_fd, leaf, owner = _open_cache_dir(path, create=True)
+    except OSError as exc:
+        log(f"WARNING: refusing to write unsafe cache path {path}: {exc}")
+        return
+    tmp_name = f".{leaf}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    created = False
+    try:
+        try:
+            existing = os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
+            if not stat.S_ISREG(existing.st_mode):
+                log(f"WARNING: refusing to overwrite non-regular cache path: {path}")
+                return
+        except FileNotFoundError:
+            pass
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=dir_fd,
+        )
+        created = True
+        with os.fdopen(fd, "w") as stream:
+            stream.write(content)
+            os.fchmod(stream.fileno(), 0o644)
+            if owner is not None and os.geteuid() == 0:
+                os.fchown(stream.fileno(), owner[0], owner[1])
+        os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        created = False
+    except OSError as exc:
+        log(f"WARNING: could not write cache file {path}: {exc}")
+    finally:
+        if created:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
+def unlink_cache(path):
+    """Remove a regular cache file without following symlinks."""
+    try:
+        dir_fd, leaf, _ = _open_cache_dir(path, create=False)
+    except OSError:
+        return
+    try:
+        metadata = os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISREG(metadata.st_mode):
+            os.unlink(leaf, dir_fd=dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def write_config(path, urls, geo=False):
+    if any(ch in urls for ch in ('"', "'", "`", "$", "\n", "\r", "\x00")):
+        raise ValueError("Refusing CVMFS server URL list with shell metacharacters")
     atomic_write(path, '# Auto-generated by cvmfs_server_select.sh\n'
                  f'CVMFS_USE_GEOAPI={"yes" if geo else "no"}\n'
                  f'CVMFS_SERVER_URL="{urls}"\n'
@@ -443,11 +571,23 @@ def server_urls(bases):
 
 def read_cache(path, hosts, ttl):
     """Read data, never source a notebook-user-writable shell file as root."""
+    dir_fd = None
     try:
-        if path.stat().st_size > 65536:
-            return None
+        dir_fd, leaf, _ = _open_cache_dir(path, create=False)
+        fd = os.open(
+            leaf,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=dir_fd,
+        )
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            metadata = os.fstat(stream.fileno())
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 65536:
+                return None
+            raw = stream.read(65537)
+            if len(raw) > 65536:
+                return None
         fields = {}
-        for line in path.read_text().splitlines():
+        for line in raw.splitlines():
             if line.startswith("CACHED_"):
                 key, value = line.split("=", 1)
                 words = shlex.split(value)
@@ -472,6 +612,9 @@ def read_cache(path, hosts, ttl):
         return meta
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def reuse_cache(benchmark, meta):
@@ -644,16 +787,16 @@ def main():
         write_config(args.target_config, urls)
         log(f"Ranked server list: {urls}")
         if selected["complete"]:
-            atomic_write(args.cache_file,
-                         f'CACHED_CVMFS_SERVER_URL="{urls}"\n'
-                         f'CACHED_TIMESTAMP={int(time.time())}\n'
-                         f'CACHED_METADATA={shlex.quote(json.dumps(selected))}\n')
+            atomic_write_cache(args.cache_file,
+                               f'CACHED_CVMFS_SERVER_URL="{urls}"\n'
+                               f'CACHED_TIMESTAMP={int(time.time())}\n'
+                               f'CACHED_METADATA={shlex.quote(json.dumps(selected))}\n')
             log(f"Saved CVMFS server selection to cache: {args.cache_file}")
         else:
-            args.cache_file.unlink(missing_ok=True)
+            unlink_cache(args.cache_file)
             log("Benchmark deadline reached; keeping verified results without caching the partial ranking.")
         return 0
-    args.cache_file.unlink(missing_ok=True)
+    unlink_cache(args.cache_file)
     write_config(args.target_config, args.fallback, geo=True)
     log("WARNING: no mirror completed verification; wrote static fallback without caching it.")
     return 1

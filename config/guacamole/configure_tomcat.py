@@ -16,6 +16,14 @@ class ConfigurationError(Exception):
     """The supplied Tomcat configuration cannot be made safe."""
 
 
+def _is_http_connector(element: ElementTree.Element) -> bool:
+    protocol = element.get("protocol")
+    if protocol is None or protocol.strip() == "":
+        return True
+    normalized = protocol.strip().lower()
+    return normalized.startswith("http/") or "http11" in normalized
+
+
 def configure_server(path: Path, port: int) -> None:
     """Set the sole HTTP connector's port/address and disable shutdown TCP."""
     if not 1024 <= port <= 65535:
@@ -33,7 +41,7 @@ def configure_server(path: Path, port: int) -> None:
     connectors = [
         element
         for element in root.iter("Connector")
-        if element.get("protocol") == "HTTP/1.1"
+        if _is_http_connector(element)
     ]
     if len(connectors) != 1:
         raise ConfigurationError(

@@ -250,10 +250,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    neurodesk_key = os.environ.get("NEURODESK_API_KEY_VALUE", "")
+    # Never expose the internal transport variable via arbitrary {env:...} lookups;
+    # NEURODESK_API_KEY must always pass through is_neurodesk_endpoint().
+    safe_environ = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "NEURODESK_API_KEY_VALUE"
+    }
     selection = read_selection(
         load_json(args.opencode_config),
-        os.environ.get("NEURODESK_API_KEY_VALUE", ""),
-        os.environ,
+        neurodesk_key,
+        safe_environ,
     )
     nbi_cfg = load_json(args.nbi_config)
     if selection is None or not isinstance(nbi_cfg, dict):

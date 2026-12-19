@@ -9,6 +9,11 @@ on:
       subject:
         required: true
         type: string
+    secrets:
+      AGENTIC_CI_TOKEN:
+        required: false
+      AGENTIC_PUSH_TOKEN:
+        required: false
 
 permissions:
   contents: read

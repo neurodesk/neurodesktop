@@ -8,8 +8,16 @@
 # not reachable within 1s, repoint this server process at 127.0.0.1, which
 # refuses instantly (or is correct anyway when a local Ollama is running).
 if [ -n "${OLLAMA_HOST:-}" ]; then
-	if ! curl -so /dev/null --connect-timeout 1 --max-time 2 "${OLLAMA_HOST%/}/api/version" 2>/dev/null; then
-		echo "[INFO] OLLAMA_HOST=${OLLAMA_HOST} is unreachable; using http://127.0.0.1:11434 for the Jupyter server so extension startup cannot block on it."
+	_ollama_display="${OLLAMA_HOST}"
+	if [[ "${_ollama_display}" =~ ^(https?://)[^/@]+@(.+)$ ]]; then
+		_ollama_display="${BASH_REMATCH[1]}***@${BASH_REMATCH[2]}"
+	fi
+	if [[ ! "${OLLAMA_HOST}" =~ ^https?://[^[:space:][:cntrl:]]+$ ]]; then
+		echo "[INFO] OLLAMA_HOST has an unsupported scheme or syntax; using http://127.0.0.1:11434 for the Jupyter server."
+		export OLLAMA_HOST="http://127.0.0.1:11434"
+	elif ! curl -so /dev/null --connect-timeout 1 --max-time 2 --proto =http,https -- "${OLLAMA_HOST%/}/api/version" 2>/dev/null; then
+		echo "[INFO] OLLAMA_HOST=${_ollama_display} is unreachable; using http://127.0.0.1:11434 for the Jupyter server so extension startup cannot block on it."
 		export OLLAMA_HOST="http://127.0.0.1:11434"
 	fi
+	unset _ollama_display
 fi

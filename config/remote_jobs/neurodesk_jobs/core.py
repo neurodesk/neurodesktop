@@ -130,7 +130,7 @@ def site(value, source="site configuration"):
     for key in ("python", "state_root", "data_root"):
         path = value[key]
         if (not isinstance(path, str) or not path.startswith("/") or ".." in Path(path).parts
-                or any(c in path for c in "\n\r\0:")):
+                or any(c in path for c in "\n\r\0:,")):
             raise JobError(f"{source}: {key}={path!r} must be an absolute cluster path")
     if Path(value["state_root"]) == Path(value["data_root"]):
         raise JobError(f"{source}: state_root and data_root must be different directories")

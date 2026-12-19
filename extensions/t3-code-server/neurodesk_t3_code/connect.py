@@ -243,8 +243,11 @@ class ConnectManager:
                 continue
             endpoint = record['endpoint']['httpBaseUrl']
             url = urlsplit(endpoint)
-            if (url.scheme != 'https' or not url.hostname or url.username or url.password
-                    or url.port not in (None, 443) or url.query or url.fragment):
+            if (url.scheme != 'https' or not url.hostname
+                    or not re.fullmatch(r'[a-z0-9-]+\.(?:t3coderelay\.com|t3\.codes)', url.hostname)
+                    or url.username or url.password
+                    or url.port not in (None, 443) or url.path not in ('', '/')
+                    or url.query or url.fragment):
                 raise ConnectError('The relay returned an unsupported endpoint.')
             result = await self._json(endpoint.rstrip('/') + '/api/auth/session')
             # An unauthenticated session response proves routing reaches T3 without

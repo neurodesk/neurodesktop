@@ -104,11 +104,14 @@ class SSH:
         script = (
             "import hashlib,os,pathlib,sys,tempfile; "
             "p=pathlib.Path(sys.argv[1]); b=sys.stdin.buffer.read(); "
-            "assert hashlib.sha256(b).hexdigest()==sys.argv[2]; "
+            "sys.exit('helper checksum mismatch') if hashlib.sha256(b).hexdigest()!=sys.argv[2] else None; "
             "p.parent.mkdir(parents=True,exist_ok=True,mode=0o700); "
             "fd,t=tempfile.mkstemp(dir=p.parent); "
-            "f=os.fdopen(fd,'wb'); f.write(b); f.flush(); os.fsync(f.fileno()); f.close(); "
-            "os.replace(t,p)"
+            "\ntry:\n"
+            " with os.fdopen(fd,'wb') as f: f.write(b); f.flush(); os.fsync(f.fileno())\n"
+            " os.replace(t,p)\n"
+            "except BaseException:\n"
+            " pathlib.Path(t).unlink(missing_ok=True); raise\n"
         )
         self.command([site["python"], "-c", script, target, sha], source=content)
         return target

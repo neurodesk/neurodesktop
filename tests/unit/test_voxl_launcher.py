@@ -32,7 +32,7 @@ def launcher(tmp_path):
     log = tmp_path / "calls.log"
     _write_executable(
         home / ".vnc" / "xstartup",
-        f'#!/usr/bin/env bash\necho "session DISPLAY=$DISPLAY" >> "{log}"\n'
+        f'#!/usr/bin/env bash\necho "session DISPLAY=$DISPLAY VOXL_PASSWORD=${{VOXL_PASSWORD:-}}" >> "{log}"\n'
         + _long_running(log, "session", stop_delay='${FAKE_SESSION_STOP_DELAY:-0}'),
     )
     bin_dir = tmp_path / "bin"
@@ -56,7 +56,13 @@ def launcher(tmp_path):
     # real segment behavior.
     _write_executable(bin_dir / "awk", "#!/bin/sh\nexit 0\n")
     _write_executable(bin_dir / "mcookie", "#!/bin/sh\necho 0123456789abcdef0123456789abcdef\n")
-    _write_executable(bin_dir / "xauth", f'#!/bin/sh\necho "xauth $*" >> "{log}"\n')
+    _write_executable(
+        bin_dir / "xauth",
+        f'#!/bin/sh\necho "xauth $*" >> "{log}"\n'
+        'for arg in "$@"; do\n'
+        f'  if [ "$arg" = "source" ]; then sed "s/^/xauth-stdin /" >> "{log}"; break; fi\n'
+        'done\n',
+    )
     _write_executable(
         bin_dir / "neurodesktop-shm-private",
         f'#!/bin/sh\necho "shm-private $1" >> "{log}"\nexit "${{FAKE_SHM_STATUS:-0}}"\n',
@@ -116,7 +122,11 @@ def test_streams_a_private_xvfb_through_an_authenticated_loopback_voxl(launcher)
         assert "-shmem" in xvfb_args
         assert xvfb_args[xvfb_args.index("-nolisten") + 1] == "tcp"
         assert xvfb_args[xvfb_args.index("-auth") + 1] == env["HOME"] + "/.Xauthority"
-        assert f"xauth add {display} . 0123456789abcdef0123456789abcdef" in calls
+        # Cookie must be supplied on xauth stdin, never in xauth process argv.
+        assert f"xauth -f {env['HOME']}/.Xauthority source -" in calls
+        assert f"xauth-stdin add {display} . 0123456789abcdef0123456789abcdef" in calls
+        assert "xauth add " not in calls
+        assert f"session DISPLAY={display} VOXL_PASSWORD=\n" in calls
         # The framebuffer is made private before the session or voxl starts.
         assert _line(calls, "shm-private ") == f"shm-private {xvfb_pid}"
         assert calls.index("shm-private ") < calls.index("session DISPLAY=")

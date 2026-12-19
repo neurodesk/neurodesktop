@@ -108,9 +108,14 @@ package-only sudo policy.
 Guacamole's Tomcat HTTP connector also listens only on `127.0.0.1`. Each
 launcher configures its per-user port and loopback address together, disables
 Tomcat's shutdown TCP port, and stops before launch if the copied `server.xml`
-does not contain exactly one active HTTP/1.1 connector. Browser access therefore
-continues through Jupyter's authenticated proxy without exposing the Guacamole
-login surface to container peers or users sharing an HPC network namespace.
+does not contain exactly one active HTTP/1.1 connector (and no additional
+connectors). Browser access therefore continues through Jupyter's authenticated
+proxy without exposing the Guacamole login surface to container peers or
+external network interfaces. Note that on multi-user HPC runtimes sharing the
+host network namespace (such as Apptainer/Singularity without network
+isolation), loopback TCP listeners including `guacd` remain reachable to
+co-located users on the same compute node; isolate the network namespace or
+prefer authenticated transports when running on untrusted shared nodes.
 
 The packaged xrdp daemon runs as `xrdp`. The image sets sesman's
 `SessionSockdirGroup=xrdp` so that daemon can reach the notebook user's Xorg

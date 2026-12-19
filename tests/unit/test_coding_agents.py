@@ -508,6 +508,18 @@ while [ "$#" -gt 0 ]; do
             outfile="$2"
             shift 2
             ;;
+        --config|-K)
+            if [ "$2" = "-" ]; then
+                while IFS= read -r cfg_line; do
+                    case "$cfg_line" in
+                        'header = "Authorization:'*'"')
+                            auth=$(printf '%s' "$cfg_line" | sed 's/^header = "//; s/"$//')
+                            ;;
+                    esac
+                done
+            fi
+            shift 2
+            ;;
         -H)
             case "$2" in
                 Authorization:*) auth="$2" ;;

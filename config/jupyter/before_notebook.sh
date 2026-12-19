@@ -31,8 +31,8 @@ can_chown_path_with_runner() {
     fi
 
     probe_file="${path}/.neurodesktop-chown-probe-$$"
-    if touch "${probe_file}" >/dev/null 2>&1; then
-        if ! "${chown_runner[@]}" "${NB_UID}:${NB_GID}" "${probe_file}" >/dev/null 2>&1; then
+    if [ ! -L "${probe_file}" ] && touch "${probe_file}" >/dev/null 2>&1; then
+        if [ -L "${probe_file}" ] || ! "${chown_runner[@]}" -h "${NB_UID}:${NB_GID}" "${probe_file}" >/dev/null 2>&1; then
             rm -f "${probe_file}" >/dev/null 2>&1 || true
             return 1
         fi
@@ -40,7 +40,7 @@ can_chown_path_with_runner() {
         return 0
     fi
 
-    "${chown_runner[@]}" "${owner}" "${path}" >/dev/null 2>&1
+    "${chown_runner[@]}" -h "${owner}" "${path}" >/dev/null 2>&1
 }
 
 fix_home_ownership_if_needed() {
@@ -117,8 +117,8 @@ link_data_dir_if_present
 if [ "$EUID" -eq 0 ]; then
     /usr/bin/python3 -I /opt/neurodesktop/startup_security.py || exit 1
     /bin/bash /opt/neurodesktop/prepare_cpuinfo.sh
-    if [ "$(getent passwd "${NB_USER}" | cut -d: -f7)" != "/bin/bash" ]; then
-        usermod --shell /bin/bash "${NB_USER}"
+    if [ "$(/usr/bin/getent passwd "${NB_USER}" | /usr/bin/cut -d: -f7)" != "/bin/bash" ]; then
+        /usr/sbin/usermod --shell /bin/bash "${NB_USER}"
     fi
 
     # Make sure binfmt_misc is mounted in the place apptainer expects it. Some
@@ -163,19 +163,23 @@ if [ "$EUID" -eq 0 ]; then
             # needs to be kept in sync with config/cvmfs/default.local
             CACHE_DIR="${HOME}/cvmfs_cache"
 
-            # Create the cache directory if it doesn't exist
-            if [ ! -d "$CACHE_DIR" ]; then
-                echo "Creating CVMFS cache directory at $CACHE_DIR"
-                mkdir -p "$CACHE_DIR"
+            if [ -L "$CACHE_DIR" ]; then
+                echo "[WARN] Refusing symlinked CVMFS cache directory at $CACHE_DIR"
             else
-                echo "CVMFS cache directory already exists at $CACHE_DIR"
-            fi
+                # Create the cache directory if it doesn't exist
+                if [ ! -d "$CACHE_DIR" ]; then
+                    echo "Creating CVMFS cache directory at $CACHE_DIR"
+                    mkdir -p "$CACHE_DIR"
+                else
+                    echo "CVMFS cache directory already exists at $CACHE_DIR"
+                fi
 
-            # Make sure the CVMFS user can access the cache directory
-            chmod 755 "${HOME}"
-            # The cache directory needs to be owned by cvmfs user and group
-            if sudo -n true 2>/dev/null; then
-                chown -R cvmfs:root "$CACHE_DIR"
+                # Make sure the CVMFS user can access the cache directory
+                chmod 755 "${HOME}"
+                # The cache directory needs to be owned by cvmfs user and group
+                if sudo -n true 2>/dev/null; then
+                    chown -R cvmfs:root "$CACHE_DIR"
+                fi
             fi
 
             # try to list the directory in case it's autofs mounted outside
@@ -188,7 +192,7 @@ if [ "$EUID" -eq 0 ]; then
                 # speed and write the repository config with the best server first
                 # (see cvmfs_server_select.sh for the selection strategy).
                 if [ -x /opt/neurodesktop/cvmfs_server_select.sh ]; then
-                    /opt/neurodesktop/cvmfs_server_select.sh || echo "Warning: no CVMFS server measurable; wrote static fallback config."
+                    PATH="/usr/sbin:/usr/bin:/sbin:/bin" /opt/neurodesktop/cvmfs_server_select.sh || echo "Warning: no CVMFS server measurable; wrote static fallback config."
                 else
                     echo "Warning: /opt/neurodesktop/cvmfs_server_select.sh not found. Using existing CVMFS config."
                 fi
@@ -227,12 +231,15 @@ if [ "$EUID" -eq 0 ]; then
     fi
 fi
 
-# Source custom scripts in .bashrc if they are not already there
+# Source custom scripts in .bashrc if they are not already there.
+# Refuse to follow a user-controlled symlink when running as root.
 BASHRC_FILE="${HOME:-/home/${NB_USER}}/.bashrc"
 INIT_MODULES="if [ -f '/usr/share/module.sh' ]; then source /usr/share/module.sh; fi"
 PERSISTENT_HISTORY_MARKER="# Neurodesk persistent bash history"
 
-# if [ -f "$BASHRC_FILE" ]; then
+if [ "$EUID" -eq 0 ] && [ -L "$BASHRC_FILE" ]; then
+    echo "[WARN] Refusing to modify symlinked ${BASHRC_FILE} as root."
+else
 touch "$BASHRC_FILE"
 # Add module.sh if not already in .bashrc
 if ! grep -qF "$INIT_MODULES" "$BASHRC_FILE"; then
@@ -268,7 +275,7 @@ if [[ $- == *i* ]]; then
 fi
 EOF
 fi
-# fi
+fi
 
 if [ "$EUID" -eq 0 ] && ! is_apptainer_runtime; then
     if ! chown -h "${NB_UID}:${NB_GID}" "$BASHRC_FILE"; then
@@ -318,7 +325,7 @@ if [ "${NEURODESKTOP_SLURM_MODE}" = "host" ]; then
     echo "[INFO] NEURODESKTOP_SLURM_MODE=host: skipping local Slurm startup."
 elif [ "$SLURM_STARTUP_MODE" = "eager" ]; then
     if [ "$EUID" -eq 0 ]; then
-        if ! /opt/neurodesktop/setup_and_start_slurm.sh; then
+        if ! PATH="/usr/sbin:/usr/bin:/sbin:/bin" /opt/neurodesktop/setup_and_start_slurm.sh; then
             echo "[WARN] Failed to configure/start local Slurm queue."
         fi
     elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
@@ -367,7 +374,15 @@ CVMFS_STARTUP_MODE="${NEURODESKTOP_CVMFS_STARTUP_MODE:-lazy}"
 if [ "$CVMFS_STARTUP_MODE" = "lazy" ] || [ "$SLURM_STARTUP_MODE" = "lazy" ]; then
     if [ -x /opt/neurodesktop/deferred_startup.sh ]; then
         echo "[INFO] Launching deferred startup worker (CVMFS=$CVMFS_STARTUP_MODE, Slurm=$SLURM_STARTUP_MODE)..."
-        CVMFS_DISABLE="${_ORIG_CVMFS_DISABLE}" /opt/neurodesktop/deferred_startup.sh &
+        if [ "$EUID" -eq 0 ]; then
+            /usr/bin/env \
+                "NEURODESKTOP_USER_PATH=${PATH}" \
+                "PATH=/usr/sbin:/usr/bin:/sbin:/bin" \
+                "CVMFS_DISABLE=${_ORIG_CVMFS_DISABLE}" \
+                /opt/neurodesktop/deferred_startup.sh &
+        else
+            CVMFS_DISABLE="${_ORIG_CVMFS_DISABLE}" /opt/neurodesktop/deferred_startup.sh &
+        fi
     else
         echo "[WARN] /opt/neurodesktop/deferred_startup.sh not found. Deferred startup skipped."
     fi
@@ -375,13 +390,26 @@ fi
 
 # Reprint the Jupyter access URL once the server actually answers: the
 # ServerApp's own token banner scrolls away behind extension startup logs.
+# Drop root privileges when possible: reading jpserver-*.json needs no root.
 if [ "${NEURODESKTOP_RUNTIME:-container}" != glass ] && [ -x /opt/neurodesktop/print_access_url.sh ]; then
-    /opt/neurodesktop/print_access_url.sh &
+    if [ "$EUID" -eq 0 ] && [ -x /usr/sbin/runuser ]; then
+        /usr/sbin/runuser -u "${NB_USER}" -- /usr/bin/env \
+            HOME="${HOME:-/home/${NB_USER}}" \
+            NB_USER="${NB_USER}" \
+            JUPYTER_RUNTIME_DIR="${JUPYTER_RUNTIME_DIR:-}" \
+            NEURODESKTOP_PRINT_ACCESS_URL="${NEURODESKTOP_PRINT_ACCESS_URL:-1}" \
+            NEURODESKTOP_ACCESS_URL_MAX_WAIT="${NEURODESKTOP_ACCESS_URL_MAX_WAIT:-180}" \
+            NEURODESKTOP_ACCESS_URL_SETTLE="${NEURODESKTOP_ACCESS_URL_SETTLE:-3}" \
+            PATH="/usr/sbin:/usr/bin:/sbin:/bin" \
+            /opt/neurodesktop/print_access_url.sh &
+    else
+        /opt/neurodesktop/print_access_url.sh &
+    fi
 fi
 
-# Ensure the VNC password file has the correct permissions
+# Ensure the VNC password file has the correct permissions without following symlinks
 _vnc_passwd_path="${HOME:-/home/${NB_USER}}/.vnc/passwd"
-if [ -f "${_vnc_passwd_path}" ] && [ "$(stat -c %a "${_vnc_passwd_path}")" != "600" ]; then
+if [ ! -L "${_vnc_passwd_path}" ] && [ -f "${_vnc_passwd_path}" ] && [ "$(stat -c %a "${_vnc_passwd_path}")" != "600" ]; then
     chmod 600 "${_vnc_passwd_path}"
 fi
 unset _vnc_passwd_path

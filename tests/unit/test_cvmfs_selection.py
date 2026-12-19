@@ -190,33 +190,76 @@ def transfer_times(tmp_path, monkeypatch):
     assert not fixture_error.exists(), fixture_error.read_text()
 
 
-def test_root_cache_write_restores_notebook_home_ownership(tmp_path, fast_server):
-    """Execute the ownership repair without needing root on the test host."""
+def test_root_cache_write_restores_notebook_home_ownership(tmp_path, monkeypatch):
+    """Descriptor-based cache writes fchown newly created dirs/file without following symlinks."""
+    from testlib import load_source_module
+
+    module = load_source_module(
+        "cvmfs_server_select",
+        "/opt/neurodesktop/cvmfs_server_select.py",
+        "config/jupyter/cvmfs_server_select.py",
+    )
     home = tmp_path / "home"
     home.mkdir()
     cache = home / ".cache" / "neurodesktop" / "selection.env"
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    calls = tmp_path / "chown.log"
-    for name, body in {
-        "id": "echo 0",
-        "stat": "echo 1234",
-        "chown": 'test -f "$TEST_CACHE" || exit 1; printf "%s\\n" "$*" >> "$TEST_CHOWN_LOG"',
-    }.items():
-        shim = bin_dir / name
-        shim.write_text("#!/bin/sh\n" + body + "\n")
-        shim.chmod(0o755)
-    proc, _ = run_select(tmp_path, fast_server, extra_env={
-        "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
-        "HOME": str(home), "NB_UID": "1234", "NB_GID": "4321",
-        "NEURODESKTOP_CVMFS_CACHE_FILE": str(cache),
-        "TEST_CACHE": str(cache), "TEST_CHOWN_LOG": str(calls),
-    })
-    assert proc.returncode == 0, proc.stdout
-    assert calls.read_text().splitlines() == [
-        f"1234:4321 {cache}", f"1234:4321 {cache.parent}",
-        f"1234:4321 {home / '.cache'}",
-    ]
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("NB_UID", str(os.getuid()))
+    monkeypatch.setenv("NB_GID", str(os.getgid()))
+    monkeypatch.setattr(module.os, "geteuid", lambda: 0)
+    chowned = []
+
+    def record_fchown(fd, uid, gid):
+        chowned.append((os.fstat(fd).st_ino, uid, gid))
+
+    monkeypatch.setattr(module.os, "fchown", record_fchown)
+    module.atomic_write_cache(cache, 'CACHED_TIMESTAMP=1\n')
+    assert cache.read_text() == 'CACHED_TIMESTAMP=1\n'
+    assert {ino for ino, uid, gid in chowned if (uid, gid) == (os.getuid(), os.getgid())} == {
+        (home / ".cache").stat().st_ino,
+        cache.parent.stat().st_ino,
+        cache.stat().st_ino,
+    }
+
+
+@pytest.mark.parametrize("link_rel", [".cache", ".cache/neurodesktop", ".cache/neurodesktop/selection.env"])
+def test_root_cache_operations_refuse_home_symlinks(tmp_path, monkeypatch, link_rel):
+    """Symlinks inside HOME must never cause root fchown, writes, reads, or unlinks outside HOME."""
+    from testlib import load_source_module
+
+    module = load_source_module(
+        "cvmfs_server_select",
+        "/opt/neurodesktop/cvmfs_server_select.py",
+        "config/jupyter/cvmfs_server_select.py",
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "sentinel"
+    outside_file.write_text("untouched")
+
+    target_link = home / link_rel
+    target_link.parent.mkdir(parents=True, exist_ok=True)
+    if link_rel.endswith(".env"):
+        target_link.symlink_to(outside_file)
+    else:
+        target_link.symlink_to(outside_dir, target_is_directory=True)
+
+    cache = home / ".cache" / "neurodesktop" / "selection.env"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("NB_UID", str(os.getuid()))
+    monkeypatch.setenv("NB_GID", str(os.getgid()))
+    monkeypatch.setattr(module.os, "geteuid", lambda: 0)
+    chowned = []
+    monkeypatch.setattr(module.os, "fchown", lambda fd, uid, gid: chowned.append(os.fstat(fd).st_ino))
+
+    module.atomic_write_cache(cache, "CACHED_TIMESTAMP=1\n")
+    module.unlink_cache(cache)
+    assert module.read_cache(cache, ["http://127.0.0.1"], 86400) is None
+    assert outside_file.read_text() == "untouched"
+    assert not (outside_dir / "selection.env").exists()
+    assert outside_dir.stat().st_ino not in chowned
+    assert outside_file.stat().st_ino not in chowned
 
 
 def test_ranked_config_written(tmp_path, fast_server):

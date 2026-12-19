@@ -12,6 +12,7 @@ Usage: webapp_wrapper.py <app_name>
 Reads configuration from /opt/neurodesktop/webapps.json
 """
 
+import html
 import http.server
 import socket
 import socketserver
@@ -265,9 +266,9 @@ def log(message):
 
 
 def find_free_port():
-    """Find a free TCP port by briefly binding to port 0."""
+    """Find a free TCP port on IPv4 loopback by briefly binding to port 0."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(('', 0))
+        s.bind(('127.0.0.1', 0))
         return s.getsockname()[1]
 
 
@@ -276,7 +277,7 @@ def check_port(port):
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.settimeout(0.2)
-        result = sock.connect_ex(('localhost', port))
+        result = sock.connect_ex(('127.0.0.1', port))
         sock.close()
         return result == 0
     except Exception:
@@ -798,26 +799,45 @@ def start_container():
 
 def render_splash_template():
     """Render the splash page template with app-specific values."""
+    safe_name = html.escape(str(config.app_name), quote=True)
+    safe_title = html.escape(str(config.title), quote=True)
+    safe_description = html.escape(str(config.description or f"Loading {config.title}..."), quote=True)
+    safe_status_endpoint = html.escape(str(config.status_endpoint), quote=True)
     try:
         with open(SPLASH_TEMPLATE_PATH) as f:
             template = Template(f.read())
 
         return template.safe_substitute(
-            app_name=config.app_name,
-            app_title=config.title,
-            app_description=config.description or f"Loading {config.title}...",
-            status_endpoint=config.status_endpoint
+            app_name=safe_name,
+            app_title=safe_title,
+            app_description=safe_description,
+            status_endpoint=safe_status_endpoint,
         ).encode('utf-8')
     except FileNotFoundError:
         # Fallback if template is missing
         return f"""<!DOCTYPE html>
-<html><head><title>Loading {config.title}...</title></head>
+<html><head><title>Loading {safe_title}...</title></head>
 <body style="font-family: sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; background: #1a1a2e; color: white;">
 <div style="text-align: center;">
-<h1>{config.title}</h1>
+<h1>{safe_title}</h1>
 <p>Loading...</p>
 <script>setTimeout(() => location.reload(), 3000)</script>
 </div></body></html>""".encode()
+
+
+def _js_single_quoted(value):
+    """Encode a string as a safe JS single-quoted literal immune to </script> breakout."""
+    escaped = (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("'", "\\'")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+    return f"'{escaped}'"
 
 
 class WebappHandler(http.server.BaseHTTPRequestHandler):
@@ -1036,11 +1056,14 @@ class WebappHandler(http.server.BaseHTTPRequestHandler):
         # the URL entirely. The app works during the session, but refresh on
         # sub-pages will redirect to JupyterLab (the server doesn't know the context).
         # This is a limitation of apps not built with proper base path support.
-        inject_script = f'''<base href="{base_path}">
+        safe_base_href = html.escape(base_path, quote=True)
+        js_base_path = _js_single_quoted(base_path.rstrip("/"))
+        js_status_suffix = _js_single_quoted(f"/{config.status_endpoint}")
+        inject_script = f'''<base href="{safe_base_href}">
 <script>
 (function() {{
-  var basePath = '{base_path.rstrip("/")}';
-  var statusUrl = basePath + '/{config.status_endpoint}';
+  var basePath = {js_base_path};
+  var statusUrl = basePath + {js_status_suffix};
   var heartbeatIntervalMs = {config.heartbeat_interval * 1000};
   var origReplace = History.prototype.replaceState;
 
@@ -1112,9 +1135,10 @@ class WebappHandler(http.server.BaseHTTPRequestHandler):
         or History API.  Used for compressed HTML responses where the full
         injection (base href + replaceState) would break apps.
         """
+        js_status_url = _js_single_quoted(f"{base_path.rstrip('/')}/{config.status_endpoint}")
         inject_script = f'''<script>
 (function() {{
-  var statusUrl = '{base_path.rstrip("/")}/{config.status_endpoint}';
+  var statusUrl = {js_status_url};
   var heartbeatIntervalMs = {config.heartbeat_interval * 1000};
 
   function sendHeartbeat() {{
@@ -1309,12 +1333,14 @@ class WebappHandler(http.server.BaseHTTPRequestHandler):
 
     def _is_upgrade_request(self):
         """Return True for HTTP Upgrade requests such as WebSocket handshakes."""
-        upgrade = self.headers.get("Upgrade", "").lower()
+        if self.command != "GET":
+            return False
+        upgrade = self.headers.get("Upgrade", "").strip().lower()
         connection_tokens = {
             token.strip().lower()
             for token in self.headers.get("Connection", "").split(",")
         }
-        return bool(upgrade) and "upgrade" in connection_tokens
+        return upgrade == "websocket" and "upgrade" in connection_tokens
 
     def _proxy_upgrade_request(self, path, query_string, target_port):
         """Tunnel an HTTP Upgrade request to the backend.
@@ -1324,8 +1350,11 @@ class WebappHandler(http.server.BaseHTTPRequestHandler):
         the initial 101 response and all following bytes through unchanged.
         """
         target_path = f"{path}{query_string}"
+        if "\r" in target_path or "\n" in target_path:
+            self.send_error(400, "Invalid request target")
+            return
         try:
-            with socket.create_connection(("localhost", target_port), timeout=10) as upstream:
+            with socket.create_connection(("127.0.0.1", target_port), timeout=10) as upstream:
                 upstream.settimeout(None)
                 self.close_connection = True
 
@@ -1334,8 +1363,11 @@ class WebappHandler(http.server.BaseHTTPRequestHandler):
                     f"Host: localhost:{target_port}",
                 ]
                 for header, value in self.headers.items():
-                    if header.lower() in ("host", "content-length"):
+                    if header.lower() in ("host", "content-length", "transfer-encoding"):
                         continue
+                    if any(ch in header or ch in value for ch in ("\r", "\n")):
+                        self.send_error(400, "Invalid header")
+                        return
                     request_lines.append(f"{header}: {value}")
                 request_lines.append("")
                 request_lines.append("")
@@ -1387,7 +1419,12 @@ class WebappHandler(http.server.BaseHTTPRequestHandler):
 
     def _build_jamovi_config_js(self):
         forwarded_host = self.headers.get("X-Forwarded-Host", "")
-        browser_host = (forwarded_host or self.headers.get("Host", "")).split(",")[0].strip()
+        candidate = (forwarded_host or self.headers.get("Host", "")).split(",")[0].strip()
+        if not re.fullmatch(r"(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::[0-9]{1,5})?", candidate):
+            candidate = self.headers.get("Host", "").split(",")[0].strip()
+            if not re.fullmatch(r"(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::[0-9]{1,5})?", candidate):
+                candidate = ""
+        browser_host = candidate
         base = f"{browser_host}{self._get_base_path().rstrip('/')}"
         roots = [base, f"{base}/analyses", f"{base}/results"]
         payload = json.dumps(
@@ -1432,12 +1469,20 @@ class WebappHandler(http.server.BaseHTTPRequestHandler):
                 self._proxy_upgrade_request(path, query_string, target_port)
                 return
 
-            # Build the target URL (add back query string)
-            target_url = f"http://localhost:{target_port}{path}{query_string}"
+            # Connect explicitly to IPv4 127.0.0.1 (preventing IPv6 [::1] hijacking)
+            # while keeping Host: localhost:<port> for backends that check Host.
+            target_url = f"http://127.0.0.1:{target_port}{path}{query_string}"
 
             # Stream request bodies to the backend instead of buffering the
             # complete upload in the wrapper process.
-            content_length_header = self.headers.get("Content-Length")
+            if hasattr(self.headers, "get_all"):
+                content_length_headers = self.headers.get_all("Content-Length") or []
+            else:
+                single_cl = self.headers.get("Content-Length")
+                content_length_headers = [single_cl] if single_cl is not None else []
+            if len(set(str(v).strip() for v in content_length_headers)) > 1:
+                raise ValueError("Conflicting Content-Length headers")
+            content_length_header = content_length_headers[0] if content_length_headers else None
             content_length = None
             body = None
             if content_length_header is not None:
@@ -1446,11 +1491,20 @@ class WebappHandler(http.server.BaseHTTPRequestHandler):
                     raise ValueError("Content-Length must not be negative")
                 body = self._iter_request_body(content_length)
 
-            # Copy relevant headers (preserve duplicates like Cookie)
+            # Copy relevant headers (preserve duplicates like Cookie) and strip hop-by-hop headers.
+            hop_by_hop = (
+                "host",
+                "content-length",
+                "transfer-encoding",
+                "proxy-connection",
+                "t" + "e",
+                "trailer",
+            )
             proxy_headers = [
                 (h, v) for h, v in self.headers.items()
-                if h.lower() not in ("host", "content-length")
+                if h.lower() not in hop_by_hop
             ]
+            proxy_headers.append(("Host", f"localhost:{target_port}"))
             if content_length is not None:
                 # An iterable request body would otherwise make httpx use
                 # chunked transfer encoding. Preserve the browser's validated

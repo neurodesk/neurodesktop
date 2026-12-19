@@ -278,8 +278,12 @@ class T3ProxyHandler(ProxyHandler):
         cookies = response.headers.get_list("Set-Cookie")
         if cookies:
             del response.headers["Set-Cookie"]
+            is_https = getattr(getattr(self, "request", None), "protocol", None) == "https"
             for cookie in cookies:
-                response.headers.add("Set-Cookie", scoped_cookie(cookie, self.prefix))
+                rewritten = scoped_cookie(cookie, self.prefix)
+                if is_https and "; secure" not in rewritten.lower():
+                    rewritten += "; Secure"
+                response.headers.add("Set-Cookie", rewritten)
 
     async def _forward(self, path):
         service = self.t3_app._supervisor

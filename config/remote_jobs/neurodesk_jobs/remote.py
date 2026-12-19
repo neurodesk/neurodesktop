@@ -19,7 +19,16 @@ import tempfile
 import uuid
 
 from .core import (GIT_METADATA, RESERVED_OUTPUTS, JobError, atomic, canonical, digest, identifier, inventory,
-                   read, relative, resources, run, site as checked_site, timestamp, verify)
+                   read, relative, request as checked_request, resources, run, site as checked_site, timestamp, verify)
+
+
+def _checked_helper(site, helper):
+    expected_dir = Path(site["state_root"]) / "helpers"
+    if (not isinstance(helper, str) or not helper.startswith("/")
+            or Path(helper).parent != expected_dir
+            or not re.fullmatch(r"[0-9a-f]{64}\.pyz", Path(helper).name)):
+        raise JobError(f"Helper path must live under {expected_dir} as <sha256>.pyz")
+    return helper
 
 
 
@@ -94,6 +103,8 @@ def get(value):
 
 def prepare(value):
     site = checked_site(value["site"])
+    _checked_helper(site, value.get("helper"))
+    checked_request(value["manifest"].get("request"))
     if digest(value["manifest"]) != value["request_digest"]:
         raise JobError("Manifest does not match its digest")
     for name, entry in staged_objects(value["manifest"]).items():
@@ -126,6 +137,8 @@ def submit(value):
     if not (directory / "request.json").is_file():
         raise JobError("Remote journal missing: submission-unknown; do not recreate or resubmit")
     request = read(directory / "request.json")
+    _checked_helper(site, request.get("helper"))
+    checked_request(request["manifest"].get("request"))
     if request["request_digest"] != value["request_digest"] or request["site"] != site:
         raise JobError("Submission does not match the prepared request")
     if (directory / "submit.claim").exists():
@@ -287,9 +300,9 @@ def container_command(runtime, image, inputs, outputs, argv, readonly=False):
 
 
 def container_environment():
-    """Drop site-wide bind defaults so only /inputs and /outputs are mounted."""
+    """Drop site-wide bind/mount/overlay defaults so only /inputs and /outputs are mounted."""
     return {key: value for key, value in os.environ.items()
-            if not re.match(r"(APPTAINER|SINGULARITY)_BIND", key)}
+            if not re.match(r"(APPTAINER|SINGULARITY)_(BIND|MOUNT|OVERLAY|CONTAINLIBS)", key)}
 
 
 def published_files(output):
@@ -330,6 +343,7 @@ def worker(directory):
     try:
         if digest(manifest) != request["request_digest"]:
             raise JobError("Input manifest does not match submission")
+        checked_request(manifest.get("request"))
         runtime = container_runtime()
         if not runtime:
             raise JobError(f"Neither apptainer nor singularity is on the PATH of compute "
@@ -343,7 +357,8 @@ def worker(directory):
         wanted = staged_objects(manifest)
         for name, entry in wanted.items():
             if name.startswith("data/"):
-                target = inputs / name[len("data/"):]
+                rel = relative(name[len("data/"):])
+                target = inputs / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(object_path(site["data_root"], entry["sha256"]), target)
                 target.chmod(0o700 if name in manifest["executables"] else 0o600)

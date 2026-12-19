@@ -47,8 +47,14 @@ jobs:
     steps:
       - name: Install crane
         run: |
-          curl -sL https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz \
-            | sudo tar -xz -C /usr/local/bin crane
+          CRANE_SHA256="c14340087103ba9dadf61d45acd20675490fd0ccbd56ac7901fc1b502137f44b"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          curl --fail --show-error --silent --location --retry 5 --retry-all-errors \
+            https://github.com/google/go-containerregistry/releases/download/v0.20.2/go-containerregistry_Linux_x86_64.tar.gz \
+            --output "$work/crane.tar.gz"
+          printf '%s  %s\n' "$CRANE_SHA256" "$work/crane.tar.gz" | sha256sum --check --strict -
+          sudo tar -xz -C /usr/local/bin -f "$work/crane.tar.gz" crane
           crane version
 
       - name: Login to GHCR (source)
