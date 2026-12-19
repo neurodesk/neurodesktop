@@ -655,7 +655,17 @@ def _astra_v01_overlay(
             continue
 
         expected_digest = _digest(record.get("content_hash"))
-        expected_size = int(record["size"])
+        raw_size = record.get("size")
+        if raw_size is None or isinstance(raw_size, bool):
+            raise RunManifestError(
+                f"ASTRA record for {output_entity_id} is missing a valid integer size"
+            )
+        try:
+            expected_size = int(raw_size)
+        except (TypeError, ValueError) as error:
+            raise RunManifestError(
+                f"ASTRA record for {output_entity_id} has an invalid size: {raw_size!r}"
+            ) from error
         bytes_state = entry.get("bytes_state")
         kept_by = entry.get("kept_by")
         file_rel = entry.get("file_path")

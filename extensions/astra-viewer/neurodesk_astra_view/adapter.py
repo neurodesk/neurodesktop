@@ -113,7 +113,9 @@ def _check_declared_version(raw: dict[str, Any], label: str, warnings: list[str]
         )
         raise AdapterError(
             f"{label} predates ASTRA 0.1 (it declares 'version:' instead of 'spec_version:'). "
-            "Use the Lightcone upgrade skill to migrate the project to ASTRA 0.1.0."
+            "Migrate to ASTRA 0.1.0 by changing 'version:' to 'spec_version: \"0.1.0\"', "
+            "converting inputs/outputs to maps, and moving universes/*.yaml into 'universes:' "
+            "(or use the Lightcone upgrade skill where installed)."
         )
     version = raw.get("spec_version")
     if version is None:

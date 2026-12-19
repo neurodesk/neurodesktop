@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -60,16 +61,19 @@ def _json_safe(value: Any) -> Any:
 
 def _confine_run_directory(root: Path, run_path: Path) -> None:
     """Reject symlinks inside a confined run directory that escape *root* or *run_path*."""
-    if not run_path.is_dir():
+    root_str = os.path.realpath(root)
+    dir_str = os.path.realpath(run_path)
+    if not (dir_str == root_str or dir_str.startswith(root_str + os.sep)):
+        raise ValueError("run directory escapes the workspace")
+    if not os.path.isdir(dir_str):
         return
-    resolved_root = root.resolve()
-    resolved_dir = run_path.resolve()
     for name in _RUN_CANDIDATES:
-        candidate = resolved_dir / name
-        if candidate.is_symlink() or candidate.exists():
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(resolved_root) or not resolved.is_relative_to(
-                resolved_dir
+        candidate = os.path.join(dir_str, name)
+        if os.path.lexists(candidate):
+            resolved = os.path.realpath(candidate)
+            if not (
+                resolved.startswith(root_str + os.sep)
+                and resolved.startswith(dir_str + os.sep)
             ):
                 raise ValueError(f"run evidence escapes the workspace: {name}")
 
@@ -97,11 +101,11 @@ def resolve_confined(root: Path, raw: str) -> Path:
     candidate = Path(raw)
     if candidate.is_absolute() or ".." in candidate.parts:
         raise ValueError(f"path escapes the workspace: {raw}")
-    root = root.resolve()
-    resolved = (root / candidate).resolve()
-    if not resolved.is_relative_to(root):
+    root_str = os.path.realpath(root)
+    resolved_str = os.path.realpath(os.path.normpath(os.path.join(root_str, raw)))
+    if not (resolved_str == root_str or resolved_str.startswith(root_str + os.sep)):
         raise ValueError(f"path escapes the workspace: {raw}")
-    return resolved
+    return Path(resolved_str)
 
 
 def validate_universe_id(raw: str) -> str:
