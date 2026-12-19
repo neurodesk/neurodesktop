@@ -11,8 +11,8 @@ license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = [
     "anywidget==0.11.0",
-    "astra-spec==0.0.14",
-    "astra-tools==0.2.18",
+    "astra-spec==0.1.0",
+    "astra-tools==0.3.0",
     "jupyter-server>=2.0",
     "PyYAML>=6.0",
 ]

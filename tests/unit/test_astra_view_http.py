@@ -14,7 +14,7 @@ from testlib import repo_path
 
 
 pytest.importorskip("jupyter_server", reason="jupyter-server is not installed; see docs/testing.md")
-pytest.importorskip("astra.validation", reason="astra-tools/astra-spec are not installed; see docs/testing.md")
+pytest.importorskip("astra.api", reason="astra-tools/astra-spec 0.1 are not installed; see docs/testing.md")
 
 TOKEN = "astra-http-test-token"
 
@@ -25,6 +25,22 @@ def viewer_http(request, tmp_path_factory):
     root = temporary / "workspace"
     root.mkdir()
     shutil.copytree(repo_path("tests/fixtures/astra-bet"), root / "bet")
+    subprocess.run(["git", "init", "-q"], cwd=root / "bet", check=True)
+    subprocess.run(["git", "add", "-A"], cwd=root / "bet", check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "bet fixture",
+        ],
+        cwd=root / "bet",
+        check=True,
+    )
     outside = temporary / "outside"
     shutil.copytree(root / "bet", outside)
     (root / "escape").symlink_to(outside, target_is_directory=True)
@@ -93,7 +109,7 @@ def test_graph_and_assets_deny_missing_or_wrong_tokens(viewer_http, credential, 
 
 
 def test_valid_token_serves_the_selected_universe_graph(viewer_http):
-    query = urlencode({"spec": "bet/astra.yaml", "universe": "bet/universes/bet-f-0-3.yaml"})
+    query = urlencode({"spec": "bet/astra.yaml", "universe_id": "bet_f_0_3"})
     response = viewer_http.get(
         "neurodesk-astra-view/graph?" + query,
         headers={"Authorization": f"token {TOKEN}"},
@@ -101,7 +117,8 @@ def test_valid_token_serves_the_selected_universe_graph(viewer_http):
     assert response.status_code == 200
     graph = response.json()
     assert graph["errors"] == []
-    assert graph["meta"]["universe_id"] == "bet-f-0-3"
+    assert graph["meta"]["universe_id"] == "bet_f_0_3"
+    assert [u["id"] for u in graph["meta"]["universes"]] == ["bet_f_0_5", "bet_f_0_3"]
     assert graph["trust"]["level"] == "spec-only"
     assert {edge["label"] for edge in graph["edges"] if edge["kind"] == "parameterizes"} == {"f_0_3"}
     assert any(node["id"] == "finding:root/boundary_is_inspectable" for node in graph["nodes"])
@@ -122,7 +139,7 @@ def test_valid_token_serves_viewer_assets(viewer_http, asset, content_type, mark
     assert marker in response.text
 
 
-@pytest.mark.parametrize("parameter", ["spec", "universe", "run"])
+@pytest.mark.parametrize("parameter", ["spec", "universe", "universe_id", "run"])
 @pytest.mark.parametrize("path", ["../outside/astra.yaml", "escape/astra.yaml", "/etc/passwd"])
 def test_authenticated_api_rejects_paths_outside_the_workspace(viewer_http, parameter, path):
     query = {"spec": "bet/astra.yaml", parameter: path}

@@ -599,6 +599,7 @@ def _generic_overlay(
 
 
 def _directory_run_file(directory: Path) -> Path:
+    directory = directory.resolve(strict=True)
     candidates = (
         directory / "run-manifest.json",
         directory / "manifest.json",
@@ -607,17 +608,166 @@ def _directory_run_file(directory: Path) -> Path:
     )
     existing = [path for path in candidates if path.is_file()]
     if len(existing) == 1:
+        chosen = existing[0].resolve(strict=True)
+        if not chosen.is_relative_to(directory):
+            raise RunManifestError(
+                f"run evidence escapes the run directory: {existing[0].name}"
+            )
         return existing[0]
     if len(existing) > 1:
         raise RunManifestError(f"run directory is ambiguous: {directory}")
     raise RunManifestError(f"run directory contains no supported evidence: {directory}")
 
 
+def _astra_v01_overlay(
+    astra_status: dict[str, Any] | None, *, project_root: str | Path
+) -> dict[str, Any] | None:
+    """Build a verified overlay from native ASTRA 0.1 provenance records.
+
+    Returns ``None`` when no result has a recorded run, letting the graph stay
+    ``spec-only`` (or fall back to an explicit legacy ``run=`` manifest).
+    """
+    if not isinstance(astra_status, dict):
+        return None
+    results = astra_status.get("results")
+    if not isinstance(results, dict):
+        return None
+    if not any(
+        isinstance(entry, dict) and entry.get("record") is not None
+        for entry in results.values()
+    ):
+        return None
+
+    root = Path(project_root).resolve(strict=True)
+    records: dict[str, dict[str, Any]] = {}
+    for output_entity_id, entry in results.items():
+        if not isinstance(entry, dict):
+            continue
+        record = entry.get("record")
+        state = entry.get("state")
+        if record is None:
+            records[output_entity_id] = {
+                "output_id": output_entity_id,
+                "status": "not_run",
+                "executed": False,
+                "artifact_path": None,
+            }
+            continue
+
+        expected_digest = _digest(record.get("content_hash"))
+        expected_size = int(record["size"])
+        bytes_state = entry.get("bytes_state")
+        kept_by = entry.get("kept_by")
+        file_rel = entry.get("file_path")
+
+        status_value = {"unchanged": "ok", "stale": "stale", "missing": "not_run"}.get(
+            str(state), "unknown"
+        )
+        artifact_path = None
+        artifact_relative = None
+        size = expected_size
+        log_parts = list(entry.get("why") or [])
+        if entry.get("stale_inputs"):
+            log_parts.append(
+                "stale inputs: " + ", ".join(str(x) for x in entry["stale_inputs"])
+            )
+
+        if file_rel:
+            candidate = root / Path(str(file_rel))
+            if candidate.is_symlink() and not candidate.resolve().is_relative_to(root):
+                raise RunManifestError(
+                    f"ASTRA output escapes the ASTRA project root: {file_rel}"
+                )
+            if bytes_state == "present":
+                # astra.api.status() already hashed the bytes to classify `present`;
+                # enforce confinement and an O(1) size check without re-hashing
+                # potentially multi-GB neuroimaging outputs on every graph load.
+                resolved = _confined_artifact(
+                    candidate, root, f"ASTRA output {output_entity_id}"
+                )
+                try:
+                    actual_size = resolved.stat().st_size
+                except OSError:
+                    actual_size = -1
+                if actual_size != expected_size:
+                    status_value = "stale"
+                    log_parts.append(
+                        "recorded output changed on disk since status check"
+                    )
+                else:
+                    artifact_path = str(resolved)
+                    artifact_relative = str(resolved.relative_to(root))
+                    size = actual_size
+            elif bytes_state == "absent" and kept_by:
+                # Unfetched stand-in (git-annex / Git LFS): retain executed status without preview.
+                log_parts.append(f"unfetched ({kept_by})")
+            elif bytes_state == "absent":
+                # Neither present nor held by an annex/LFS stand-in: locally modified
+                # (bytes hash no longer matches the record) or deleted. Surface as
+                # stale with no preview rather than failing the entire graph.
+                status_value = "stale"
+                if candidate.exists():
+                    log_parts.append(
+                        "recorded output was modified on disk (hash differs from record)"
+                    )
+                else:
+                    log_parts.append("recorded output bytes are absent on disk")
+
+        runner_id = record.get("runner_id")
+        runner_ver = record.get("runner_version")
+        runner_label = (
+            f"{runner_id} {runner_ver}" if runner_id and runner_ver else runner_id
+        )
+        records[output_entity_id] = {
+            "output_id": output_entity_id,
+            "status": status_value,
+            "executed": True,
+            "artifact_path": artifact_path,
+            "artifact_relative": artifact_relative,
+            "preview_root": str(root),
+            "sha256": expected_digest,
+            "size": size,
+            "started_at": record.get("started"),
+            "ended_at": record.get("finished"),
+            "command": entry.get("command"),
+            "source_commit": record.get("commit"),
+            "container": record.get("environment_iri"),
+            "log_excerpt": "; ".join(log_parts) if log_parts else None,
+            "hermeticity": {
+                "runner": runner_label,
+                "unfetched": bool(bytes_state == "absent" and kept_by),
+                "kept_by": kept_by,
+            },
+        }
+
+    trust = spec_only_trust()
+    if any(item.get("executed") for item in records.values()):
+        trust.update(
+            level="executed-unverified",
+            label=_trust_label("executed-unverified"),
+            message="ASTRA provenance records attest execution in git history; independent output verification is not recorded.",
+        )
+    return {
+        "present": True,
+        "source": "astra-0.1",
+        "records": records,
+        "run_node_ids": sorted(records),
+        "trust": trust,
+    }
+
+
+def load_astra_status(
+    astra_status: dict[str, Any] | None, *, project_root: str | Path
+) -> dict[str, Any] | None:
+    """Public wrapper around native ASTRA 0.1 status overlay construction."""
+    return _astra_v01_overlay(astra_status, project_root=project_root)
+
+
 def load_run(
     run_path: str | Path,
     *,
     project_root: str | Path,
-    universe_id: str,
+    universe_id: str | None,
 ) -> dict[str, Any]:
     """Load one supported run-evidence surface into a normalized overlay."""
 
@@ -636,17 +786,30 @@ def load_run(
     if not isinstance(data, dict):
         raise RunManifestError("run evidence must be a JSON object")
     root = Path(project_root).resolve(strict=True)
+    # Reject raw Lightcone 0.6 `lc status --json` snapshots as standalone evidence:
+    # ASTRA 0.1 reads provenance records directly from `.astra/records/`.
+    if (
+        isinstance(data.get("results"), list)
+        and "environment" in data
+        and any(isinstance(row, dict) and "astra" in row for row in data["results"])
+    ):
+        raise RunManifestError(
+            "saved lc status --json snapshots are not standalone execution evidence; "
+            "the viewer reads ASTRA 0.1 records directly from .astra/records/"
+        )
     if "counts" in data and "outputs" in data and "mode" in data:
-        return _v05_overlay(_status_v05(data, root), universe_id)
+        return _v05_overlay(_status_v05(data, root), universe_id or "")
     if isinstance(data.get("@graph"), list) and any(
         isinstance(item, dict) and "ControlAction" in _types(item)
         for item in data["@graph"]
     ):
-        return _v05_overlay(_crate_v05(data, root), universe_id)
+        return _v05_overlay(_crate_v05(data, root), universe_id or "")
     if data.get("lc_version") == "0.5.0" and "data_version" in data:
         record = _canonical_record(resolved, root)
-        return _v05_overlay([record] if record else [], universe_id)
-    return _generic_overlay(resolved, data, project_root=root, universe_id=universe_id)
+        return _v05_overlay([record] if record else [], universe_id or "")
+    return _generic_overlay(
+        resolved, data, project_root=root, universe_id=universe_id or ""
+    )
 
 
 def spec_only_trust() -> dict[str, Any]:
@@ -654,6 +817,18 @@ def spec_only_trust() -> dict[str, Any]:
         "level": "spec-only",
         "label": _trust_label("spec-only"),
         "message": "Shows declared intent. Nothing here was executed.",
+        "dismissible": True,
+        "output_integrity": "not-run",
+        "declared_containers": [],
+        "runtime": None,
+    }
+
+
+def standalone_draft_trust() -> dict[str, Any]:
+    return {
+        "level": "spec-only",
+        "label": "Standalone draft (not in a repository)",
+        "message": "Standalone draft outside a git repository. Initialize git to validate tracking and execution records.",
         "dismissible": True,
         "output_integrity": "not-run",
         "declared_containers": [],

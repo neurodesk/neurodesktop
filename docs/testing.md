@@ -980,42 +980,50 @@ Installation and shipped page-configuration checks remain in the image tier.
 
 ### ASTRA CLIs, Lightcone skills, and hooks
 
-The image tier is the one that matters here: it drives the real hook scripts
-end to end (so a missing `jq` fails loudly), asserts that exactly one `astra`
-answers on `PATH`, checks that the pinned marketplace commit teaches the
-schema version the installed `astra validate` speaks, and restores a throwaway
-home to prove all four reproduction skills reach OpenCode. It also drives the
-OpenCode adapter directly and checks that session, read, and edit hook context
+The image tier is the one that matters here: it drives the real patched hook
+scripts end to end offline (using `/opt/conda/bin/astra`, never `uvx`), asserts
+that exactly one `astra` answers on `PATH` and `git-annex` resolves to apt's
+`/usr/bin/git-annex`, checks that the pinned `lightcone` plugin matches the
+installed ASTRA 0.1.0 (`astra-tools==0.3.0`) and Lightcone 0.6.0 versions,
+restores a throwaway home to prove all four `lightcone` skills (`astra`,
+`lightcone`, `upgrade`, `feedback`) reach OpenCode, and migrates a pre-0.1.0
+home seeded with `reproduction@lightcone-research`. It also drives the OpenCode
+adapter directly and checks that session-start and save-validation hook context
 is returned to the model-facing system prompt or tool output.
 
-### Lightcone 0.5 native execution
+### Lightcone 0.6 native execution
 
 Run `pytest tests/unit/test_lightcone_modules.py tests/unit/test_lightcone_evidence.py
  tests/unit/test_astra_view_graph.py` from the checkout. The evidence fixture
-contains real local-worker 0.5 status, manifests, and RO-Crate. Lifecycle unit
-cases double the native CLI and prove ownership and failure propagation, not
-live Slurm compatibility. Viewer cases prevent canonical root evidence from
-attaching to a child output with the same name. Generated module rerun commands
-execute in an isolated test interpreter and refuse missing or changed engines
-before invoking the worker.
+retains real local-worker 0.5 manifests and RO-Crate for legacy viewer
+compatibility alongside native ASTRA 0.1 `.astra/records/` tests. Lifecycle
+unit cases double the native CLI and prove ownership and failure propagation,
+not live Slurm compatibility. Viewer cases prevent canonical root evidence from
+attaching to a child output with the same name and ensure locally edited
+outputs surface as stale rather than failing the graph. Generated module rerun
+commands execute in an isolated test interpreter and refuse missing or changed
+engines before invoking the worker.
 
 In the built image, run `pytest /opt/tests/test_astra_lc_run_image.py` with Slurm
-enabled. This executes a real native allocation, a Python probe, materialization,
-a no-op, freshness checks, a recipe rebuild, viewer ingestion, and cleanup.
+enabled. This executes a real native allocation, a Python probe, materialization
+(`OUTPUT#UNIVERSE` / `OUTPUT`), a no-op, freshness checks (`lc status --json`
+`results[].state`), a recipe rebuild, native `.astra/records/` viewer
+ingestion, and cleanup.
 The allocation uses a copy of the installed catalog whose fixed two-CPU, 8-GiB
 shape is reduced to the `neurodesktop` partition's CPUs and memory when either is
 smaller, so memory-limited containers and Docker Desktop VMs still run it. It
 skips when that memory is below the recipe's 1 GiB or Slurm is not in local mode.
-`test_lc05_installed_native_contract` keeps checking the installed shape itself.
+`test_lc06_installed_native_contract` keeps checking the installed shape itself.
 It also verifies private per-user connection storage without changing home
 permissions and retains rejection of writable connection-path ancestors.
 In the privileged science profile, also set
 `NEURODESKTOP_TEST_LIGHTCONE_SCIENCE=1`. That test requires pinned FSL through
 CVMFS and nested Apptainer on a real Lightcone worker, compares every output
-voxel, and checks the manifest's module pins and `fs: open` attestation.
+voxel, and checks the ASTRA 0.1 `.astra/records/` record (content hash, runner,
+environment IRI, and commit) alongside the project's `[tool.neurodesk.lightcone]`
+module profile.
 It then executes the generated record with `datalad rerun`, compares every voxel
-again, and requires a new execution timestamp with the same environment identity
-and module attestation.
+again, and requires a new execution timestamp with the same environment identity.
 The image runtime driver's `acceptance` mode sets this flag, so the amd64
 PR image job runs the science gate after mounting CVMFS.
 Repeat the installed tests on native arm64. Missing live services leave these

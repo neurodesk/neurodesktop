@@ -182,12 +182,12 @@ function loadViewerModule(
 async function fetchGraph(
   settings: ServerConnection.ISettings,
   spec: string,
-  universe: string | null,
+  universeId: string | null,
   run: string | null
 ): Promise<Record<string, unknown>> {
   const query: Record<string, string> = { spec };
-  if (universe) {
-    query.universe = universe;
+  if (universeId !== null) {
+    query.universe_id = universeId;
   }
   if (run) {
     query.run = run;
@@ -224,6 +224,7 @@ class AstraDocumentContent extends Widget {
     label.textContent = 'Universe';
     this._universeSelect = document.createElement('select');
     this._universeSelect.addEventListener('change', () => {
+      this._selectedUniverse = this._universeSelect.value;
       void this._reload();
     });
     label.appendChild(this._universeSelect);
@@ -254,7 +255,6 @@ class AstraDocumentContent extends Widget {
       if (this.isDisposed) {
         return;
       }
-      await this._populateUniverses();
       await this._reload();
       // The viewer shares its context with the text editor: a save from
       // "Open With > Editor" re-renders the graph here.
@@ -283,9 +283,8 @@ class AstraDocumentContent extends Widget {
     void this._reload();
   }
 
-  /** Re-read the directory: new universes, and any run evidence since. */
+  /** Re-read the spec, its in-file universes, and any run evidence. */
   private async _refresh(): Promise<void> {
-    await this._populateUniverses();
     await this._reload();
   }
 
@@ -324,59 +323,65 @@ class AstraDocumentContent extends Widget {
   }
 
   /**
-   * Offer the spec's sibling `universes/*.yaml` files, defaulting to the
-   * first one: a bare spec renders every decision unresolved, which is the
-   * less useful first look at an analysis that ships universes.
+   * Populate the universe picker from `graph.meta.universes` (in-file ASTRA 0.1
+   * universes returned by the server on the first request, avoiding a second
+   * round trip). Preserves the user's selection across refreshes and saves.
    */
-  private async _populateUniverses(): Promise<void> {
-    // A refresh must not throw the user back to the default universe, so a
-    // selection that still exists survives the rebuild. On the first pass
-    // there are no options yet and the default below applies.
-    const previous =
-      this._universeSelect.options.length > 0
-        ? this._universeSelect.value
-        : null;
-    const directory = PathExt.join(
-      PathExt.dirname(this._context.path),
-      'universes'
-    );
-    let names: string[] = [];
-    try {
-      const listing = await this._contents.get(directory, { content: true });
-      names = (listing.content as Contents.IModel[])
-        .filter(
-          entry =>
-            entry.type === 'file' &&
-            (entry.name.endsWith('.yaml') || entry.name.endsWith('.yml'))
-        )
-        .map(entry => entry.name)
-        .sort();
-    } catch {
-      // No universes directory; the spec renders on its own.
-    }
-    if (this.isDisposed) {
+  private _syncUniverses(graph: Record<string, unknown>): void {
+    const meta =
+      graph.meta && typeof graph.meta === 'object'
+        ? (graph.meta as Record<string, unknown>)
+        : {};
+    // An invalid save returns `{valid: false}` with no universe list. Preserve
+    // the dropdown and selection so fixing the typo restores the same universe.
+    if (meta.valid === false || !Array.isArray(meta.universes)) {
       return;
     }
+    const rawUniverses = meta.universes;
+    const universes: Array<{ id: string; label: string }> = [];
+    for (const entry of rawUniverses) {
+      if (entry && typeof entry === 'object') {
+        const record = entry as Record<string, unknown>;
+        if (typeof record.id === 'string' && record.id) {
+          universes.push({
+            id: record.id,
+            label:
+              typeof record.label === 'string' && record.label
+                ? record.label
+                : record.id
+          });
+        }
+      }
+    }
+    const previous = this._selectedUniverse;
     this._universeSelect.replaceChildren();
     const specOnly = document.createElement('option');
     specOnly.value = '';
     specOnly.textContent = '(spec only)';
     this._universeSelect.appendChild(specOnly);
-    for (const name of names) {
+    for (const item of universes) {
       const option = document.createElement('option');
-      option.value = PathExt.join(directory, name);
-      option.textContent = name;
+      option.value = item.id;
+      option.textContent = item.label;
       this._universeSelect.appendChild(option);
     }
-    const restored =
-      previous !== null &&
+    const hasOption = (value: string): boolean =>
       Array.from(this._universeSelect.options).some(
-        option => option.value === previous
+        option => option.value === value
       );
-    if (restored) {
-      this._universeSelect.value = previous as string;
-    } else if (names.length > 0) {
-      this._universeSelect.selectedIndex = 1;
+    if (previous !== null && hasOption(previous)) {
+      this._universeSelect.value = previous;
+    } else if (
+      typeof meta.universe_id === 'string' &&
+      hasOption(meta.universe_id)
+    ) {
+      this._universeSelect.value = meta.universe_id;
+      this._selectedUniverse = meta.universe_id;
+    } else {
+      this._universeSelect.value = '';
+      if (previous !== null) {
+        this._selectedUniverse = '';
+      }
     }
   }
 
@@ -394,16 +399,12 @@ class AstraDocumentContent extends Widget {
       }
       const [viewer, graph] = await Promise.all([
         loadViewerModule(settings),
-        fetchGraph(
-          settings,
-          this._context.path,
-          this._universeSelect.value || null,
-          run
-        )
+        fetchGraph(settings, this._context.path, this._selectedUniverse, run)
       ]);
       if (this.isDisposed || sequence !== this._reloadSequence) {
         return;
       }
+      this._syncUniverses(graph);
       this._disposeRender();
       this._host.replaceChildren();
       this._model = new RenderModel({
@@ -439,6 +440,7 @@ class AstraDocumentContent extends Widget {
   private _context: DocumentRegistry.Context;
   private _contents: Contents.IManager;
   private _universeSelect: HTMLSelectElement;
+  private _selectedUniverse: string | null = null;
   private _host: HTMLElement;
   private _model: RenderModel | null = null;
   private _cleanup: (() => void) | null = null;

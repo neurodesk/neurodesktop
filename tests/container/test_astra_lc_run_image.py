@@ -78,26 +78,24 @@ def project(tmp_path, recipe, *, modules=False, fmt="txt"):
     command(root, "git", "config", "user.name", "Neurodesk image acceptance")
     command(root, "git", "config", "user.email", "image-test@example.invalid")
     command(root, LC, "init", ".", "--json")
-    path = root / "pyproject.toml"
-    path.write_text(
-        path.read_text().replace("[project]", '[project]\nlicense = "MIT"')
-        + (
-            '\n[tool.neurodesk.lightcone]\nexecution = "modules"\nmodules = ["fsl/6.0.7.22"]\n'
-            if modules
-            else ""
+    if modules:
+        path = root / "pyproject.toml"
+        path.write_text(
+            path.read_text()
+            + '\n[tool.neurodesk.lightcone]\nexecution = "modules"\nmodules = ["fsl/6.0.7.22"]\n'
         )
-    )
     (root / "astra.yaml").write_text(
-        'version: "0.0.14"\nname: "Image execution"\ninputs: []\noutputs:\n'
-        f"  - id: answer\n    type: data\n    format: {fmt}\n    recipe:\n"
+        'spec_version: "0.1.0"\nlabel: "Image execution"\noutputs:\n'
+        f"  answer:\n    type: data\n    format: {fmt}\n    recipe:\n"
         f'      command: {json.dumps(recipe)}\n      resources: {{cpus: 1, memory: "1Gi"}}\n'
     )
     commit(root)
     return root
 
 
-def test_lc05_installed_native_contract():
-    assert command(Path.cwd(), LC, "--version").strip() == "lc, version 0.5.0"
+def test_lc06_installed_native_contract():
+    assert command(Path.cwd(), LC, "--version").strip() == "lc, version 0.6.0"
+    assert command(Path.cwd(), "command", "-v", "git-annex").strip() == "/usr/bin/git-annex"
     assert Path("/usr/local/bin/neurodesk-lc-materialize").is_file()
     assert not Path("/opt/neurodesktop/astra_lc_run.sbatch").exists()
     command(
@@ -115,7 +113,7 @@ def test_lc05_installed_native_contract():
     )
 
 
-def test_lc05_connections_are_private_without_changing_home():
+def test_lc06_connections_are_private_without_changing_home():
     before = Path.home().stat().st_mode
     command(
         Path.cwd(),
@@ -179,28 +177,25 @@ def test_native_slurm_materializes_and_rebuilds(tmp_path):
         command(
             root, LC, "run", cluster, "--", "python", "-c", "print('ready')", env=env
         )
-        command(root, LC, "materialize", cluster, "baseline/answer", env=env)
-        assert (root / "results/baseline/answer.txt").read_text() == "42"
-        manifest = root / "results/baseline/.answer.manifest.json"
-        before = manifest.read_bytes()
-        assert "modules" not in json.loads(before)["hermeticity"]
-        command(root, LC, "materialize", cluster, "baseline/answer", env=env)
-        assert manifest.read_bytes() == before
-        command(root, LC, "materialize", "--check", "baseline/answer", env=env)
-        graph = build_graph(
-            root / "astra.yaml",
-            root / "universes/baseline.yaml",
-            root / "ro-crate-metadata.json",
-        )
+        command(root, LC, "materialize", cluster, "answer", env=env)
+        assert (root / "results/answer.txt").read_text() == "42"
+        record = root / ".astra/records/answer.txt.json"
+        before = record.read_bytes()
+        assert json.loads(before)["generated_by"]["runner"]["version"] == "0.6.0"
+        command(root, LC, "materialize", cluster, "answer", env=env)
+        assert record.read_bytes() == before
+        command(root, LC, "materialize", "--check", "answer", env=env)
+        graph = build_graph(root / "astra.yaml")
         assert not graph["errors"]
+        assert graph["meta"]["run_source"] == "astra-0.1"
         assert graph["trust"]["level"] == "executed-unverified"
         spec = root / "astra.yaml"
         spec.write_text(spec.read_text().replace("42", "43"))
         commit(root)
         status = json.loads(command(root, LC, "status", "--json", env=env))
-        assert status["outputs"][0]["status"] == "stale"
-        command(root, LC, "materialize", cluster, "baseline/answer", env=env)
-        assert (root / "results/baseline/answer.txt").read_text() == "43"
+        assert status["results"][0]["state"] == "stale"
+        command(root, LC, "materialize", cluster, "answer", env=env)
+        assert (root / "results/answer.txt").read_text() == "43"
     finally:
         command(root, LC, "compute", "down", cluster, "--json", env=env)
         wait_ended(root, cluster, env)
@@ -217,12 +212,12 @@ def test_fsl_module_materializes_through_real_worker(tmp_path):
 
     command(Path.cwd(), "scontrol", "ping")
     assert Path("/cvmfs/neurodesk.ardc.edu.au/neurodesk-modules").is_dir()
-    root = project(tmp_path, "bash src/double.sh {output}", modules=True, fmt="nii.gz")
+    root = project(tmp_path, "bash src/double.sh {inputs.image} {output}", modules=True, fmt="nii.gz")
     (root / "src").mkdir()
     (root / "src/double.sh").write_text(
         "#!/bin/bash\nset -euo pipefail\n"
         'case "$(command -v fslmaths)" in /cvmfs/*) ;; *) exit 1 ;; esac\n'
-        'fslmaths data/input.nii.gz -mul 2 "$1"\n'
+        'fslmaths "$1" -mul 2 "$2"\n'
     )
     data = np.arange(1, 61, dtype=np.float32).reshape(3, 4, 5)
     nib.save(nib.Nifti1Image(data, np.eye(4)), root / "data/input.nii.gz")
@@ -230,8 +225,8 @@ def test_fsl_module_materializes_through_real_worker(tmp_path):
     spec.write_text(
         spec.read_text()
         .replace(
-            "inputs: []",
-            "inputs:\n  - id: image\n    type: data\n    source: data/input.nii.gz",
+            'label: "Image execution"\n',
+            'label: "Image execution"\ninputs:\n  image:\n    path: data/input.nii.gz\n',
         )
         .replace(
             "    type: data\n    format:",
@@ -241,7 +236,7 @@ def test_fsl_module_materializes_through_real_worker(tmp_path):
     commit(root)
     env = {**os.environ, "LC_COMPUTE_CONFIG": CATALOG}
     transcript = command(
-        root, "neurodesk-lc-materialize", "baseline/answer", env=env, timeout=900
+        root, "neurodesk-lc-materialize", "answer", env=env, timeout=900
     )
     events = [
         json.loads(line) for line in transcript.splitlines() if line.startswith("{")
@@ -249,18 +244,14 @@ def test_fsl_module_materializes_through_real_worker(tmp_path):
     assert events[-1]["termination_requested"] is True
     assert events[0]["id"] == events[-1]["id"]
     wait_ended(root, events[-1]["id"], env)
-    output = root / "results/baseline/answer.nii.gz"
+    output = root / "results/answer.nii.gz"
     np.testing.assert_array_equal(nib.load(output).get_fdata(), data * 2)
-    manifest = json.loads((root / "results/baseline/.answer.manifest.json").read_text())
-    assert manifest["hermeticity"]["fs"] == "open"
-    assert manifest["hermeticity"]["mechanism"] == "none"
-    assert manifest["hermeticity"]["modules"] == ["fsl/6.0.7.22"]
-    graph = build_graph(
-        root / "astra.yaml",
-        root / "universes/baseline.yaml",
-        root / "ro-crate-metadata.json",
-    )
+    record_path = root / ".astra/records/answer.nii.gz.json"
+    record = json.loads(record_path.read_text())
+    assert record["generated_by"]["runner"]["version"] == "0.6.0"
+    graph = build_graph(root / "astra.yaml")
     assert not graph["errors"]
+    assert graph["meta"]["run_source"] == "astra-0.1"
     assert graph["trust"]["level"] == "executed-unverified"
     assert not (root / "status.json").exists()
     run_commit = command(
@@ -268,9 +259,7 @@ def test_fsl_module_materializes_through_real_worker(tmp_path):
     ).strip()
     assert run_commit
     command(root, "datalad", "rerun", run_commit, env=env, timeout=900)
-    rerun = json.loads((root / "results/baseline/.answer.manifest.json").read_text())
+    rerun = json.loads(record_path.read_text())
     np.testing.assert_array_equal(nib.load(output).get_fdata(), data * 2)
-    assert rerun["started_at"] != manifest["started_at"]
-    assert rerun["env_version"] == manifest["env_version"]
-    assert rerun["hermeticity"]["modules"] == ["fsl/6.0.7.22"]
-    assert rerun["hermeticity"]["fs"] == "open"
+    assert rerun["generated_by"]["started"] != record["generated_by"]["started"]
+    assert rerun["generated_by"]["environment"] == record["generated_by"]["environment"]

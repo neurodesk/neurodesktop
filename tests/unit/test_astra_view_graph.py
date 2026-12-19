@@ -1,15 +1,14 @@
-"""Released-schema and graph contracts for the Neurodesktop ASTRA viewer.
+"""Released-schema and graph contracts for the Neurodesktop ASTRA 0.1 viewer.
 
-These tests run the *released* ASTRA validators, so they need `astra-tools` and
-`astra-spec` installed. That is a heavier dependency than the rest of the unit
-tier carries, so the module skips rather than fails when they are absent; CI
-installs them (see ``.github/workflows/unit-tests.yml``) and the image always
-has them.
+These tests run the *released* ASTRA 0.1 validators and resolver (`astra.api`),
+so they need `astra-tools==0.3.0` and `astra-spec==0.1.0` installed. CI installs
+them from `extensions/astra-viewer/pyproject.toml` and the image always has them.
 """
 
 import hashlib
 import json
 import shutil
+import subprocess
 import sys
 
 import pytest
@@ -18,8 +17,8 @@ from testlib import repo_path
 
 
 pytest.importorskip(
-    "astra.validation",
-    reason="astra-tools/astra-spec are not installed; see docs/testing.md",
+    "astra.api",
+    reason="astra-tools/astra-spec 0.1 are not installed; see docs/testing.md",
 )
 
 sys.path.insert(0, str(repo_path("extensions/astra-viewer")))
@@ -33,26 +32,49 @@ from neurodesk_astra_view.projection import project_graph  # noqa: E402
 
 
 FIXTURES = repo_path("tests/fixtures/astra-viewer")
-# The shipped worked example doubles as the richest spec fixture: one spec,
-# one place to edit, and the image test asserts the installed copy of it.
 BET = repo_path("tests/fixtures/astra-bet")
+
+
+def _git_copy(src, dst):
+    shutil.copytree(src, dst)
+    subprocess.run(["git", "init", "-q"], cwd=dst, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=dst, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        cwd=dst,
+        check=True,
+    )
+    return dst
+
+
+@pytest.fixture(scope="module")
+def bet_repo(tmp_path_factory):
+    return _git_copy(BET, tmp_path_factory.mktemp("bet") / "project")
 
 
 def _node(graph, identifier):
     return next(node for node in graph["nodes"] if node["id"] == identifier)
 
 
-def test_bet_graph_selects_exactly_one_universe_and_keeps_evidence_distinct():
-    baseline = build_graph(
-        BET / "astra.yaml", BET / "universes/bet-f-0-5.yaml"
-    )
-    alternative = build_graph(
-        BET / "astra.yaml", BET / "universes/bet-f-0-3.yaml"
-    )
+def test_bet_graph_selects_exactly_one_universe_and_keeps_evidence_distinct(bet_repo):
+    baseline = build_graph(bet_repo / "astra.yaml", "bet_f_0_5")
+    alternative = build_graph(bet_repo / "astra.yaml", "bet_f_0_3")
 
     assert baseline["errors"] == []
+    assert baseline["warnings"] == []
     assert baseline["trust"]["level"] == "spec-only"
-    assert baseline["meta"]["universe_id"] == "bet-f-0-5"
+    assert baseline["trust"]["label"] == "Not executed"
+    assert baseline["meta"]["universe_id"] == "bet_f_0_5"
+    assert [u["id"] for u in baseline["meta"]["universes"]] == ["bet_f_0_5", "bet_f_0_3"]
     assert {
         edge["label"]
         for edge in baseline["edges"]
@@ -72,41 +94,35 @@ def test_bet_graph_selects_exactly_one_universe_and_keeps_evidence_distinct():
     assert finding["description"].startswith("Each universe materializes")
 
 
-def test_wrong_declared_version_warns_but_still_renders(tmp_path):
-    """Match `astra validate`: warn and validate against the installed release.
+def test_default_call_selects_first_universe_and_empty_string_gives_spec_only(bet_repo):
+    default_graph = build_graph(bet_repo / "astra.yaml")
+    assert default_graph["errors"] == []
+    assert default_graph["meta"]["universe_id"] == "bet_f_0_5"
 
-    Agent-scaffolded specs routinely copy a stale version string from example
-    docs; refusing to render such a spec surfaced nothing the validators would
-    not catch anyway. The drift stays visible as a warning banner.
-    """
-    project = tmp_path / "project"
-    shutil.copytree(BET, project)
-    spec = project / "astra.yaml"
-    spec.write_text(spec.read_text().replace('version: "0.0.14"', 'version: "9.9.9"'))
-
-    graph = build_graph(spec)
-
-    assert graph["meta"]["valid"] is True
-    assert graph["errors"] == []
-    assert len(graph["nodes"]) > 0
-    assert len(graph["warnings"]) == 1
-    assert "'9.9.9'" in graph["warnings"][0]
-    assert "0.0.14" in graph["warnings"][0]
+    spec_only = build_graph(bet_repo / "astra.yaml", "")
+    assert spec_only["errors"] == []
+    assert spec_only["meta"]["universe_id"] is None
+    decision = _node(spec_only, "decision:root/bet_fractional_threshold")
+    assert decision["selected"] is None
 
 
-def test_matching_version_renders_without_warnings():
-    graph = build_graph(BET / "astra.yaml", BET / "universes/bet-f-0-5.yaml")
+def test_legacy_pre_01_spec_surfaces_clear_upgrade_guidance(tmp_path):
+    project = tmp_path / "legacy"
+    project.mkdir()
+    (project / "astra.yaml").write_text('version: "0.0.14"\nname: old\ninputs: []\noutputs: []\n')
 
-    assert graph["errors"] == []
-    assert graph["warnings"] == []
+    graph = build_graph(project / "astra.yaml")
+
+    assert graph["meta"] == {"valid": False}
+    assert "upgrade skill" in graph["errors"][0]
+    assert any("0.0.14" in w for w in graph["warnings"])
 
 
 def test_version_drift_survives_into_an_invalid_graph(tmp_path):
-    """When the installed schema rejects the spec, the drift explains why."""
     project = tmp_path / "project"
     project.mkdir()
     (project / "astra.yaml").write_text(
-        'version: "9.9.9"\nname: broken\noutputs: "not a list"\n'
+        'spec_version: "9.9.9"\nlabel: broken\n'
     )
 
     graph = build_graph(project / "astra.yaml")
@@ -116,180 +132,57 @@ def test_version_drift_survives_into_an_invalid_graph(tmp_path):
     assert any("'9.9.9'" in warning for warning in graph["warnings"])
 
 
+def test_standalone_draft_outside_git_renders_with_draft_badge_and_warning(tmp_path):
+    draft_dir = tmp_path / "draft"
+    shutil.copytree(BET, draft_dir)
+    # Not a git repo: must use isolated shadow and label as standalone draft.
+    graph = build_graph(draft_dir / "astra.yaml", "bet_f_0_5")
+
+    assert graph["errors"] == []
+    assert graph["meta"]["shadowed"] is True
+    assert graph["trust"]["level"] == "spec-only"
+    assert "Standalone draft" in graph["trust"]["label"]
+    assert any("standalone draft" in w.lower() for w in graph["warnings"])
+
+
+def test_draft_filename_maps_diagnostics_back_to_real_filename(tmp_path):
+    draft = tmp_path / "experiment.astra.yaml"
+    draft.write_text('spec_version: "0.1.0"\nlabel: bad\nnonsense: true\n')
+
+    graph = build_graph(draft)
+
+    assert graph["meta"] == {"valid": False}
+    assert "experiment.astra.yaml" in graph["errors"][0]
+    assert "nonsense" in graph["errors"][0]
+
+
 def test_unknown_trust_level_has_a_safe_label():
     assert _trust_label("future-level") == "Unknown trust level: future-level"
 
 
 def test_trust_labels_name_the_run_state_not_a_selection():
-    """The badge sits under a universe picker, so it must not read as one.
-
-    Its old `spec-only` label, "Selected analysis", parsed as a restatement of
-    the universe the reader had just chosen rather than as the claim it makes:
-    that nothing was executed.
-    """
     assert _trust_label("spec-only") == "Not executed"
     assert spec_only_trust()["label"] == "Not executed"
     for level in ("executed-unverified", "executed-verified", "provenance-mismatch"):
         assert "analysis" not in _trust_label(level).lower()
 
 
-def test_a_retired_narrative_is_read_as_a_description_not_rejected(tmp_path):
-    """A spec written before astra-spec RFC-0002 still draws.
-
-    RFC-0002 retired `narrative` and `authors` in favour of one `description`.
-    A spec that predates it is not wrong about its own analysis, only spelled
-    against a schema that moved; refusing to draw it tells the reader nothing
-    they can act on, and the viewer is often where they find out at all.
-    """
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "astra.yaml").write_text(
-        'version: "0.0.14"\nname: drifted\nauthors: [someone]\n'
-        "narrative:\n"
-        "  summary: |\n    What this analysis is.\n"
-        "  methods: |\n    How it was done.\n"
-        "inputs: []\noutputs: []\n"
-    )
-
-    graph = build_graph(project / "astra.yaml")
-
-    assert graph["errors"] == []
-    assert graph["meta"]["valid"] is True
-    root = _node(graph, "analysis:root")
-    # The write-up is the part the reader most wants on screen, so it is
-    # folded into `description` rather than discarded with the field name.
-    assert "What this analysis is." in root["description"]
-    assert "How it was done." in root["description"]
-
-    warnings = " ".join(graph["warnings"])
-    assert "narrative" in warnings and "description" in warnings
-    assert "authors" in warnings
-
-
-def test_a_retired_field_in_an_inline_sub_analysis_is_adopted_too(tmp_path):
-    """An inline child is validated as part of its parent.
-
-    By the time the recursion reaches that child, the parent would already
-    have been rejected — so the child's retired spelling has to be adopted
-    from the parent's pass, not the child's.
-    """
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "astra.yaml").write_text(
-        'version: "0.0.14"\nname: parent\ninputs: []\noutputs: []\n'
-        "analyses:\n"
-        "  child:\n"
-        "    name: Child\n"
-        "    narrative:\n      summary: |\n        Child prose.\n"
-        "    inputs:\n      - id: child_input\n        type: data\n"
-        "    outputs:\n      - id: child_result\n        type: metric\n"
-        "        inputs: [child_input]\n"
-    )
-
-    graph = build_graph(project / "astra.yaml")
-
-    assert graph["errors"] == []
-    assert "Child prose." in _node(graph, "analysis:root/child")["description"]
-
-
-def test_option_insights_naming_an_ancestor_insight_still_resolve(tmp_path):
-    """astra-tools scoped `Option.insights` to the declaring analysis.
-
-    A bare reference in an older spec meant "search upwards", so it is read as
-    a `../` reference rather than failing the whole graph. One that resolves
-    locally is left alone, so the two readings only differ where the old spec
-    had no other possible target.
-    """
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "astra.yaml").write_text(
-        'version: "0.0.14"\nname: parent\ninputs: []\noutputs: []\n'
-        "prior_insights:\n"
-        "  upstairs:\n"
-        '    label: "Known upstairs"\n'
-        '    claim: "An insight declared on the root."\n'
-        '    created_at: "2026-07-30T00:00:00Z"\n'
-        "    evidence:\n      - id: a_paper\n"
-        '        doi: "10.1000/example"\n'
-        "analyses:\n"
-        "  child:\n"
-        "    name: Child\n"
-        "    inputs:\n      - id: child_input\n        type: data\n"
-        "    outputs:\n      - id: child_result\n        type: metric\n"
-        "        inputs: [child_input]\n        decisions: [pick]\n"
-        "    decisions:\n"
-        "      pick:\n"
-        '        label: "Pick"\n'
-        "        default: a\n"
-        "        options:\n"
-        "          a:\n"
-        '            label: "A"\n'
-        "            insights: [upstairs]\n"
-        "          b:\n"
-        '            label: "B"\n'
-    )
-
-    graph = build_graph(project / "astra.yaml")
-
-    assert graph["errors"] == []
-    # The reference survives as a real edge, not just a silenced error.
-    justifies = {
-        (edge["source"], edge["target"])
-        for edge in graph["edges"]
-        if edge["kind"] == "justifies"
-    }
-    assert ("insight:root/upstairs", "decision:root/child/pick") in justifies
-    assert "option insight reference" in " ".join(graph["warnings"])
-
-
-def test_a_genuine_schema_error_is_still_an_error(tmp_path):
-    """Adoption covers retired spellings, not authoring mistakes.
-
-    A stray key deep inside a decision is far likelier to be a typo than
-    schema drift, and silently discarding content there would hide it.
-    """
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "astra.yaml").write_text(
-        'version: "0.0.14"\nname: broken\ninputs: []\noutputs: []\n'
-        "decisions:\n"
-        "  pick:\n"
-        '    label: "Pick"\n'
-        "    default: a\n"
-        "    nonsense: true\n"
-        "    options:\n      a:\n        label: \"A\"\n"
-    )
-
-    graph = build_graph(project / "astra.yaml")
-
-    assert graph["meta"] == {"valid": False}
-    assert "nonsense" in graph["errors"][0]
-
-
-def test_the_header_can_name_the_analysis_rather_than_only_its_universe():
-    graph = build_graph(BET / "astra.yaml", BET / "universes/bet-f-0-5.yaml")
+def test_the_header_can_name_the_analysis_rather_than_only_its_universe(bet_repo):
+    graph = build_graph(bet_repo / "astra.yaml", "bet_f_0_5")
 
     assert graph["meta"]["analysis_name"] == "BET threshold sensitivity"
-    assert graph["meta"]["universe_id"] == "bet-f-0-5"
+    assert graph["meta"]["universe_id"] == "bet_f_0_5"
 
 
 # ---------------------------------------------------------------------------
 # Layered layout
 
 
-def test_every_edge_points_strictly_down_a_rank():
-    """The layering defect the viewer shipped with, stated as a contract.
-
-    Cytoscape's `breadthfirst` layers by hop count from the nearest root, so a
-    producer one hop from an input landed on the same row as a consumer one
-    hop from a decision — and the graph drew its dataflow arrows pointing
-    backwards along that row.
-    """
-    graph = build_graph(BET / "astra.yaml", BET / "universes/bet-f-0-5.yaml")
+def test_every_edge_points_strictly_down_a_rank(bet_repo):
+    graph = build_graph(bet_repo / "astra.yaml", "bet_f_0_5")
     rank = {node["id"]: node["rank"] for node in graph["nodes"]}
 
     for node in graph["nodes"]:
-        # Compound containers are sized by their children, never placed.
         if node["kind"] == "analysis":
             assert node["rank"] is None and node["order"] is None
         else:
@@ -302,13 +195,8 @@ def test_every_edge_points_strictly_down_a_rank():
         assert source < target, f"{edge['kind']} {edge['source']} -> {edge['target']}"
 
 
-def test_a_source_sits_directly_above_what_it_feeds():
-    """Longest paths alone strand every source on the top row.
-
-    The citation backing a late finding would then sit rows above the outputs
-    beside it, trailing an edge across the whole graph.
-    """
-    graph = build_graph(BET / "astra.yaml", BET / "universes/bet-f-0-5.yaml")
+def test_a_source_sits_directly_above_what_it_feeds(bet_repo):
+    graph = build_graph(bet_repo / "astra.yaml", "bet_f_0_5")
     rank = {node["id"]: node["rank"] for node in graph["nodes"]}
 
     spans = [
@@ -316,10 +204,8 @@ def test_a_source_sits_directly_above_what_it_feeds():
     ]
     assert spans and max(spans) == 1
 
-    # The artifact evidence for the finding belongs beside the outputs, not
-    # on the top row with the citation that informed the decision.
     artifact_evidence = rank[
-        "evidence:root/findings/boundary_is_inspectable/boundary_overlay_artifact"
+        "evidence:root/findings/boundary_is_inspectable/0"
     ]
     assert artifact_evidence == rank["output:root/boundary_qc"]
 
@@ -336,27 +222,17 @@ def _laid_out(nodes, edges):
 
 
 def test_a_rank_is_ordered_to_reduce_crossings_not_left_in_declaration_order():
-    """Sibling order is what made a decision cross its own edges.
-
-    Declaration order puts `o1` before `o2` while their producers arrive in
-    the opposite order; a barycenter pass swaps them so the two edges run
-    parallel instead of crossing.
-    """
     placed = _laid_out(
         ["d1", "d2", "o1", "o2"], [("d1", "o2"), ("d2", "o1")]
     )
 
     assert placed["d1"][0] == placed["d2"][0] == 0
     assert placed["o1"][0] == placed["o2"][0] == 1
-    # Whatever absolute order the sweep settles on, each edge must join nodes
-    # at the same offset within their rank.
     assert placed["d1"][1] == placed["o2"][1]
     assert placed["d2"][1] == placed["o1"][1]
 
 
 def test_a_cycle_is_ranked_rather_than_hung_on():
-    """The released validators reject cycles; the renderer must not hang if
-    one ever reaches it, because a wedged canvas reports nothing at all."""
     placed = _laid_out(["a", "b", "c"], [("a", "b"), ("b", "c"), ("c", "a")])
 
     assert set(placed) == {"a", "b", "c"}
@@ -365,18 +241,14 @@ def test_a_cycle_is_ranked_rather_than_hung_on():
 
 # ---------------------------------------------------------------------------
 # Presentation projection
-#
-# The drawn graph is derived from the semantic one: stages, grouped inputs and
-# outputs, one expandable decision cluster per stage, evidence folded into the
-# claim it backs, and a synthetic result node. See projection.py.
 
 
 def _view(projection, identifier):
     return next(node for node in projection["nodes"] if node["id"] == identifier)
 
 
-def test_projection_draws_stages_clusters_and_a_result():
-    graph = build_graph(BET / "astra.yaml", BET / "universes/bet-f-0-5.yaml")
+def test_projection_draws_stages_clusters_and_a_result(bet_repo):
+    graph = build_graph(bet_repo / "astra.yaml", "bet_f_0_5")
     projection = graph["projection"]
     kinds = {node["kind"] for node in projection["nodes"]}
     edge_kinds = {edge["kind"] for edge in projection["edges"]}
@@ -386,8 +258,6 @@ def test_projection_draws_stages_clusters_and_a_result():
     assert {"flow", "produces", "configures", "informs", "supports",
             "concludes"} <= edge_kinds
 
-    # The stage stands in for the analysis: its inputs flow into it and it
-    # produces its outputs, so cross products collapse into paths.
     assert any(
         edge["kind"] == "flow" and edge["target"] == "view:stage:root"
         for edge in projection["edges"]
@@ -397,8 +267,6 @@ def test_projection_draws_stages_clusters_and_a_result():
         for edge in projection["edges"]
     )
 
-    # The cluster is collapsed by default; its member carries the selected
-    # value so the collapsed picture still answers "what was chosen".
     cluster = _view(projection, "view:decisions:analysis:root")
     assert cluster["label"] == "1 decision"
     member = _view(projection, cluster["members"][0])
@@ -413,8 +281,8 @@ def test_projection_draws_stages_clusters_and_a_result():
     )
 
 
-def test_projection_folds_evidence_into_the_claim_it_backs():
-    graph = build_graph(BET / "astra.yaml", BET / "universes/bet-f-0-5.yaml")
+def test_projection_folds_evidence_into_the_claim_it_backs(bet_repo):
+    graph = build_graph(bet_repo / "astra.yaml", "bet_f_0_5")
     projection = graph["projection"]
 
     assert not any(node["kind"] == "evidence" for node in projection["nodes"])
@@ -427,10 +295,8 @@ def test_projection_folds_evidence_into_the_claim_it_backs():
     assert "evidence: 10.1002/hbm.10062" in insight["meta"]
 
 
-def test_projection_primary_edges_point_down_their_view_ranks():
-    """The projection ships one rank/order pair per view, both from
-    layout.py, so each mode's picture keeps arrows pointing forward."""
-    graph = build_graph(BET / "astra.yaml", BET / "universes/bet-f-0-5.yaml")
+def test_projection_primary_edges_point_down_their_view_ranks(bet_repo):
+    graph = build_graph(bet_repo / "astra.yaml", "bet_f_0_5")
     projection = graph["projection"]
     rank = {node["id"]: node.get("rank") for node in projection["nodes"]}
     evidence = {
@@ -447,8 +313,6 @@ def test_projection_primary_edges_point_down_their_view_ranks():
         ):
             assert evidence[edge["source"]] < evidence[edge["target"]], edge
 
-    # Decision clusters are placed beside their stage by the renderer, never
-    # ranked into the dataflow rows.
     cluster = _view(projection, "view:decisions:analysis:root")
     assert cluster["rank"] is None and cluster["target"] == "view:stage:root"
 
@@ -499,14 +363,12 @@ def _synthetic_project(inputs, outputs):
                     "target": identifier,
                 }
             )
-    projection = project_graph(
+    return project_graph(
         nodes, edges, {"analysis_name": "Pipeline", "universe_id": "baseline"}
     )
-    return projection
 
 
 def test_projection_groups_crowded_outputs_by_recipe_family():
-    """A complex workflow's fan of same-recipe outputs draws as one node."""
     projection = _synthetic_project(
         ["catalog"],
         [(f"xi_lrg{index}", "python src/compute_xi.py {output}") for index in range(6)],
@@ -521,7 +383,6 @@ def test_projection_groups_crowded_outputs_by_recipe_family():
         edge["kind"] == "produces" and edge["target"] == groups[0]["id"]
         for edge in projection["edges"]
     )
-    # With no findings, the terminal outputs conclude in the result.
     assert any(
         edge["kind"] == "concludes" and edge["source"] == groups[0]["id"]
         for edge in projection["edges"]
@@ -538,7 +399,6 @@ def test_projection_groups_crowded_inputs_by_family():
     assert len(groups) == 1
     assert len(groups[0]["members"]) == 10
     assert groups[0]["label"].endswith("×10")
-    # The whole family flows into the stage once, not ten times.
     flows = [
         edge
         for edge in projection["edges"]
@@ -548,7 +408,6 @@ def test_projection_groups_crowded_inputs_by_family():
 
 
 def test_projection_folds_alias_inputs_into_their_canonical_source():
-    """A record a child scope re-exports draws once, not once per scope."""
     nodes = [
         {"id": "analysis:root", "kind": "analysis", "parent": None,
          "label": "Pipeline", "description": None, "status": "unknown"},
@@ -578,7 +437,6 @@ def test_projection_folds_alias_inputs_into_their_canonical_source():
 
     inputs = [node for node in projection["nodes"] if node["kind"] == "input"]
     assert [node["id"] for node in inputs] == ["view:input:root/catalog"]
-    # The canonical input flows into the consuming stage directly.
     assert any(
         edge["kind"] == "flow"
         and edge["source"] == "view:input:root/catalog"
@@ -587,10 +445,8 @@ def test_projection_folds_alias_inputs_into_their_canonical_source():
     )
 
 
-def test_a_small_analysis_is_not_grouped():
-    """Grouping exists for crowded pictures; the worked example keeps every
-    output distinct."""
-    graph = build_graph(BET / "astra.yaml", BET / "universes/bet-f-0-5.yaml")
+def test_a_small_analysis_is_not_grouped(bet_repo):
+    graph = build_graph(bet_repo / "astra.yaml", "bet_f_0_5")
     projection = graph["projection"]
 
     assert not any(
@@ -600,9 +456,9 @@ def test_a_small_analysis_is_not_grouped():
     assert sum(node["kind"] == "output" for node in projection["nodes"]) == 4
 
 
-def test_external_analysis_and_child_universe_are_resolved_with_qualified_ids():
-    project = FIXTURES / "external"
-    adapted = adapt_project(project / "astra.yaml", "universes/child-a.yaml")
+def test_external_analysis_and_subanalysis_focus_resolve_with_qualified_ids(tmp_path):
+    project = _git_copy(FIXTURES / "external", tmp_path / "external")
+    adapted = adapt_project(project / "astra.yaml", "child_a")
 
     child = next(
         output for output in adapted["outputs"] if output["local_id"] == "child_result"
@@ -613,33 +469,41 @@ def test_external_analysis_and_child_universe_are_resolved_with_qualified_ids():
     )
     assert decision["selected"] == "a"
 
+    # Opening the sub-analysis file directly resolves from the repo top and records analysis_key.
+    focused = build_graph(project / "child/astra.yaml", "child_a")
+    assert focused["errors"] == []
+    assert focused["meta"]["analysis_key"] == "child"
+    assert focused["meta"]["shadowed"] is False
+
 
 def test_external_analysis_escape_is_rejected_before_loading(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
-    (outside / "astra.yaml").write_text("not: valid\n")
+    (outside / "astra.yaml").write_text('spec_version: "0.1.0"\nlabel: outside\n')
     project = tmp_path / "project"
     project.mkdir()
     (project / "astra.yaml").write_text(
-        'version: "0.0.14"\nname: escape\ninputs: []\noutputs: []\n'
+        'spec_version: "0.1.0"\nlabel: escape\n'
         "analyses:\n  child:\n    path: ../outside\n"
     )
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    subprocess.run(["git", "add", "."], cwd=project, check=True)
 
-    with pytest.raises(AdapterError, match="escapes the ASTRA project root"):
+    with pytest.raises(AdapterError):
         adapt_project(project / "astra.yaml")
 
 
 def test_gap_rules_g1_through_g6_are_stable_and_g5_is_run_only(tmp_path):
-    project = tmp_path / "project"
-    shutil.copytree(FIXTURES / "gaps", project)
+    project = _git_copy(FIXTURES / "gaps", tmp_path / "gaps")
     spec = project / "astra.yaml"
-    universe = project / "universes/only-a.yaml"
 
-    spec_only = build_graph(spec, universe)
+    spec_only = build_graph(spec, "only_a")
     spec_gap_ids = {gap["id"] for gap in spec_only["gaps"]}
     assert {"G1", "G3", "G4", "G6"} <= spec_gap_ids
     assert "G5" not in spec_gap_ids
-    disconnected = build_graph(FIXTURES / "g2/astra.yaml")
+
+    g2_repo = _git_copy(FIXTURES / "g2", tmp_path / "g2")
+    disconnected = build_graph(g2_repo / "astra.yaml")
     assert "G2" in {gap["id"] for gap in disconnected["gaps"]}
 
     artifact = project / "processed.bin"
@@ -659,25 +523,22 @@ def test_gap_rules_g1_through_g6_are_stable_and_g5_is_run_only(tmp_path):
             }
         )
     )
-    executed = build_graph(spec, universe, manifest)
+    executed = build_graph(spec, "only_a", manifest)
     executed_gap_ids = {gap["id"] for gap in executed["gaps"]}
     assert {"G5", "G7"} <= executed_gap_ids
     assert executed["trust"]["level"] == "executed-verified"
-    # A run record without units must leave the node's units untouched rather
-    # than overwrite them with None; one that declares units must apply them.
     assert _node(executed, "output:root/processed")["units"] is None
     with_units = json.loads(manifest.read_text())
     with_units["outputs"][0]["units"] = "mm^3"
     manifest.write_text(json.dumps(with_units))
-    executed_with_units = build_graph(spec, universe, manifest)
+    executed_with_units = build_graph(spec, "only_a", manifest)
     assert _node(executed_with_units, "output:root/processed")["units"] == "mm^3"
 
 
 def test_explicit_runtime_none_with_declared_container_is_red_and_non_dismissible(
     tmp_path,
 ):
-    project = tmp_path / "project"
-    shutil.copytree(BET, project)
+    project = _git_copy(BET, tmp_path / "project")
     output = project / "brain.nii.gz"
     output.write_bytes(b"brain")
     manifest = project / "run-manifest.json"
@@ -697,9 +558,7 @@ def test_explicit_runtime_none_with_declared_container_is_red_and_non_dismissibl
         )
     )
 
-    graph = build_graph(
-        project / "astra.yaml", project / "universes/bet-f-0-5.yaml", manifest
-    )
+    graph = build_graph(project / "astra.yaml", "bet_f_0_5", manifest)
 
     assert graph["trust"]["level"] == "provenance-mismatch"
     assert graph["trust"]["dismissible"] is False
@@ -707,51 +566,32 @@ def test_explicit_runtime_none_with_declared_container_is_red_and_non_dismissibl
 
 
 def _bet_run(project, manifest_body):
-    """Write a run manifest next to a copy of the worked example."""
     manifest = project / "run-manifest.json"
     manifest.write_text(json.dumps(manifest_body))
     return manifest
 
 
 def test_execution_without_passing_verification_stays_amber(tmp_path):
-    """The third trust level: evidence of a run, no verification to trust.
-
-    Promoting an unverified run to `executed-verified` is the failure this
-    guards; a manifest that simply omits verification must stay amber.
-    """
-    project = tmp_path / "project"
-    shutil.copytree(BET, project)
+    project = _git_copy(BET, tmp_path / "project")
     (project / "brain.nii.gz").write_bytes(b"brain")
     manifest = _bet_run(
         project,
         {
             "execution": {"runtime": "apptainer"},
-            "outputs": [
-                {"output_id": "bet_brain", "artifact": "brain.nii.gz"}
-            ],
+            "outputs": [{"output_id": "bet_brain", "artifact": "brain.nii.gz"}],
         },
     )
 
-    graph = build_graph(
-        project / "astra.yaml", project / "universes/bet-f-0-5.yaml", manifest
-    )
+    graph = build_graph(project / "astra.yaml", "bet_f_0_5", manifest)
 
     assert graph["errors"] == []
     assert graph["trust"]["level"] == "executed-unverified"
     assert graph["trust"]["output_integrity"] == "not-run"
-    # Amber is dismissible; only a provenance mismatch is not.
     assert graph["trust"]["dismissible"] is True
 
 
 def test_a_stale_recorded_hash_or_size_fails_closed(tmp_path):
-    """A recorded digest that no longer matches the artifact is not rendered.
-
-    The manifest is the only claim that a byte on disk is the byte that was
-    produced. Rendering it anyway would attach real provenance to an artifact
-    nobody verified, so the graph reports the error instead of the run.
-    """
-    project = tmp_path / "project"
-    shutil.copytree(BET, project)
+    project = _git_copy(BET, tmp_path / "project")
     (project / "brain.nii.gz").write_bytes(b"brain")
 
     stale_hash = _bet_run(
@@ -767,9 +607,7 @@ def test_a_stale_recorded_hash_or_size_fails_closed(tmp_path):
             ],
         },
     )
-    graph = build_graph(
-        project / "astra.yaml", project / "universes/bet-f-0-5.yaml", stale_hash
-    )
+    graph = build_graph(project / "astra.yaml", "bet_f_0_5", stale_hash)
     assert graph["meta"] == {"valid": False}
     assert "stale hash" in graph["errors"][0]
 
@@ -786,32 +624,24 @@ def test_a_stale_recorded_hash_or_size_fails_closed(tmp_path):
             ],
         },
     )
-    graph = build_graph(
-        project / "astra.yaml", project / "universes/bet-f-0-5.yaml", stale_size
-    )
+    graph = build_graph(project / "astra.yaml", "bet_f_0_5", stale_size)
     assert graph["meta"] == {"valid": False}
     assert "stale size" in graph["errors"][0]
 
 
 def test_a_run_artifact_outside_the_project_is_rejected(tmp_path):
-    """A manifest must not be able to name a path it does not own."""
-    project = tmp_path / "project"
-    shutil.copytree(BET, project)
+    project = _git_copy(BET, tmp_path / "project")
     outside = tmp_path / "secret.txt"
     outside.write_text("secret")
     manifest = _bet_run(
         project,
         {
             "verification": {"status": "passed"},
-            "outputs": [
-                {"output_id": "bet_brain", "artifact": "../secret.txt"}
-            ],
+            "outputs": [{"output_id": "bet_brain", "artifact": "../secret.txt"}],
         },
     )
 
-    graph = build_graph(
-        project / "astra.yaml", project / "universes/bet-f-0-5.yaml", manifest
-    )
+    graph = build_graph(project / "astra.yaml", "bet_f_0_5", manifest)
 
     assert graph["meta"] == {"valid": False}
     assert "escapes" in graph["errors"][0]
@@ -840,3 +670,65 @@ def test_previews_are_confined_and_cover_metric_table_report_and_figure(tmp_path
     outside.write_text("secret")
     with pytest.raises(PreviewError, match="escapes"):
         preview_artifact(outside, project, "report")
+
+
+def test_edited_astra_01_output_surfaces_as_stale_without_failing_graph(tmp_path):
+    """Locally modified bytes on disk (`bytes_state='absent'`, `kept_by=None`) mark the node stale instead of breaking the whole graph."""
+    from astra import api
+
+    project = tmp_path / "recorded"
+    project.mkdir()
+    (project / "astra.yaml").write_text(
+        'spec_version: "0.1.0"\n'
+        'label: "Recorded"\n'
+        "outputs:\n"
+        "  answer:\n"
+        '    label: "Answer"\n'
+        "    type: data\n"
+        "    format: txt\n"
+        "    recipe:\n"
+        '      command: "echo 42 > {output}"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=project, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=project, check=True)
+    subprocess.run(["git", "add", "astra.yaml"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=project, check=True)
+
+    resolved = api.resolve(project, offline=True)
+    res = resolved.results[0]
+    out_file = project / res.places[0].file_path
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    original = b"42\n"
+    out_file.write_bytes(original)
+    api.write_records(
+        project,
+        res,
+        f"sha256:{hashlib.sha256(original).hexdigest()}",
+        len(original),
+        api.Generation(
+            commit=resolved.head,
+            environment=api.Environment(iri="urn:test:env"),
+            runner=api.Runner(id="lightcone-cli", version="0.6.0"),
+            inputs=(),
+            started="2026-12-19T00:00:00.000Z",
+            finished="2026-12-19T00:00:01.000Z",
+        ),
+    )
+
+    clean = build_graph(project / "astra.yaml")
+    assert clean["errors"] == []
+    assert clean["trust"]["level"] == "executed-unverified"
+    answer_node = next(n for n in clean["nodes"] if n["id"] == "output:root/answer")
+    assert answer_node["status"] == "ok"
+    assert any(n["kind"] == "artifact" for n in clean["nodes"])
+
+    # Locally edit the output file: astra.api.status reports bytes absent (hash mismatch).
+    out_file.write_bytes(b"edited locally\n")
+    edited = build_graph(project / "astra.yaml")
+    assert edited["errors"] == [], edited["errors"]
+    edited_node = next(n for n in edited["nodes"] if n["id"] == "output:root/answer")
+    assert edited_node["status"] == "stale"
+    assert not any(n["kind"] == "artifact" for n in edited["nodes"])
+    assert "modified" in ((edited_node.get("run") or {}).get("log_excerpt") or "")

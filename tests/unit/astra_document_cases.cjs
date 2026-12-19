@@ -91,9 +91,14 @@ deps("esbuild").buildSync({
 const framework = require(path.join(scratch, "framework.cjs"));
 const graph = JSON.parse(fs.readFileSync(process.argv[4], "utf8"));
 let files = [],
-  universes = ["b.yaml", "a.yml"],
+  universes = [
+    { id: "alpha", label: "Alpha" },
+    { id: "beta", label: "Beta" },
+  ],
   failDirectory = false,
+  invalidGraph = false,
   assetFailures = 0,
+  saveSeq = 0,
   held = [];
 let deferGraphs = false,
   requests = [];
@@ -106,15 +111,13 @@ const contents = {
   driveName: () => "",
   get: async (p) => {
     contentsReads.push(p);
-    if (p.endsWith("/universes"))
-      return { content: universes.map((name) => ({ name, type: "file" })) };
     if (p.endsWith("astra.yaml"))
       return {
         name: "astra.yaml",
         path: p,
         type: "file",
         format: "text",
-        content: "name: fixture",
+        content: 'spec_version: "0.1.0"\nlabel: fixture\n',
         writable: false,
         last_modified: "2026-10-03T00:00:00Z",
       };
@@ -128,7 +131,7 @@ const contents = {
     type: "file",
     format: "text",
     writable: false,
-    last_modified: "2026-10-03T00:00:01Z",
+    last_modified: new Date(Date.UTC(2026, 9, 3, 0, 0, ++saveSeq)).toISOString(),
   }),
   listCheckpoints: async () => [],
 };
@@ -145,9 +148,29 @@ const connection = {
     }
     if (url.endsWith("/asset/css")) return { ok: true, text: async () => "" };
     const query = new URL(url, "https://notebook.test").searchParams;
-    const payload = structuredClone(graph);
-    payload.meta.analysis_name =
-      query.get("run") || query.get("universe") || "spec only";
+    const payload = invalidGraph
+      ? {
+          meta: { valid: false },
+          errors: ["syntax error"],
+          warnings: [],
+          nodes: [],
+          edges: [],
+          projection: { nodes: [], edges: [] },
+        }
+      : structuredClone(graph);
+    if (!invalidGraph) {
+      payload.meta.universes = structuredClone(universes);
+      const hasUid = query.has("universe_id");
+      const requestedUid = query.get("universe_id");
+      const effectiveUid = hasUid
+        ? requestedUid || null
+        : universes.length > 0
+          ? universes[0].id
+          : null;
+      payload.meta.universe_id = effectiveUid;
+      payload.meta.analysis_name =
+        query.get("run") || effectiveUid || "spec only";
+    }
     if (deferGraphs)
       return new Promise((resolve) => held.push({ resolve, payload }));
     return { ok: true, json: async () => payload };
@@ -331,7 +354,7 @@ function select(widget, value) {
     first.documentContext.dispose();
     first.registry.dispose();
     const second = await open();
-    await settle(() => title(second.widget) === "project/universes/a.yml");
+    await settle(() => title(second.widget) === "alpha");
     assert.equal(blobs.size, 0);
     second.widget.dispose();
     second.documentContext.dispose();
@@ -343,6 +366,15 @@ function select(widget, value) {
     const { widget, documentContext } = current;
     await settle(() => Boolean(title(widget)));
     if (test === "discovery") {
+      // Initial open makes a single graph request and never probes a universes/ directory.
+      assert.equal(
+        requests.filter((u) => u.includes("/graph?")).length,
+        1,
+      );
+      assert.equal(
+        contentsReads.some((p) => p.endsWith("/universes")),
+        false,
+      );
       for (const name of [
         "run-manifest.json",
         "manifest.json",
@@ -355,7 +387,7 @@ function select(widget, value) {
       }
       files = ["unrelated.json"];
       refresh(widget);
-      await settle(() => title(widget) === "project/universes/a.yml");
+      await settle(() => title(widget) === "alpha");
       assert.equal(
         new URL(
           requests.filter((u) => u.includes("/graph?")).at(-1),
@@ -374,16 +406,19 @@ function select(widget, value) {
         false,
       );
     } else if (test === "refresh") {
-      select(widget, "project/universes/b.yaml");
-      await settle(() => title(widget) === "project/universes/b.yaml");
+      select(widget, "beta");
+      await settle(() => title(widget) === "beta");
       widget.node.querySelector('[data-mode="evidence"]').click();
       files = ["status.json"];
-      universes.push("c.yaml");
+      universes.push({ id: "gamma", label: "Gamma" });
       refresh(widget);
       await settle(() => title(widget) === "project/status.json");
+      assert.equal(widget.node.querySelector("select").value, "beta");
       assert.equal(
-        widget.node.querySelector("select").value,
-        "project/universes/b.yaml",
+        Array.from(widget.node.querySelector("select").options).some(
+          (option) => option.value === "gamma",
+        ),
+        true,
       );
       assert.equal(
         widget.node
@@ -404,13 +439,29 @@ function select(widget, value) {
         () => title(widget) === (test === "ambiguity" ? "project" : "."),
       );
     } else if (test === "save") {
+      select(widget, "beta");
+      await settle(() => title(widget) === "beta");
+      // An invalid save returns `{meta: {valid: false}}` with no universes;
+      // fixing the typo must restore the previously selected universe `beta`.
+      invalidGraph = true;
+      documentContext.model.fromString("spec_version: [broken");
+      await documentContext.save();
+      await settle(() => widget.node.textContent.includes("syntax error"));
+      assert.equal(widget.node.querySelector("select").value, "beta");
+      invalidGraph = false;
       files = ["status.json"];
       documentContext.model.fromString("name: saved fixture");
       await documentContext.save();
       await settle(() => title(widget) === "project/status.json");
+      assert.equal(widget.node.querySelector("select").value, "beta");
+      const lastGraphUrl = new URL(
+        requests.filter((u) => u.includes("/graph?")).at(-1),
+        "https://notebook.test",
+      );
+      assert.equal(lastGraphUrl.searchParams.get("universe_id"), "beta");
     } else if (test === "stale") {
       deferGraphs = true;
-      select(widget, "project/universes/b.yaml");
+      select(widget, "beta");
       await settle(() => held.length === 1);
       select(widget, "");
       await settle(() => held.length === 2);

@@ -933,6 +933,18 @@
       "datasourceTemplate": "pypi"
     },
     {
+      "description": "Pinned git-annex wheel inside the isolated Lightcone tool environment.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^Dockerfile$/"
+      ],
+      "matchStrings": [
+        "ARG LIGHTCONE_GIT_ANNEX_VERSION=\\\\?\"?(?<currentValue>\\d[^\"\\\\\\s]*)\\\\?\"?"
+      ],
+      "depNameTemplate": "git-annex",
+      "datasourceTemplate": "pypi"
+    },
+    {
       "description": "Exact pip pins inside the Dockerfiles' pip/uv install lists (ARG-driven pins use ${...} and are matched above).",
       "customType": "regex",
       "managerFilePatterns": [

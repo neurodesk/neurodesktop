@@ -2,7 +2,10 @@ import { spawn } from "node:child_process"
 import { resolve } from "node:path"
 
 const DEFAULT_PLUGIN_ROOT =
-  "/opt/neurodesktop/agent-skills/plugins/reproduction"
+  "/opt/neurodesktop/agent-skills/plugins/lightcone"
+
+const SAVE_TOOLS = new Set(["write", "edit", "patch", "apply_patch"])
+const HOOK_TIMEOUT_MS = 90_000
 
 function hookRoot() {
   return process.env.NEURODESKTOP_LIGHTCONE_PLUGIN_ROOT || DEFAULT_PLUGIN_ROOT
@@ -20,7 +23,7 @@ function additionalContext(stdout) {
 
 function runHook(script, payload, cwd, timeoutMs) {
   const root = hookRoot()
-  return new Promise((resolve) => {
+  return new Promise((done) => {
     const child = spawn("bash", [`${root}/hooks/scripts/${script}`], {
       cwd,
       env: {
@@ -39,11 +42,11 @@ function runHook(script, payload, cwd, timeoutMs) {
     })
     child.on("error", () => {
       clearTimeout(timer)
-      resolve("")
+      done("")
     })
     child.on("close", (code) => {
       clearTimeout(timer)
-      resolve(code === 0 ? additionalContext(stdout) : "")
+      done(code === 0 ? additionalContext(stdout) : "")
     })
     child.stdin.end(JSON.stringify(payload))
   })
@@ -51,8 +54,13 @@ function runHook(script, payload, cwd, timeoutMs) {
 
 function toolPayload(event, directory) {
   const input = event.input && typeof event.input === "object" ? event.input : {}
-  const filePath =
-    typeof input.path === "string" ? resolve(directory, input.path) : undefined
+  const rawPath =
+    typeof input.filePath === "string"
+      ? input.filePath
+      : typeof input.path === "string"
+        ? input.path
+        : undefined
+  const filePath = rawPath ? resolve(directory, rawPath) : undefined
   return {
     cwd: directory,
     session_id: event.sessionID,
@@ -85,32 +93,28 @@ export default {
   async setup(ctx) {
     const directory = ctx.location.directory
     // OpenCode has no SessionStart context channel. The session context hook
-    // is the durable equivalent: the upstream hook runs once when the plugin
-    // loads and its result reaches every model request in this location.
-    const sessionContext = await runHook(
-      "astra-session-start.sh",
-      { cwd: directory },
-      directory,
-      15_000,
-    )
+    // is the durable equivalent: both upstream SessionStart hooks run once
+    // when the plugin loads and their results reach every model request.
+    const sessionContexts = (
+      await Promise.all([
+        runHook("astra-session-start.sh", { cwd: directory }, directory, HOOK_TIMEOUT_MS),
+        runHook("lightcone-session-start.sh", { cwd: directory }, directory, HOOK_TIMEOUT_MS),
+      ])
+    ).filter(Boolean)
 
     await ctx.session.hook("context", (event) => {
-      if (sessionContext) event.system.push({ type: "text", text: sessionContext })
+      for (const context of sessionContexts) {
+        event.system.push({ type: "text", text: context })
+      }
     })
     await ctx.tool.hook("execute.after", async (event) => {
-      const script =
-        event.tool === "read"
-          ? "activate-on-read.sh"
-          : event.tool === "write" || event.tool === "edit"
-            ? "validate-on-save.sh"
-            : undefined
-      if (!script) return
+      if (!SAVE_TOOLS.has(event.tool)) return
 
       const context = await runHook(
-        script,
+        "validate-on-save.sh",
         toolPayload(event, directory),
         directory,
-        script === "activate-on-read.sh" ? 5_000 : 30_000,
+        HOOK_TIMEOUT_MS,
       )
       appendContext(event, context)
     })

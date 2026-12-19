@@ -1,18 +1,19 @@
-# BET threshold sensitivity — worked ASTRA example
+# BET threshold sensitivity — worked ASTRA 0.1 example
 
-A minimal but complete `astra.yaml` you can copy as the starting point for your
-own analysis. Its repository source doubles as a regression fixture. It records
-one methodological decision — FSL BET's fractional
-intensity threshold — with two defensible options, and connects a prior
-insight, four outputs, and an artifact-backed finding to that decision.
+A minimal but complete ASTRA 0.1.0 `astra.yaml` you can copy as the starting
+point for your own analysis. Its repository source doubles as a regression
+fixture. It records one methodological decision — FSL BET's fractional
+intensity threshold — with two defensible options, in-file universes, a prior
+insight, four outputs, and an artifact-backed finding.
 
-Neurodesktop installs it at `/opt/neurodesktop/examples/astra-bet`. Copy it
-somewhere writable before editing:
+Neurodesktop installs it as a read-only Git repository at
+`/opt/neurodesktop/examples/astra-bet`. Copy it somewhere writable before
+editing:
 
 ```bash
 cp -r /opt/neurodesktop/examples/astra-bet ~/my-analysis
 cd ~/my-analysis
-astra validate astra.yaml
+astra validate
 ```
 
 Double-click `astra.yaml` in the JupyterLab file browser to open it in the
@@ -21,34 +22,37 @@ ASTRA viewer, or render it from a notebook:
 ```python
 from neurodesk_astra_view import AstraView
 
-AstraView("astra.yaml", universe="universes/bet-f-0-5.yaml")
+AstraView("astra.yaml", universe="bet_f_0_5")
 ```
 
 The example is specification-only: it declares what an analysis would do and
 what its decision means, and nothing in it has been executed. The viewer says
-so with a grey `spec-only` badge. Supply a Lightcone run manifest, `lc status`
-output, or Workflow Run RO-Crate as the viewer's `run` argument to overlay
-real execution evidence.
+so with a grey `Not executed` (`spec-only`) badge. After materializing results
+with Lightcone (`lc materialize`), the viewer automatically reads the ASTRA 0.1
+provenance records under `.astra/records/` and overlays execution status and
+artifact previews.
 
-Two references are deliberately left for you to supply, so the example
-validates and renders without shipping data or an FSL environment:
+Two references are deliberately placeholders so the example validates and
+renders without shipping neuroimaging data or an FSL environment:
 
-- `inputs` points at an OpenNeuro `ds000114` T1w image that is not shipped
-  here; replace it with a path to your own data.
+- `data/sub-01_ses-test_T1w.nii.gz` is a tracked placeholder for an OpenNeuro
+  `ds000114` T1w volume; replace it with your own data (or register an external
+  input with `lc register`).
 - each `recipe.command` calls `src/materialize-bet-output.sh`, a script this
   example does not ship. Write it (or replace the commands outright) before
   you execute anything; `astra validate` checks the specification, not the
   existence of the commands it names.
-- no recipe declares a software `container:` label. Add the actual software
-  version after inspecting the tool you run. That label does not select a
-  Lightcone runtime. For Lightcone module execution, commit the exact pins
-  in `[tool.neurodesk.lightcone]`; see
+- for plain `sbatch` runs with `neurodesk-astra-provenance check`, declare the
+  actual software pin in `tags:` (e.g. `tags: ["neurodesk:fsl/6.0.7.22"]`)
+  after inspecting the tool you run. For Lightcone module execution, commit the
+  exact pins in `[tool.neurodesk.lightcone]`; see
   [the native execution guide](../../../docs/architecture/astra.md).
 
-Each output has its 0.5 file `format`. Put walltime on the native allocation,
-not on a recipe. A project license enables the maintained RO-Crate. Run
-`neurodesk-lc-materialize bet-f-0-5/bet_brain` after preparing and committing
-those files. Plain `sbatch` execution remains available.
+Each output declares its ASTRA 0.1 file `format`. Put walltime on the native
+allocation, not on a recipe. Run
+`neurodesk-lc-materialize bet_brain#bet_f_0_5` after preparing and committing
+`pyproject.toml`, `uv.lock`, and `.python-version` with `lc init`. Plain
+`sbatch` execution remains available.
 
 Before running your copy, remove the illustrative `findings:` entry. It
 demonstrates the schema and is not an observation from your data. Add findings

@@ -81,11 +81,12 @@ This means `sbatch`/`srun` jobs submitted inside the container stay inside the c
 
 ### Running an ASTRA analysis with `lc`
 
-Run `neurodesk-lc-materialize baseline/OUTPUT` from a committed Lightcone 0.5
-project with an explicit `[tool.neurodesk.lightcone]` module profile. The helper
-owns native Slurm allocation, readiness, materialization, and cleanup. Do not
-submit it through `sbatch`. It consumes the project's exact module pins and
-leaves Lightcone's maintained `ro-crate-metadata.json` as execution evidence.
+Run `neurodesk-lc-materialize OUTPUT#UNIVERSE` (or `OUTPUT` for every universe)
+from a committed Lightcone 0.6 project with an explicit
+`[tool.neurodesk.lightcone]` module profile. The helper owns native Slurm
+allocation, readiness, materialization, and cleanup. Do not submit it through
+`sbatch`. It consumes the project's exact module pins and writes ASTRA 0.1
+provenance records under `.astra/records/`.
 
 The installed catalog requests two CPUs and 8 GiB in partition `neurodesktop`.
 Set `LC_COMPUTE_CONFIG` or provide `~/.lightcone/compute.yaml` for other resource

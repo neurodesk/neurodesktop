@@ -59,6 +59,7 @@ def test_profile_requires_exact_pins(modules, tmp_path, value):
 
 
 def test_profile_is_explicit_committed_and_part_of_identity(modules, tmp_path):
+    assert modules.profile(tmp_path) is None
     (tmp_path / "pyproject.toml").write_text('[project]\nname="test"')
     assert modules.profile(tmp_path) is None
     declaration(tmp_path)
@@ -118,7 +119,7 @@ def helper(tmp_path, monkeypatch, modules):
     dataset = SimpleNamespace(
         require_committer=lambda root: None, status=lambda root: []
     )
-    project = SimpleNamespace(ProjectError=ProjectError, license_of=lambda root: "MIT")
+    project = SimpleNamespace(ProjectError=ProjectError)
     full_id = "clu_owned-full-identity"
 
     def decode(value):
@@ -171,7 +172,7 @@ sys.exit(7 if operation==os.environ.get("FAIL_OPERATION") else 0)
         time="2h",
         timeout=10,
         refresh=False,
-        targets=["baseline/brain"],
+        targets=["brain#baseline"],
     )
     return helper, args, root, log, full_id, dataset
 
@@ -199,7 +200,7 @@ def test_owned_allocation_cleanup_and_failure_propagation(
     ] == operations
     assert calls[-1] == ["compute", "down", identity, "--json"]
     if not fail:
-        assert ["materialize", identity, "baseline/brain"] in calls
+        assert ["materialize", identity, "brain#baseline"] in calls
     assert not (root / "status.json").exists()
 
 
@@ -235,10 +236,13 @@ def test_unknown_launch_identity_never_releases_someone_elses_cluster(
 
 def test_install_keeps_module_patch_separate_from_removed_callback():
     dockerfile = repo_path("Dockerfile").read_text()
-    install = dockerfile.split('ARG LIGHTCONE_CLI_VERSION="0.5.0"')[1].split(
+    install = dockerfile.split('ARG LIGHTCONE_CLI_VERSION="0.6.0"')[1].split(
         "# Neurodesk's FreeBrowse"
     )[0]
-    assert "ebac3ebd1cf5e5466c38af54286590fedbe5c6ba3dede3bd204e53bb7d6c3bfd" in install
+    assert "52e70c3e16c7e7cc9602e05ca185b11bbd9afd699bc058c55a538636f26dbad7" in install
+    assert "UV_TOOL_BIN_DIR=/opt/uv/bin" in install
+    assert "ln -sf /opt/uv/bin/lc /usr/local/bin/lc" in install
+    assert 'test "$(command -v git-annex)" = "/usr/bin/git-annex"' in install
     assert "patch_modules.py" in install
     assert "snakemake" not in install
     assert "packaging==" not in install
@@ -356,7 +360,7 @@ def test_generated_rerun_requires_recorded_engine(
     python, adapter, worker = rerun_runtime
     declared = modules.ModuleProfile(("neurodesk-fixture/1.1",))
     before = declared.identity()
-    command = modules.rerun_command("baseline/answer").format()
+    command = modules.rerun_command("answer#baseline").format()
     if change in {"adapter", "worker"}:
         path = adapter if change == "adapter" else worker
         path.write_text(path.read_text() + "\n")
@@ -376,7 +380,7 @@ def test_generated_rerun_requires_recorded_engine(
     else:
         assert result.returncode == 0, result.stderr
         assert json.loads((tmp_path / "executed.json").read_text()) == [
-            "baseline/answer"
+            "answer#baseline"
         ]
 
 

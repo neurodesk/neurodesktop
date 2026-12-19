@@ -1,17 +1,19 @@
-version: "0.0.14"
-name: "External child"
+spec_version: "0.1.0"
+label: "External child"
 inputs:
-  - id: child_input
-    type: data
+  child_input:
+    path: data/child_input.txt
 decisions:
   child_choice:
     label: "Child choice"
-    default: a
     options:
       a: {label: "A"}
       b: {label: "B"}
 outputs:
-  - id: child_result
+  child_result:
     type: metric
+    format: json
     inputs: [child_input]
     decisions: [child_choice]
+    recipe:
+      command: "python run.py {inputs.child_input} {decisions.child_choice} {output}"

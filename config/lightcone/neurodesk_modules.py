@@ -67,6 +67,8 @@ sys.exit(main(sys.argv[2:]))
 
 def profile(root: Path, *, committed: bool = False) -> ModuleProfile | None:
     path = root / "pyproject.toml"
+    if not path.is_file():
+        return None
     data = tomllib.loads(path.read_text())
     tool = data.get("tool", {})
     declaration = tool.get("neurodesk", {}).get("lightcone")

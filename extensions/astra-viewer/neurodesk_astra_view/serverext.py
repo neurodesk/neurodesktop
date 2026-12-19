@@ -4,7 +4,7 @@ The JupyterLab widget factory registered by ``neurodesk-launcher`` cannot run
 :func:`neurodesk_astra_view.graph.build_graph` in the browser, so this
 extension answers two questions for it over authenticated HTTP:
 
-``GET /neurodesk-astra-view/graph?spec=<path>[&universe=<path>][&run=<path>]``
+``GET /neurodesk-astra-view/graph?spec=<path>[&universe_id=<id>][&run=<path>]``
     The complete viewer JSON model for a spec inside the Jupyter server root.
     Paths are workspace-relative; anything absolute, traversing, or resolving
     outside the server root is a 404 before any file is read. Inside the root,
@@ -20,8 +20,12 @@ extension answers two questions for it over authenticated HTTP:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 from pathlib import Path
+import re
+from typing import Any
 
 from jupyter_server.base.handlers import APIHandler, JupyterHandler
 from jupyter_server.utils import url_path_join
@@ -30,6 +34,44 @@ from tornado import web
 from .graph import build_graph
 
 _STATIC = Path(__file__).with_name("static")
+_UNIVERSE_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+_RUN_CANDIDATES = (
+    "run-manifest.json",
+    "manifest.json",
+    "status.json",
+    "ro-crate-metadata.json",
+)
+
+
+def _json_safe(value: Any) -> Any:
+    """Replace non-finite floats so responses are always strict RFC 8259 JSON."""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    return value
+
+
+def _confine_run_directory(root: Path, run_path: Path) -> None:
+    """Reject symlinks inside a confined run directory that escape *root* or *run_path*."""
+    if not run_path.is_dir():
+        return
+    resolved_root = root.resolve()
+    resolved_dir = run_path.resolve()
+    for name in _RUN_CANDIDATES:
+        candidate = resolved_dir / name
+        if candidate.is_symlink() or candidate.exists():
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(resolved_root) or not resolved.is_relative_to(
+                resolved_dir
+            ):
+                raise ValueError(f"run evidence escapes the workspace: {name}")
 
 
 def _assets() -> dict[str, tuple[str, str]]:
@@ -62,23 +104,45 @@ def resolve_confined(root: Path, raw: str) -> Path:
     return resolved
 
 
+def validate_universe_id(raw: str) -> str:
+    """Validate an ASTRA 0.1 in-file universe identifier (or empty for spec-only)."""
+    if raw == "":
+        return ""
+    if not _UNIVERSE_ID_RE.fullmatch(raw):
+        raise ValueError(f"invalid ASTRA universe_id: {raw!r}")
+    return raw
+
+
 class AstraGraphHandler(APIHandler):
     """Build the viewer JSON model for a confined spec/universe/run triple."""
 
     @web.authenticated
-    def get(self) -> None:
+    async def get(self) -> None:
         root = Path(self.settings["server_root_dir"]).expanduser()
         spec = self.get_query_argument("spec")
-        universe = self.get_query_argument("universe", default=None)
+        has_universe_id = "universe_id" in self.request.query_arguments
+        universe_id_raw = self.get_query_argument("universe_id", default=None)
+        universe_path_raw = self.get_query_argument("universe", default=None)
         run = self.get_query_argument("run", default=None)
         try:
             spec_path = resolve_confined(root, spec)
-            universe_path = resolve_confined(root, universe) if universe else None
             run_path = resolve_confined(root, run) if run else None
+            if run_path is not None:
+                _confine_run_directory(root, run_path)
+            universe: str | None = None
+            if has_universe_id:
+                universe = validate_universe_id(universe_id_raw or "")
+            elif universe_path_raw:
+                # Reject escaping legacy path arguments with 404 before build_graph.
+                resolve_confined(root, universe_path_raw)
+                universe = universe_path_raw
         except ValueError as error:
             raise web.HTTPError(404, reason=str(error)) from error
-        graph = build_graph(spec_path, universe_path, run_path)
-        self.finish(json.dumps(graph))
+        loop = asyncio.get_running_loop()
+        graph = await loop.run_in_executor(
+            None, build_graph, spec_path, universe, run_path
+        )
+        self.finish(json.dumps(_json_safe(graph), allow_nan=False))
 
 
 class AstraAssetHandler(JupyterHandler):
