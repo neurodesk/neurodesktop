@@ -18,10 +18,15 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: unit-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   unit-tests:
     name: Checkout unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout
@@ -36,6 +41,16 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
+
+      - name: Cache pip and npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.npm
+          key: unit-tests-deps-${{ runner.os }}-${{ hashFiles('.github/workflows/unit-tests.yml', 'tools/javascript-lint/package-lock.json', 'extensions/astra-viewer/pyproject.toml', 'extensions/t3-code-server/pyproject.toml') }}
+          restore-keys: |
+            unit-tests-deps-${{ runner.os }}-
 
       - name: Install test dependencies
         run: |
