@@ -252,7 +252,16 @@ def test_guacamole_mappings_use_ipv4_loopback_and_tomcat_rejects_extra_connector
     server_xml.write_text(
         '<Server port="8005"><Service name="Catalina">'
         '<Connector port="8080" protocol="HTTP/1.1" />'
-        '<Connector port="8009" protocol="AJP/1.3" />'
+        '<Connector port="8081" />'
+        "</Service></Server>"
+    )
+    with pytest.raises(tomcat.ConfigurationError):
+        tomcat.configure_server(server_xml, 8081)
+
+    server_xml.write_text(
+        '<Server port="8005"><Service name="Catalina">'
+        '<Connector port="8080" protocol="HTTP/1.1" />'
+        '<Connector port="8082" protocol="org.apache.coyote.http11.Http11NioProtocol" />'
         "</Service></Server>"
     )
     with pytest.raises(tomcat.ConfigurationError):

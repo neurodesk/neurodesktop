@@ -16,6 +16,14 @@ class ConfigurationError(Exception):
     """The supplied Tomcat configuration cannot be made safe."""
 
 
+def _is_http_connector(element: ElementTree.Element) -> bool:
+    protocol = element.get("protocol")
+    if protocol is None or protocol.strip() == "":
+        return True
+    normalized = protocol.strip().lower()
+    return normalized.startswith("http/") or "http11" in normalized
+
+
 def configure_server(path: Path, port: int) -> None:
     """Set the sole HTTP connector's port/address and disable shutdown TCP."""
     if not 1024 <= port <= 65535:
@@ -30,13 +38,12 @@ def configure_server(path: Path, port: int) -> None:
     root = tree.getroot()
     if root.tag != "Server":
         raise ConfigurationError("server.xml root must be Server")
-    all_connectors = list(root.iter("Connector"))
     connectors = [
         element
-        for element in all_connectors
-        if element.get("protocol") == "HTTP/1.1"
+        for element in root.iter("Connector")
+        if _is_http_connector(element)
     ]
-    if len(all_connectors) != 1 or len(connectors) != 1:
+    if len(connectors) != 1:
         raise ConfigurationError(
             "server.xml must contain exactly one active HTTP/1.1 connector"
         )

@@ -66,6 +66,35 @@ def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
         "CVE-2026-99306",
         "CVE-2026-99310",
     }
+    resolute_48_cves = {
+        "CVE-2026-99590",
+        "CVE-2026-99676",
+        "CVE-2026-139096",
+        "CVE-2026-139103",
+        "CVE-2026-139112",
+        "CVE-2026-139113",
+        "CVE-2026-139115",
+        "CVE-2026-139150",
+        "CVE-2026-139159",
+        "CVE-2026-139281",
+        "CVE-2026-139316",
+        "CVE-2026-139565",
+        "CVE-2026-139590",
+        "CVE-2026-139801",
+        "CVE-2026-143099",
+        "CVE-2026-143136",
+        "CVE-2026-143137",
+        "CVE-2026-143201",
+        "CVE-2026-143205",
+        "CVE-2026-143234",
+        "CVE-2026-143253",
+        "CVE-2026-143290",
+        "CVE-2026-143346",
+        "CVE-2026-143490",
+        "CVE-2026-145924",
+        "CVE-2026-146177",
+        "CVE-2026-146221",
+    }
     for finding in load_policy()["vulnerabilities"]:
         purls = finding["purls"]
         if not any(_purl_package_name(purl) == "linux-libc-dev" for purl in purls):
@@ -74,6 +103,11 @@ def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
             assert purls == [
                 "pkg:deb/ubuntu/linux-libc-dev@7.0.0-43.43",
                 "pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44",
+            ], finding["id"]
+        elif finding["id"] in resolute_48_cves:
+            assert purls == [
+                "pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44",
+                "pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48",
             ], finding["id"]
         else:
             assert purls == [
