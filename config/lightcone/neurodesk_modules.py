@@ -270,6 +270,15 @@ def _apptainer_bindpath(
         )
     add(str(root_resolved))
 
+    tmp_home = Path(ordinary.tmp_home)
+    if tmp_home.exists():
+        tmp_home_resolved = tmp_home.resolve()
+        if (
+            not tmp_home_resolved.is_relative_to(Path("/tmp"))
+            and _valid_bind_token(tmp_home_resolved)
+        ):
+            add(str(tmp_home_resolved))
+
     for raw_path in read_paths:
         path = Path(raw_path)
         try:
@@ -318,6 +327,32 @@ def _apptainer_bindpath(
     return ",".join(entries)
 
 
+def _apptainer_home(loaded: dict[str, str], tmp_home: Path) -> str:
+    """Mount the per-task home at the user's real HOME path inside Apptainer.
+
+    Tool containers built with a user home directory (for example
+    ``/home/jovyan`` mode 0750 owned by UID 1000) block traversal when the host
+    user runs with a different UID (such as ``NB_UID=1001`` or HPC UIDs) unless
+    the container's home directory is replaced by a writable mount. Mapping
+    ``tmp_home:real_home`` keeps the user's real dotfiles hidden while allowing
+    bind mounts of staged checkouts and annex objects under ``real_home``.
+    """
+    src = str(tmp_home)
+    raw_home = loaded.get("HOME", "").strip()
+    if not raw_home or not os.path.isabs(raw_home):
+        return src
+    dest = os.path.normpath(raw_home)
+    if (
+        dest in {"/", "/tmp"}
+        or dest.startswith("/tmp/")
+        or dest == src
+        or not _valid_bind_token(Path(src))
+        or not _valid_bind_token(Path(dest))
+    ):
+        return src
+    return f"{src}:{dest}"
+
+
 def policy_for(runtime, ordinary, read_paths: Sequence[Path] = ()):
     try:
         declared = profile(runtime.root, committed=True)
@@ -330,6 +365,7 @@ def policy_for(runtime, ordinary, read_paths: Sequence[Path] = ()):
 
         shutil.rmtree(ordinary.tmp_home, ignore_errors=True)
         raise
+    apptainer_home = _apptainer_home(loaded, Path(ordinary.tmp_home))
     env = {
         **loaded,
         **ordinary.env,
@@ -337,8 +373,8 @@ def policy_for(runtime, ordinary, read_paths: Sequence[Path] = ()):
         "BASH_ENV": "",
         "ENV": "",
         "NEURODESKTOP_PREVIOUS_BASH_ENV": "",
-        "APPTAINER_HOME": str(ordinary.tmp_home),
-        "SINGULARITY_HOME": str(ordinary.tmp_home),
+        "APPTAINER_HOME": apptainer_home,
+        "SINGULARITY_HOME": apptainer_home,
     }
     tmpdir = ordinary.env.get("TMPDIR")
     if tmpdir:

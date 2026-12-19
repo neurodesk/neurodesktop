@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -304,8 +305,8 @@ def test_module_policy_retains_private_home_and_gpu_mask(
     assert policy.env["HOME"] == "/private/task"
     assert policy.env["CUDA_VISIBLE_DEVICES"] == ""
     assert policy.env["BASH_ENV"] == ""
-    assert policy.env["APPTAINER_HOME"] == str(ordinary.tmp_home)
-    assert policy.env["SINGULARITY_HOME"] == str(ordinary.tmp_home)
+    assert policy.env["APPTAINER_HOME"] == f"{ordinary.tmp_home}:/user/home"
+    assert policy.env["SINGULARITY_HOME"] == f"{ordinary.tmp_home}:/user/home"
     assert policy.env["APPTAINER_BINDPATH"] == str(tmp_path.resolve())
     assert policy.env["SINGULARITY_BINDPATH"] == str(tmp_path.resolve())
     assert policy.env["TMP"] == "/private/task/tmp"
@@ -413,20 +414,53 @@ def test_module_policy_binds_staged_root_and_annex_targets_for_apptainer(
     assert policy.env["TMP"] == str(tmp_path / "lc-home/.tmp")
     assert policy.env["TEMP"] == str(tmp_path / "lc-home/.tmp")
 
-    # Fallback to SINGULARITY_BINDPATH when APPTAINER_BINDPATH is unset.
+    # Fallback to SINGULARITY_BINDPATH when APPTAINER_BINDPATH is unset, and
+    # self-bind a per-task home outside /tmp.
+    job_tmp_home = tmp_path / "scratch-lc-home"
+    job_tmp_home.mkdir()
     monkeypatch.setattr(
         modules,
         "module_environment",
         lambda *args: {
             "PATH": "/cvmfs/fsl/bin:/usr/bin",
+            "HOME": "/tmp/user-home",
             "SINGULARITY_BINDPATH": "/scratch,/tmp:/tmp:rw",
         },
     )
-    fallback = modules.policy_for(runtime, ordinary, [linked_input])
+    fallback = modules.policy_for(
+        runtime,
+        Policy(
+            {
+                "HOME": str(job_tmp_home),
+                "TMPDIR": str(job_tmp_home / ".tmp"),
+                "CUDA_VISIBLE_DEVICES": "",
+            },
+            job_tmp_home,
+        ),
+        [linked_input],
+    )
     fallback_entries = fallback.env["APPTAINER_BINDPATH"].split(",")
     assert fallback_entries[0] == "/scratch"
     assert "/tmp:/tmp:rw" not in fallback_entries
     assert fallback.env["SINGULARITY_BINDPATH"] == fallback.env["APPTAINER_BINDPATH"]
+    assert fallback.env["APPTAINER_HOME"] == str(job_tmp_home)
+    assert fallback.env["SINGULARITY_HOME"] == str(job_tmp_home)
+    if not job_tmp_home.resolve().is_relative_to(Path("/tmp")):
+        assert str(job_tmp_home.resolve()) in fallback_entries
+
+
+def test_apptainer_home_edge_cases(modules):
+    tmp_home = Path("/tmp/lc-home-123")
+    assert modules._apptainer_home({}, tmp_home) == str(tmp_home)
+    assert modules._apptainer_home({"HOME": "relative/home"}, tmp_home) == str(tmp_home)
+    assert modules._apptainer_home({"HOME": "/bad:home"}, tmp_home) == str(tmp_home)
+    assert modules._apptainer_home({"HOME": str(tmp_home)}, tmp_home) == str(tmp_home)
+    assert modules._apptainer_home({"HOME": "/tmp"}, tmp_home) == str(tmp_home)
+    assert modules._apptainer_home({"HOME": "/tmp/sub"}, tmp_home) == str(tmp_home)
+    assert (
+        modules._apptainer_home({"HOME": "/user/home/"}, tmp_home)
+        == f"{tmp_home}:/user/home"
+    )
 
 
 def test_module_policy_collapses_many_annexed_inputs_and_rejects_unbindable_paths(

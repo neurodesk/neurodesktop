@@ -233,6 +233,7 @@ def test_fsl_module_materializes_through_real_worker(tmp_path, location):
         (root / "src").mkdir()
         (root / "src/double.sh").write_text(
             "#!/bin/bash\nset -euo pipefail\n"
+            'test -d "$TMPDIR" && mktemp >/dev/null && test -d "$XDG_CACHE_HOME"\n'
             'case "$(command -v fslmaths)" in /cvmfs/*) ;; *) exit 1 ;; esac\n'
             'fslmaths "$1" -mul 2 "$2"\n'
         )

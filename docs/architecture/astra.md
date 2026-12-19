@@ -132,13 +132,20 @@ and `--refresh` remakes them. Module recipes intentionally use the upstream open
 backend (`mechanism: none`, `fs: open`). Per-task HOME, scratch, and GPU masks
 remain in effect, and inherited Bash initialization cannot override the loaded
 environment. Because Neurodesk's Apptainer wrappers bind `$TMPDIR` onto `/tmp`
-and keep `APPTAINER_HOME` at the per-task home, the adapter sets `TMP`, `TEMP`,
-and `TEMPDIR` to the per-task `TMPDIR`, drops bare `/tmp` entries from the
-inherited bind path (following Apptainer's `APPTAINER_BINDPATH` over
-`SINGULARITY_BINDPATH` precedence), and binds the resolved staged checkout
-(read-write) plus each declared input's link and target (read-only, collapsing
-annexed inputs under `<gitdir>/annex/objects` to one directory bind) into both
-`APPTAINER_BINDPATH` and `SINGULARITY_BINDPATH`. This is neither filesystem
+and tool containers can ship a restrictive `/home/jovyan` directory owned by a
+different UID, the adapter maps `APPTAINER_HOME` and `SINGULARITY_HOME` from the
+per-task home onto the user's real `$HOME` path (`tmp_home:real_home`, keeping
+real dotfiles hidden), also self-binds per-task homes located outside `/tmp`
+(for example HPC job-local scratch), sets `TMP`, `TEMP`, and `TEMPDIR` to the
+per-task `TMPDIR`, drops bare `/tmp` entries from the inherited bind path
+(following Apptainer's `APPTAINER_BINDPATH` over `SINGULARITY_BINDPATH`
+precedence), and binds the resolved staged checkout (read-write) plus each
+declared input's link and target (read-only, collapsing annexed inputs under
+`<gitdir>/annex/objects` to one directory bind) into both `APPTAINER_BINDPATH`
+and `SINGULARITY_BINDPATH`. Because `tmp_home` replaces `$HOME` inside tool
+containers, inherited home-relative variables such as `APPTAINERENV_SUBJECTS_DIR`
+resolve inside the ephemeral per-task home unless a recipe sets them explicitly
+within the staged output directory. This is neither filesystem
 isolation nor cryptographic verification of CVMFS packages. Unprofiled projects
 retain upstream sandbox behavior. Module profiles cannot also declare
 `[tool.lightcone.image]`.
