@@ -206,61 +206,77 @@ def test_native_slurm_materializes_and_rebuilds(tmp_path):
     os.environ.get("NEURODESKTOP_TEST_LIGHTCONE_SCIENCE") != "1",
     reason="Enable the native Slurm/CVMFS/Apptainer science gate explicitly",
 )
-def test_fsl_module_materializes_through_real_worker(tmp_path):
+@pytest.mark.parametrize("location", ["tmp", "home"])
+def test_fsl_module_materializes_through_real_worker(tmp_path, location):
+    from contextlib import nullcontext
+    import tempfile
+
     import nibabel as nib
     import numpy as np
     from neurodesk_astra_view.graph import build_graph
 
     command(Path.cwd(), "scontrol", "ping")
     assert Path("/cvmfs/neurodesk.ardc.edu.au/neurodesk-modules").is_dir()
-    root = project(tmp_path, "bash src/double.sh {inputs.image} {output}", modules=True, fmt="nii.gz")
-    (root / "src").mkdir()
-    (root / "src/double.sh").write_text(
-        "#!/bin/bash\nset -euo pipefail\n"
-        'case "$(command -v fslmaths)" in /cvmfs/*) ;; *) exit 1 ;; esac\n'
-        'fslmaths "$1" -mul 2 "$2"\n'
+    base_ctx = (
+        tempfile.TemporaryDirectory(dir=Path.home(), prefix=".lc-science-test-")
+        if location == "home"
+        else nullcontext(tmp_path)
     )
-    data = np.arange(1, 61, dtype=np.float32).reshape(3, 4, 5)
-    nib.save(nib.Nifti1Image(data, np.eye(4)), root / "data/input.nii.gz")
-    spec = root / "astra.yaml"
-    spec.write_text(
-        spec.read_text()
-        .replace(
-            'label: "Image execution"\n',
-            'label: "Image execution"\ninputs:\n  image:\n    path: data/input.nii.gz\n',
+    with base_ctx as base_dir:
+        base_path = Path(base_dir)
+        root = project(
+            base_path,
+            "bash src/double.sh {inputs.image} {output}",
+            modules=True,
+            fmt="nii.gz",
         )
-        .replace(
-            "    type: data\n    format:",
-            "    type: data\n    inputs: [image]\n    format:",
+        (root / "src").mkdir()
+        (root / "src/double.sh").write_text(
+            "#!/bin/bash\nset -euo pipefail\n"
+            'case "$(command -v fslmaths)" in /cvmfs/*) ;; *) exit 1 ;; esac\n'
+            'fslmaths "$1" -mul 2 "$2"\n'
         )
-    )
-    commit(root)
-    env = {**os.environ, "LC_COMPUTE_CONFIG": CATALOG}
-    transcript = command(
-        root, "neurodesk-lc-materialize", "answer", env=env, timeout=900
-    )
-    events = [
-        json.loads(line) for line in transcript.splitlines() if line.startswith("{")
-    ]
-    assert events[-1]["termination_requested"] is True
-    assert events[0]["id"] == events[-1]["id"]
-    wait_ended(root, events[-1]["id"], env)
-    output = root / "results/answer.nii.gz"
-    np.testing.assert_array_equal(nib.load(output).get_fdata(), data * 2)
-    record_path = root / ".astra/records/answer.nii.gz.json"
-    record = json.loads(record_path.read_text())
-    assert record["generated_by"]["runner"]["version"] == "0.6.0"
-    graph = build_graph(root / "astra.yaml")
-    assert not graph["errors"]
-    assert graph["meta"]["run_source"] == "astra-0.1"
-    assert graph["trust"]["level"] == "executed-unverified"
-    assert not (root / "status.json").exists()
-    run_commit = command(
-        root, "git", "log", "-1", "--format=%H", "--grep=^\\[DATALAD RUNCMD\\]"
-    ).strip()
-    assert run_commit
-    command(root, "datalad", "rerun", run_commit, env=env, timeout=900)
-    rerun = json.loads(record_path.read_text())
-    np.testing.assert_array_equal(nib.load(output).get_fdata(), data * 2)
-    assert rerun["generated_by"]["started"] != record["generated_by"]["started"]
-    assert rerun["generated_by"]["environment"] == record["generated_by"]["environment"]
+        data = np.arange(1, 61, dtype=np.float32).reshape(3, 4, 5)
+        nib.save(nib.Nifti1Image(data, np.eye(4)), root / "data/input.nii.gz")
+        spec = root / "astra.yaml"
+        spec.write_text(
+            spec.read_text()
+            .replace(
+                'label: "Image execution"\n',
+                'label: "Image execution"\ninputs:\n  image:\n    path: data/input.nii.gz\n',
+            )
+            .replace(
+                "    type: data\n    format:",
+                "    type: data\n    inputs: [image]\n    format:",
+            )
+        )
+        commit(root)
+        env = {**os.environ, "LC_COMPUTE_CONFIG": CATALOG}
+        transcript = command(
+            root, "neurodesk-lc-materialize", "answer", env=env, timeout=900
+        )
+        events = [
+            json.loads(line) for line in transcript.splitlines() if line.startswith("{")
+        ]
+        assert events[-1]["termination_requested"] is True
+        assert events[0]["id"] == events[-1]["id"]
+        wait_ended(root, events[-1]["id"], env)
+        output = root / "results/answer.nii.gz"
+        np.testing.assert_array_equal(nib.load(output).get_fdata(), data * 2)
+        record_path = root / ".astra/records/answer.nii.gz.json"
+        record = json.loads(record_path.read_text())
+        assert record["generated_by"]["runner"]["version"] == "0.6.0"
+        graph = build_graph(root / "astra.yaml")
+        assert not graph["errors"]
+        assert graph["meta"]["run_source"] == "astra-0.1"
+        assert graph["trust"]["level"] == "executed-unverified"
+        assert not (root / "status.json").exists()
+        run_commit = command(
+            root, "git", "log", "-1", "--format=%H", "--grep=^\\[DATALAD RUNCMD\\]"
+        ).strip()
+        assert run_commit
+        command(root, "datalad", "rerun", run_commit, env=env, timeout=900)
+        rerun = json.loads(record_path.read_text())
+        np.testing.assert_array_equal(nib.load(output).get_fdata(), data * 2)
+        assert rerun["generated_by"]["started"] != record["generated_by"]["started"]
+        assert rerun["generated_by"]["environment"] == record["generated_by"]["environment"]

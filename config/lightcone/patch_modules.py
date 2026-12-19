@@ -56,7 +56,8 @@ def patch(source: Path) -> None:
         container,
         anchor,
         "\n    from lightcone import neurodesk_modules\n\n"
-        "    return neurodesk_modules.policy_for(runtime, ordinary)\n" + anchor,
+        "    return neurodesk_modules.policy_for(runtime, ordinary, read_paths)\n"
+        + anchor,
         "container.py:policy_for:return",
     )
     identity = (engine / "identity.py").read_text()

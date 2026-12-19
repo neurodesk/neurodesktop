@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -193,27 +194,158 @@ def backend(runtime):
     )
 
 
-def policy_for(runtime, ordinary):
+def _bind_destination(spec: str) -> str:
+    parts = spec.split(":", 2)
+    target = parts[1] if len(parts) >= 2 and parts[1] else parts[0]
+    return os.path.normpath(target)
+
+
+def _valid_bind_token(path: Path) -> bool:
+    text = str(path)
+    return bool(text) and "," not in text and ":" not in text
+
+
+def _annex_objects_root(path: Path) -> Path | None:
+    parts = path.parts
+    for index in range(1, len(parts) - 2):
+        if parts[index] == "annex" and parts[index + 1] == "objects":
+            candidate = Path(*parts[: index + 2])
+            git_dir = candidate.parent.parent
+            if (git_dir.name == ".git" or (git_dir / "HEAD").is_file()) and (
+                candidate.is_dir()
+            ):
+                return candidate
+    return None
+
+
+def _apptainer_bindpath(
+    loaded: dict[str, str],
+    runtime,
+    ordinary,
+    read_paths: Sequence[Path],
+) -> str:
+    """Keep the staged checkout and declared input targets visible inside Apptainer.
+
+    Lightcone 0.6 runs each task in a detached checkout (``.lightcone/runs/<uuid>``)
+    whose annexed or external inputs are symlinks to targets outside that checkout,
+    and redirects ``HOME`` and ``TMPDIR`` to a private per-task directory.
+    Neurodesk's container wrappers bind ``$TMPDIR`` onto ``/tmp`` and keep
+    ``APPTAINER_HOME`` at that private home, which masks host ``/tmp`` and hides
+    ``.git/annex/objects`` for projects under ``$HOME`` or ``/tmp`` unless those
+    paths are bound explicitly.
+    """
+    from lightcone.engine.project import ProjectError
+
+    has_custom_tmp = any(
+        ordinary.env.get(name) for name in ("TMP", "TMPDIR", "TEMP", "TEMPDIR")
+    )
+    entries: list[str] = []
+    seen_destinations: set[str] = set()
+
+    def add(spec: str) -> None:
+        dest = _bind_destination(spec)
+        if has_custom_tmp and dest == "/tmp":
+            return
+        if dest in seen_destinations:
+            return
+        seen_destinations.add(dest)
+        entries.append(spec)
+
+    # Follow Apptainer's own precedence: APPTAINER_BINDPATH wins when set;
+    # fall back to SINGULARITY_BINDPATH only when APPTAINER_BINDPATH is absent.
+    inherited = (
+        loaded["APPTAINER_BINDPATH"]
+        if "APPTAINER_BINDPATH" in loaded
+        else loaded.get("SINGULARITY_BINDPATH", "")
+    )
+    for raw in inherited.split(","):
+        spec = raw.strip()
+        if spec:
+            add(spec)
+
+    root_resolved = Path(runtime.root).resolve()
+    if not _valid_bind_token(root_resolved):
+        raise ProjectError(
+            f"staged project path cannot be bound into Apptainer: {root_resolved}"
+        )
+    add(str(root_resolved))
+
+    for raw_path in read_paths:
+        path = Path(raw_path)
+        try:
+            target = path.resolve(strict=True)
+        except OSError:
+            continue
+        # Collapse annexed targets to their shared <gitdir>/annex/objects root
+        # so large tasks stay well below the Linux single-env-var 128 KiB limit.
+        annex_root = _annex_objects_root(target)
+        bind_source = annex_root if annex_root is not None else target
+        destinations: list[Path] = []
+        if path.is_symlink():
+            try:
+                link_raw = os.readlink(path)
+            except OSError:
+                link_raw = ""
+            if link_raw:
+                link_dest = (
+                    Path(os.path.normpath(link_raw))
+                    if os.path.isabs(link_raw)
+                    else Path(os.path.normpath(str(path.parent.resolve() / link_raw)))
+                )
+                link_annex = (
+                    _annex_objects_root(link_dest) if annex_root is not None else None
+                )
+                dest_candidate = link_annex if link_annex is not None else link_dest
+                if not dest_candidate.is_relative_to(root_resolved):
+                    destinations.append(dest_candidate)
+        if not bind_source.is_relative_to(root_resolved) and (
+            bind_source not in destinations
+        ):
+            destinations.append(bind_source)
+        if not destinations:
+            continue
+        if not _valid_bind_token(bind_source):
+            raise ProjectError(
+                f"declared input path cannot be bound into Apptainer: {bind_source}"
+            )
+        for dest in destinations:
+            if not _valid_bind_token(dest):
+                raise ProjectError(
+                    f"declared input path cannot be bound into Apptainer: {dest}"
+                )
+            add(f"{bind_source}:{dest}:ro")
+
+    return ",".join(entries)
+
+
+def policy_for(runtime, ordinary, read_paths: Sequence[Path] = ()):
     try:
         declared = profile(runtime.root, committed=True)
         if declared is None:
             return ordinary
         loaded = module_environment(declared, runtime.root)
+        bindpath = _apptainer_bindpath(loaded, runtime, ordinary, read_paths)
     except Exception:
         import shutil
 
         shutil.rmtree(ordinary.tmp_home, ignore_errors=True)
         raise
-    return replace(
-        ordinary,
-        env={
-            **loaded,
-            **ordinary.env,
-            "PATH": os.pathsep.join([str(runtime.env_dir / "bin"), loaded["PATH"]]),
-            "BASH_ENV": "",
-            "ENV": "",
-            "NEURODESKTOP_PREVIOUS_BASH_ENV": "",
-            "APPTAINER_HOME": str(ordinary.tmp_home),
-            "SINGULARITY_HOME": str(ordinary.tmp_home),
-        },
-    )
+    env = {
+        **loaded,
+        **ordinary.env,
+        "PATH": os.pathsep.join([str(runtime.env_dir / "bin"), loaded["PATH"]]),
+        "BASH_ENV": "",
+        "ENV": "",
+        "NEURODESKTOP_PREVIOUS_BASH_ENV": "",
+        "APPTAINER_HOME": str(ordinary.tmp_home),
+        "SINGULARITY_HOME": str(ordinary.tmp_home),
+    }
+    tmpdir = ordinary.env.get("TMPDIR")
+    if tmpdir:
+        for name in ("TMP", "TEMP", "TEMPDIR"):
+            if name not in ordinary.env:
+                env[name] = tmpdir
+    if bindpath or "APPTAINER_BINDPATH" in env or "SINGULARITY_BINDPATH" in env:
+        env["APPTAINER_BINDPATH"] = bindpath
+        env["SINGULARITY_BINDPATH"] = bindpath
+    return replace(ordinary, env=env)

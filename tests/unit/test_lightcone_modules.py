@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -304,6 +305,204 @@ def test_module_policy_retains_private_home_and_gpu_mask(
     assert policy.env["CUDA_VISIBLE_DEVICES"] == ""
     assert policy.env["BASH_ENV"] == ""
     assert policy.env["APPTAINER_HOME"] == str(ordinary.tmp_home)
+    assert policy.env["SINGULARITY_HOME"] == str(ordinary.tmp_home)
+    assert policy.env["APPTAINER_BINDPATH"] == str(tmp_path.resolve())
+    assert policy.env["SINGULARITY_BINDPATH"] == str(tmp_path.resolve())
+    assert policy.env["TMP"] == "/private/task/tmp"
+    assert policy.env["TEMP"] == "/private/task/tmp"
+    assert policy.env["TEMPDIR"] == "/private/task/tmp"
+
+
+def test_module_policy_binds_staged_root_and_annex_targets_for_apptainer(
+    modules, tmp_path, monkeypatch
+):
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class Policy:
+        env: dict
+        tmp_home: object
+
+    project = tmp_path / "analysis"
+    stage = project / ".lightcone/runs/run-1"
+    (stage / "data").mkdir(parents=True)
+    annex_root = project / ".git/annex/objects"
+    annex_obj = (
+        annex_root
+        / "KJ/fk/SHA256E-s222--abc.nii.gz/SHA256E-s222--abc.nii.gz"
+    )
+    annex_obj.parent.mkdir(parents=True)
+    annex_obj.write_bytes(b"nifti-bytes")
+    linked_input = stage / "data/input.nii.gz"
+    linked_input.symlink_to(annex_obj)
+
+    external_dir = tmp_path / "external"
+    external_dir.mkdir()
+    external_real = external_dir / "real.nii.gz"
+    external_real.write_bytes(b"external-bytes")
+    external_hop = external_dir / "hop.nii.gz"
+    external_hop.symlink_to(external_real)
+    chained_input = stage / "data/chained.nii.gz"
+    chained_input.symlink_to(external_hop)
+
+    rel_target = tmp_path / "relative_outside.nii.gz"
+    rel_target.write_bytes(b"rel-bytes")
+    rel_input = stage / "data/relative.nii.gz"
+    rel_input.symlink_to(
+        os.path.relpath(rel_target, start=rel_input.parent)
+    )
+
+    dangling_input = stage / "data/dangling.nii.gz"
+    dangling_input.symlink_to(tmp_path / "missing.nii.gz")
+
+    in_tree_input = stage / "data/params.json"
+    in_tree_input.write_text("{}")
+
+    stage_alias = tmp_path / "stage_alias"
+    stage_alias.symlink_to(stage)
+
+    runtime = SimpleNamespace(root=stage_alias, env_dir=stage / ".venv")
+    ordinary = Policy(
+        {
+            "HOME": str(tmp_path / "lc-home"),
+            "TMPDIR": str(tmp_path / "lc-home/.tmp"),
+            "CUDA_VISIBLE_DEVICES": "",
+        },
+        tmp_path / "lc-home",
+    )
+    declared = modules.ModuleProfile(("fsl/6.0.7.22",))
+    monkeypatch.setattr(modules, "profile", lambda *args, **kwargs: declared)
+    monkeypatch.setattr(
+        modules,
+        "module_environment",
+        lambda *args: {
+            "PATH": "/cvmfs/fsl/bin:/usr/bin",
+            "APPTAINER_BINDPATH": "/data,/mnt,/neurodesktop-storage,/tmp,/cvmfs",
+            "SINGULARITY_BINDPATH": "/stale-hpc-scratch,/tmp:/tmp:rw",
+            "TEMPDIR": "/host/scratch/tmp",
+        },
+    )
+
+    policy = modules.policy_for(
+        runtime,
+        ordinary,
+        [linked_input, chained_input, rel_input, dangling_input, in_tree_input],
+    )
+    entries = policy.env["APPTAINER_BINDPATH"].split(",")
+    assert policy.env["SINGULARITY_BINDPATH"] == policy.env["APPTAINER_BINDPATH"]
+    assert "/tmp" not in entries
+    assert "/stale-hpc-scratch" not in entries
+    assert entries[:4] == [
+        "/data",
+        "/mnt",
+        "/neurodesktop-storage",
+        "/cvmfs",
+    ]
+    assert str(stage.resolve()) in entries
+    resolved_annex = str(annex_root.resolve())
+    assert f"{resolved_annex}:{resolved_annex}:ro" in entries
+    assert f"{external_real.resolve()}:{external_hop}:ro" in entries
+    assert f"{external_real.resolve()}:{external_real.resolve()}:ro" in entries
+    assert f"{rel_target.resolve()}:{rel_target.resolve()}:ro" in entries
+    assert not any("dangling" in entry or "missing" in entry for entry in entries)
+    assert not any(
+        entry.startswith(f"{in_tree_input.resolve()}:") for entry in entries
+    )
+    assert policy.env["TMPDIR"] == str(tmp_path / "lc-home/.tmp")
+    assert policy.env["TEMPDIR"] == str(tmp_path / "lc-home/.tmp")
+    assert policy.env["TMP"] == str(tmp_path / "lc-home/.tmp")
+    assert policy.env["TEMP"] == str(tmp_path / "lc-home/.tmp")
+
+    # Fallback to SINGULARITY_BINDPATH when APPTAINER_BINDPATH is unset.
+    monkeypatch.setattr(
+        modules,
+        "module_environment",
+        lambda *args: {
+            "PATH": "/cvmfs/fsl/bin:/usr/bin",
+            "SINGULARITY_BINDPATH": "/scratch,/tmp:/tmp:rw",
+        },
+    )
+    fallback = modules.policy_for(runtime, ordinary, [linked_input])
+    fallback_entries = fallback.env["APPTAINER_BINDPATH"].split(",")
+    assert fallback_entries[0] == "/scratch"
+    assert "/tmp:/tmp:rw" not in fallback_entries
+    assert fallback.env["SINGULARITY_BINDPATH"] == fallback.env["APPTAINER_BINDPATH"]
+
+
+def test_module_policy_collapses_many_annexed_inputs_and_rejects_unbindable_paths(
+    modules, tmp_path, monkeypatch
+):
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class Policy:
+        env: dict
+        tmp_home: object
+
+    project = tmp_path / "many"
+    stage = project / ".lightcone/runs/run-1"
+    (stage / "data").mkdir(parents=True)
+    annex_root = project / ".git/annex/objects"
+    inputs = []
+    for idx in range(300):
+        key = f"SHA256E-s1024--{idx:064x}.nii.gz"
+        obj = annex_root / f"A{idx % 9}" / f"B{idx % 7}" / key / key
+        obj.parent.mkdir(parents=True, exist_ok=True)
+        obj.write_bytes(b"x")
+        link = stage / f"data/sub-{idx:03d}.nii.gz"
+        link.symlink_to(obj)
+        inputs.append(link)
+
+    tmp_home = tmp_path / "lc-home"
+    tmp_home.mkdir()
+    runtime = SimpleNamespace(root=stage, env_dir=stage / ".venv")
+    ordinary = Policy(
+        {"HOME": str(tmp_home), "TMPDIR": str(tmp_home / ".tmp")},
+        tmp_home,
+    )
+    declared = modules.ModuleProfile(("fsl/6.0.7.22",))
+    monkeypatch.setattr(modules, "profile", lambda *args, **kwargs: declared)
+    monkeypatch.setattr(
+        modules,
+        "module_environment",
+        lambda *args: {
+            "PATH": "/cvmfs/fsl/bin:/usr/bin",
+            "APPTAINER_BINDPATH": "/data,/tmp,/cvmfs",
+        },
+    )
+
+    policy = modules.policy_for(runtime, ordinary, inputs)
+    bindpath = policy.env["APPTAINER_BINDPATH"]
+    assert len(bindpath) < 4096
+    resolved_annex = str(annex_root.resolve())
+    assert bindpath.split(",").count(f"{resolved_annex}:{resolved_annex}:ro") == 1
+
+    bad_root = tmp_path / "bad,dir"
+    bad_root.mkdir()
+    bad_home = tmp_path / "bad-home"
+    bad_home.mkdir()
+    with pytest.raises(ProjectError, match="cannot be bound into Apptainer"):
+        modules.policy_for(
+            SimpleNamespace(root=bad_root, env_dir=bad_root / ".venv"),
+            Policy({"TMPDIR": str(bad_home / ".tmp")}, bad_home),
+        )
+    assert not bad_home.exists()
+
+    bad_input_dir = tmp_path / "ext:bad"
+    bad_input_dir.mkdir()
+    bad_file = bad_input_dir / "scan.nii.gz"
+    bad_file.write_bytes(b"x")
+    bad_link = stage / "data/bad.nii.gz"
+    bad_link.symlink_to(bad_file)
+    bad_home_2 = tmp_path / "bad-home-2"
+    bad_home_2.mkdir()
+    with pytest.raises(ProjectError, match="cannot be bound into Apptainer"):
+        modules.policy_for(
+            runtime,
+            Policy({"TMPDIR": str(bad_home_2 / ".tmp")}, bad_home_2),
+            [bad_link],
+        )
+    assert not bad_home_2.exists()
 
 
 def test_patch_refuses_source_drift_before_writing(tmp_path):
