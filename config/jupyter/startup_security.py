@@ -53,8 +53,9 @@ def configure_sudo(account, mode):
         return
     if mode == "packages":
         rule = (
-            f'Defaults:{account.pw_name} secure_path="/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
-            f"{account.pw_name} ALL=(root) NOPASSWD: NOSETENV: /usr/local/bin/apt, /usr/local/bin/apt-get\n"
+            f'Defaults:{account.pw_name} secure_path="/usr/local/libexec/neurodesktop/sudo-bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
+            f"{account.pw_name} ALL=(root) NOPASSWD: NOSETENV: "
+            f"/usr/local/bin/apt, /usr/local/bin/apt-get, /usr/local/libexec/neurodesktop/sudo-bin/rm\n"
         )
     else:
         rule = f"{account.pw_name} ALL=(ALL) NOPASSWD:ALL\n"

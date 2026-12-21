@@ -97,9 +97,16 @@ arguments and `[tool.neurodesk.lightcone]` instead. See
   retain existing configuration files, and reject package removals. Other apt
   commands, local `.deb` files, version or release selectors, and caller-supplied
   apt configuration are rejected. Read-only queries remain available through
-  `/usr/bin/apt`, without sudo. `no` removes managed sudo grants. An explicit
-  `yes` restores unrestricted passwordless sudo for deployments that require it.
-  Root startup removes legacy grants from both Neurodesktop and the base image.
+  `/usr/bin/apt`, without sudo. Under `packages`, `sudo rm` also resolves via
+  sudo's `secure_path` to the root-owned
+  `/usr/local/libexec/neurodesktop/sudo-bin/rm` helper so users can remove
+  root-owned files inside their home directory or `/neurodesktop-storage`
+  (without affecting plain `rm` on `PATH`). The helper traverses with
+  `O_NOFOLLOW` file descriptors, rejects paths outside those roots, refuses to
+  remove the roots themselves or cross mount points, and never follows symlinks.
+  `no` removes managed sudo grants. An explicit `yes` restores unrestricted
+  passwordless sudo for deployments that require it. Root startup removes legacy
+  grants from both Neurodesktop and the base image.
 
 The package-only policy reduces accidental privileged operations. Installed
 packages still execute maintainer scripts as root, so it is not a boundary
