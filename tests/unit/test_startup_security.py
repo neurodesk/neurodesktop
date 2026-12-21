@@ -476,18 +476,22 @@ def test_package_policy_removes_both_legacy_full_sudo_rules(security):
     module.configure_sudo(account(), "packages")
     assert not (module.SUDOERS / "added-by-start-script").exists()
     rule = (module.SUDOERS / "notebook").read_text()
+    path_rule = (module.SUDOERS / "z-notebook-path").read_text()
     assert "NOPASSWD:ALL" not in rule
-    assert (
-        'secure_path="/usr/local/libexec/neurodesktop/sudo-bin:'
-        '/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"'
-    ) in rule
     assert (
         "NOSETENV: /usr/local/bin/apt, /usr/local/bin/apt-get, "
         "/usr/local/libexec/neurodesktop/sudo-bin/rm"
     ) in rule
+    assert (
+        'Defaults:jovyan secure_path="/usr/local/libexec/neurodesktop/sudo-bin:'
+        '/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"'
+    ) in path_rule
+    assert "z-notebook-path" > "path"
     assert (module.SUDOERS / "notebook").stat().st_mode & 0o777 == 0o440
+    assert (module.SUDOERS / "z-notebook-path").stat().st_mode & 0o777 == 0o440
     module.configure_sudo(account(), "no")
     assert not (module.SUDOERS / "notebook").exists()
+    assert not (module.SUDOERS / "z-notebook-path").exists()
 
 
 @pytest.mark.parametrize("existing", ["missing", "empty", "legacy", "data", "mounted"])

@@ -49,10 +49,16 @@ def test_restricted_sudo_rejects_shells_and_apt_overrides():
         ["-l", "/opt/neurodesktop/startup_security.py"],
         ["/usr/local/bin/apt", "install", "-o", "APT::Update::Pre-Invoke::=/bin/sh"],
         ["/usr/local/bin/apt", "install", "/tmp/package.deb"],
-        ["rm", "-rf", "/etc/hosts"],
     ):
         result = subprocess.run(notebook_command("sudo", "-n", *arguments), capture_output=True)
         assert result.returncode != 0, arguments
+    blocked_rm = subprocess.run(
+        notebook_command("sudo", "-n", "rm", "-rf", "/etc/hosts"),
+        capture_output=True,
+        text=True,
+    )
+    assert blocked_rm.returncode != 0
+    assert "Refusing to remove" in blocked_rm.stderr, blocked_rm.stderr
     assert Path("/etc/hosts").exists()
 
     if os.geteuid() == 0:
