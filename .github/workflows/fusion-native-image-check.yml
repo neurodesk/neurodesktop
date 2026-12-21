@@ -1,0 +1,53 @@
+name: Fusion native image check
+on:
+  push:
+    branches: [ci/fusion-native-image-check]
+    paths: [.github/workflows/fusion-native-image-check.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'neurodesk/neurodesktop'
+    runs-on: ibm-arm-neurodesktop
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build local Neurodesktop ARM64 candidate
+        env:
+          NEUROCOMMAND_REF: cbcc280d8012054af710071c3ab7c2e1f28d3f3a
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          docker buildx ls
+          image="neurodesktop:fusion-${GITHUB_RUN_ID}-arm64"
+          echo "IMAGE_REF=$image" >> "$GITHUB_ENV"
+          docker buildx build --load --platform linux/arm64 --progress=plain \
+            --provenance=false --tag "$image" \
+            --build-arg "VCS_REF=$GITHUB_SHA" \
+            --build-arg "NEURODESKTOP_VERSION=$(date -u +%F)" \
+            --build-arg "NEUROCOMMAND_REF=$NEUROCOMMAND_REF" \
+            --cache-from type=registry,ref=ghcr.io/neurodesk/neurodesktop:latest .
+      - name: Verify architecture and installed desktop
+        run: |
+          test "$(docker inspect --format '{{.Architecture}}' "$IMAGE_REF")" = arm64
+          docker run --rm --network=none --entrypoint /bin/bash "$IMAGE_REF" -ec '
+            test "$(uname -m)" = aarch64
+            command -v startlxde
+            jupyter lab --version
+            apptainer --version'
+      - name: Export local candidate for retrieval from the build pod
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          docker save "$IMAGE_REF" | gzip -1 > neurodesktop-arm64.tar.gz
+          sha256sum neurodesktop-arm64.tar.gz > image.sha256
+          cat image.sha256
+          for _ in {1..180}; do
+            if test -e image-retrieved; then exit 0; fi
+            sleep 10
+          done
+          echo "::error::Timed out waiting for image retrieval"
+          exit 1
