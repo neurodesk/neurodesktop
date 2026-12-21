@@ -476,11 +476,22 @@ def test_package_policy_removes_both_legacy_full_sudo_rules(security):
     module.configure_sudo(account(), "packages")
     assert not (module.SUDOERS / "added-by-start-script").exists()
     rule = (module.SUDOERS / "notebook").read_text()
+    path_rule = (module.SUDOERS / "z-notebook-path").read_text()
     assert "NOPASSWD:ALL" not in rule
-    assert "NOSETENV: /usr/local/bin/apt, /usr/local/bin/apt-get" in rule
+    assert (
+        "NOSETENV: /usr/local/bin/apt, /usr/local/bin/apt-get, "
+        "/usr/local/libexec/neurodesktop/sudo-bin/rm"
+    ) in rule
+    assert (
+        'Defaults:jovyan secure_path="/usr/local/libexec/neurodesktop/sudo-bin:'
+        '/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"'
+    ) in path_rule
+    assert "z-notebook-path" > "path"
     assert (module.SUDOERS / "notebook").stat().st_mode & 0o777 == 0o440
+    assert (module.SUDOERS / "z-notebook-path").stat().st_mode & 0o777 == 0o440
     module.configure_sudo(account(), "no")
     assert not (module.SUDOERS / "notebook").exists()
+    assert not (module.SUDOERS / "z-notebook-path").exists()
 
 
 @pytest.mark.parametrize("existing", ["missing", "empty", "legacy", "data", "mounted"])
@@ -652,3 +663,280 @@ def test_neurocommand_ownership_rechecks_opened_file(security, tmp_path, monkeyp
     assert changed == {checkout.stat().st_ino}
     assert outside.read_text() == "private\n"
     assert calls == []
+
+
+@pytest.fixture
+def rm_helper(tmp_path, monkeypatch):
+    module = load_source_module(
+        "neurodesktop_rm",
+        "/usr/local/libexec/neurodesktop/sudo-bin/rm",
+        "config/jupyter/neurodesktop_rm.py",
+    )
+    home = tmp_path / "home" / "jovyan"
+    home.mkdir(parents=True)
+    storage = tmp_path / "neurodesktop-storage"
+    monkeypatch.setattr(module, "STORAGE_LINK", str(storage))
+    acct = SimpleNamespace(pw_name="jovyan", pw_uid=1000, pw_gid=100, pw_dir=str(home))
+    return module, acct, home, storage
+
+
+def test_dockerfile_installs_scoped_rm_helper_outside_default_path():
+    dockerfile = repo_path("Dockerfile").read_text()
+    assert (
+        "install -d -m 0755 -o root -g root /usr/local/libexec/neurodesktop/sudo-bin"
+        in dockerfile
+    )
+    assert (
+        "install -m 0755 -o root -g root /tmp/jupyter/neurodesktop_rm.py "
+        "/usr/local/libexec/neurodesktop/sudo-bin/rm"
+    ) in dockerfile
+    assert "/usr/local/bin/rm" not in dockerfile
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        [],
+        ["--no-preserve-root", "/home/jovyan/foo"],
+        ["-i", "/home/jovyan/foo"],
+        ["-I", "/home/jovyan/foo"],
+        ["--interactive=always", "/home/jovyan/foo"],
+        ["-x", "/home/jovyan/foo"],
+        ["--unknown-flag", "/home/jovyan/foo"],
+    ],
+)
+def test_rm_parse_arguments_rejects_unsupported_options_and_missing_operand(rm_helper, arguments):
+    module, _, _, _ = rm_helper
+    with pytest.raises(ValueError):
+        module.parse_arguments(arguments)
+
+
+def test_rm_parse_arguments_accepts_standard_flags_and_double_dash(rm_helper):
+    module, _, _, _ = rm_helper
+    opts = module.parse_arguments(
+        ["-rfv", "--one-file-system", "--preserve-root", "--", "-leading-dash"]
+    )
+    assert opts.force is True
+    assert opts.recursive is True
+    assert opts.verbose is True
+    assert opts.paths == ("-leading-dash",)
+    force_empty = module.parse_arguments(["-f"])
+    assert force_empty.force is True
+    assert force_empty.paths == ()
+
+
+def test_rm_resolve_invoking_account_rejects_missing_root_or_mismatched_sudo_env(
+    rm_helper, monkeypatch
+):
+    module, _, _, _ = rm_helper
+    current = pwd.getpwuid(os.getuid())
+    monkeypatch.setattr(module.os, "geteuid", lambda: 1000)
+    assert module.main() == 1
+
+    for bad_env in (
+        {},
+        {"SUDO_UID": ""},
+        {"SUDO_UID": "abc"},
+        {"SUDO_UID": "0", "SUDO_USER": "root"},
+        {"SUDO_UID": str(current.pw_uid), "SUDO_USER": "nonexistent-user-xyz"},
+    ):
+        with pytest.raises(PermissionError):
+            module.resolve_invoking_account(bad_env)
+
+    if current.pw_uid > 0:
+        resolved = module.resolve_invoking_account(
+            {"SUDO_UID": str(current.pw_uid), "SUDO_USER": current.pw_name}
+        )
+        assert resolved.pw_uid == current.pw_uid
+
+
+def test_rm_removes_nested_trees_relative_paths_and_storage_entries(rm_helper, capsys):
+    module, acct, home, storage = rm_helper
+    nested = home / "benchmark_v0.4" / ".dicom2nifti_original" / "dicom_trials"
+    (nested / "sub").mkdir(parents=True)
+    (nested / "sub" / "scan.dcm").write_text("data")
+    (nested / "top.txt").write_text("top")
+
+    assert module.run_rm(["-rf", "-v", "--", str(nested)], account=acct) == 0
+    assert not nested.exists()
+    assert (home / "benchmark_v0.4" / ".dicom2nifti_original").is_dir()
+    out = capsys.readouterr().out
+    assert "removed directory" in out
+
+    # Relative path with leading '..' staying inside home
+    work = home / "work" / "sub"
+    sibling = home / "work" / "old.txt"
+    work.mkdir(parents=True)
+    sibling.write_text("old")
+    assert module.run_rm(["../old.txt"], account=acct, cwd=str(work)) == 0
+    assert not sibling.exists()
+
+    # Empty directory requires -d or -r
+    empty_dir = home / "empty"
+    empty_dir.mkdir()
+    assert module.run_rm([str(empty_dir)], account=acct) == 1
+    assert empty_dir.is_dir()
+    assert module.run_rm(["-d", str(empty_dir)], account=acct) == 0
+    assert not empty_dir.exists()
+
+    # Nonexistent target inside home: succeeds with -f, fails without -f
+    missing = home / "does-not-exist"
+    assert module.run_rm(["-f", str(missing)], account=acct) == 0
+    assert module.run_rm([str(missing)], account=acct) == 1
+
+    # Separate /neurodesktop-storage directory
+    storage.mkdir()
+    storage_dir = storage / "run1"
+    storage_dir.mkdir()
+    (storage_dir / "output.nii").write_text("nii")
+    assert module.run_rm(["-rf", str(storage_dir)], account=acct) == 0
+    assert not storage_dir.exists()
+    assert storage.is_dir()
+
+
+def test_rm_supports_trusted_storage_symlink_and_blocks_user_symlink_chain(
+    rm_helper, tmp_path, monkeypatch
+):
+    module, acct, home, storage = rm_helper
+    home_storage = home / "neurodesktop-storage"
+    home_storage.mkdir()
+    target_file = home_storage / "artifact.bin"
+    target_file.write_text("x")
+    storage.symlink_to(home_storage, target_is_directory=True)
+
+    # Trusted root-owned storage symlink pointing to real home/neurodesktop-storage works
+    monkeypatch.setattr(module, "TRUSTED_LINK_UIDS", frozenset({0, os.getuid()}))
+    assert module.run_rm(["-f", str(storage / "artifact.bin")], account=acct) == 0
+    assert not target_file.exists()
+    # Deleting the storage root itself is refused via either path
+    assert module.run_rm(["-rf", str(storage)], account=acct) == 1
+    assert module.run_rm(["-rf", str(home_storage)], account=acct) == 1
+    assert home_storage.is_dir()
+
+    # Attack: user replaces home/neurodesktop-storage with a symlink to an outside directory.
+    outside = tmp_path / "outside-etc"
+    outside.mkdir()
+    secret = outside / "passwd"
+    secret.write_text("root:x:0:0")
+    home_storage.rmdir()
+    home_storage.symlink_to(outside, target_is_directory=True)
+
+    # Only UID 0 is trusted for symlink traversal; simulate user-owned home/neurodesktop-storage
+    # while /neurodesktop-storage itself is owned by root (0).
+    orig_lstat = module.os.lstat
+    storage_lstat = orig_lstat(storage)
+
+    def fake_lstat(path, *args, **kwargs):
+        result = orig_lstat(path, *args, **kwargs)
+        is_root_storage_link = (result.st_dev, result.st_ino) == (
+            storage_lstat.st_dev,
+            storage_lstat.st_ino,
+        )
+        return SimpleNamespace(
+            st_mode=result.st_mode,
+            st_uid=0 if is_root_storage_link else 1000,
+            st_dev=result.st_dev,
+            st_ino=result.st_ino,
+        )
+
+    monkeypatch.setattr(module, "TRUSTED_LINK_UIDS", frozenset({0}))
+    monkeypatch.setattr(module.os, "lstat", fake_lstat)
+    assert module.run_rm(["-rf", str(storage / "passwd")], account=acct) == 1
+    assert secret.read_text() == "root:x:0:0"
+
+
+def test_rm_never_follows_symlinks_or_escapes_allowed_roots(rm_helper, tmp_path):
+    module, acct, home, storage = rm_helper
+    storage.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("keep")
+
+    sibling_home = tmp_path / "home" / "jovyan2"
+    sibling_home.mkdir(parents=True)
+    sibling_file = sibling_home / "victim.txt"
+    sibling_file.write_text("keep")
+
+    escape = home / "escape"
+    escape.symlink_to(outside, target_is_directory=True)
+
+    # Traversing through a symlink, trailing slash on symlink, sibling prefix, '..' escape,
+    # '.', '..', root itself, and outside paths must all be rejected (even with -rf).
+    for bad_path in (
+        str(escape / "secret.txt"),
+        str(escape) + "/",
+        str(escape / ".." / "secret.txt"),
+        str(secret),
+        str(tmp_path / "outside" / "nonexistent"),
+        str(sibling_file),
+        str(home),
+        str(home) + "/",
+        str(home / "."),
+        str(home / "sub" / ".."),
+        str(home / ".." / "outside" / "secret.txt"),
+        str(storage),
+        "/",
+    ):
+        assert module.run_rm(["-rf", bad_path], account=acct) == 1, bad_path
+
+    # Relative escapes from home or from outside cwd
+    assert module.run_rm(["-rf", "../jovyan2/victim.txt"], account=acct, cwd=str(home)) == 1
+    assert module.run_rm(["-rf", "secret.txt"], account=acct, cwd=str(outside)) == 1
+    assert module.run_rm(["-rf", "."], account=acct, cwd=str(home)) == 1
+    assert module.run_rm(["-rf", ".."], account=acct, cwd=str(home)) == 1
+
+    # Unlinking the symlink itself (no trailing slash) removes only the symlink, not outside
+    assert module.run_rm(["-f", str(escape)], account=acct) == 0
+    assert not escape.is_symlink()
+    assert secret.read_text() == "keep"
+    assert sibling_file.read_text() == "keep"
+
+    # Recursive removal of a directory containing a symlink to outside leaves outside untouched
+    wrapper_dir = home / "with_link"
+    wrapper_dir.mkdir()
+    (wrapper_dir / "link").symlink_to(outside, target_is_directory=True)
+    assert module.run_rm(["-rf", str(wrapper_dir)], account=acct) == 0
+    assert not wrapper_dir.exists()
+    assert secret.read_text() == "keep"
+
+    # Mixed valid + invalid paths must fail before deleting the valid path
+    keep_me = home / "keep_me.txt"
+    keep_me.write_text("intact")
+    assert module.run_rm(["-rf", str(keep_me), str(secret)], account=acct) == 1
+    assert keep_me.read_text() == "intact"
+
+
+def test_rm_refuses_mount_points_and_nested_mount_crossings(rm_helper, monkeypatch):
+    module, acct, home, _ = rm_helper
+    mount_dir = home / "mounted_vol"
+    mount_dir.mkdir()
+    parent_tree = home / "container_dir"
+    nested_mount = parent_tree / "sub_mount"
+    nested_mount.mkdir(parents=True)
+    nested_file = nested_mount / "keep.txt"
+    nested_file.write_text("keep")
+
+    mount_ino = mount_dir.stat().st_ino
+    nested_ino = nested_mount.stat().st_ino
+    orig_lstat = module.os.lstat
+    orig_fstat = module.os.fstat
+
+    def patched_stat(result):
+        if result.st_ino in (mount_ino, nested_ino):
+            return SimpleNamespace(
+                st_mode=result.st_mode,
+                st_dev=result.st_dev + 999,
+                st_ino=result.st_ino,
+                st_uid=result.st_uid,
+            )
+        return result
+
+    monkeypatch.setattr(module.os, "lstat", lambda *a, **kw: patched_stat(orig_lstat(*a, **kw)))
+    monkeypatch.setattr(module.os, "fstat", lambda fd: patched_stat(orig_fstat(fd)))
+
+    assert module.run_rm(["-rf", str(mount_dir)], account=acct) == 1
+    assert mount_dir.is_dir()
+
+    assert module.run_rm(["-rf", str(parent_tree)], account=acct) == 1
+    assert nested_file.read_text() == "keep"

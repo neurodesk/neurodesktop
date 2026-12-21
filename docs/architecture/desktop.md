@@ -103,7 +103,7 @@ secrets. Startup repairs persisted credential and Guacamole state files to mode
 and Jupyter's proxy credential loader refuse linked or non-regular credential
 paths rather than reusing unsafe state. See
 [startup privileges](../environment-variables.md#startup-privileges) for the
-package-only sudo policy.
+package-only sudo policy (including the home/storage-scoped `sudo rm` helper).
 
 Guacamole's Tomcat HTTP connector also listens only on `127.0.0.1`. Each
 launcher configures its per-user port and loopback address together, disables

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import pwd
 import shlex
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -31,15 +32,55 @@ def test_restricted_sudo_rejects_shells_and_apt_overrides():
     allowed = subprocess.run(notebook_command("sudo", "-n", "-l", "/usr/local/bin/apt", "install", "curl"),
                              capture_output=True)
     assert allowed.returncode == 0, allowed.stderr.decode()
+    rm_helper = Path("/usr/local/libexec/neurodesktop/sudo-bin/rm")
+    assert rm_helper.stat().st_uid == 0
+    assert rm_helper.stat().st_mode & 0o022 == 0
+    assert rm_helper.read_text().splitlines()[0] == "#!/usr/bin/python3 -I"
+    assert shutil.which("rm") != str(rm_helper)
+    allowed_rm = subprocess.run(
+        notebook_command("sudo", "-n", "-l", str(rm_helper)),
+        capture_output=True,
+    )
+    assert allowed_rm.returncode == 0, allowed_rm.stderr.decode()
     for arguments in (
         ["/bin/sh", "-c", "true"], ["/usr/bin/apt-get", "update"],
         ["/bin/bash", "-c", "true"], ["/usr/bin/git", "--version"],
+        ["/usr/bin/rm", "--version"], ["/bin/rm", "--version"],
         ["-l", "/opt/neurodesktop/startup_security.py"],
         ["/usr/local/bin/apt", "install", "-o", "APT::Update::Pre-Invoke::=/bin/sh"],
         ["/usr/local/bin/apt", "install", "/tmp/package.deb"],
     ):
         result = subprocess.run(notebook_command("sudo", "-n", *arguments), capture_output=True)
         assert result.returncode != 0, arguments
+    blocked_rm = subprocess.run(
+        notebook_command("sudo", "-n", "rm", "-rf", "/etc/hosts"),
+        capture_output=True,
+        text=True,
+    )
+    assert blocked_rm.returncode != 0
+    assert "Refusing to remove" in blocked_rm.stderr, blocked_rm.stderr
+    assert Path("/etc/hosts").exists()
+
+    if os.geteuid() == 0:
+        account = pwd.getpwnam(os.environ.get("NB_USER", "jovyan"))
+        home = Path(account.pw_dir)
+        target = Path(tempfile.mkdtemp(prefix=".neurodesktop-sudo-rm-test-", dir=home))
+        nested = target / "root-owned"
+        nested.mkdir(mode=0o700)
+        secret = nested / "locked.txt"
+        secret.write_text("root-owned")
+        secret.chmod(0o600)
+        try:
+            removed = subprocess.run(
+                notebook_command("sudo", "-n", "rm", "-rf", "--", str(target)),
+                capture_output=True,
+                text=True,
+            )
+            assert removed.returncode == 0, removed.stderr
+            assert not target.exists()
+        finally:
+            if target.exists():
+                shutil.rmtree(target)
 
 
 def test_neurodesk_update_launcher_and_checkout_permissions():

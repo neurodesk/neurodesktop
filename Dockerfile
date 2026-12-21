@@ -1725,6 +1725,8 @@ RUN --mount=type=bind,source=config/jupyter,target=/tmp/jupyter,ro \
     && install -m 0755 /tmp/jupyter/prepare_cpuinfo.sh /opt/neurodesktop/prepare_cpuinfo.sh \
     && install -m 0755 /tmp/jupyter/neurodesktop_apt.py /usr/local/bin/apt \
     && ln -sf apt /usr/local/bin/apt-get \
+    && install -d -m 0755 -o root -g root /usr/local/libexec/neurodesktop/sudo-bin \
+    && install -m 0755 -o root -g root /tmp/jupyter/neurodesktop_rm.py /usr/local/libexec/neurodesktop/sudo-bin/rm \
     && install -d -m 0700 /var/lib/neurodesktop/rdp \
     && install -d -m 0755 /run/neurodesktop/rdp \
     && install -m 0755 /tmp/jupyter/jupyterlab_startup.sh /opt/neurodesktop/jupyterlab_startup.sh \

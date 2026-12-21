@@ -48,23 +48,38 @@ def configure_sudo(account, mode):
     # Remove the base image's grant too, including one left by an older startup.
     (SUDOERS / "added-by-start-script").unlink(missing_ok=True)
     policy = SUDOERS / "notebook"
+    # Base-notebook's start.sh writes /etc/sudoers.d/path with a global
+    # Defaults secure_path; sort after "path" so the per-user secure_path wins.
+    path_policy = SUDOERS / "z-notebook-path"
     policy.unlink(missing_ok=True)
+    path_policy.unlink(missing_ok=True)
     if mode in {"no", "n", "false", "0"}:
         return
     if mode == "packages":
         rule = (
-            f'Defaults:{account.pw_name} secure_path="/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
-            f"{account.pw_name} ALL=(root) NOPASSWD: NOSETENV: /usr/local/bin/apt, /usr/local/bin/apt-get\n"
+            f"{account.pw_name} ALL=(root) NOPASSWD: NOSETENV: "
+            f"/usr/local/bin/apt, /usr/local/bin/apt-get, /usr/local/libexec/neurodesktop/sudo-bin/rm\n"
+        )
+        path_rule = (
+            f'Defaults:{account.pw_name} secure_path='
+            f'"/usr/local/libexec/neurodesktop/sudo-bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"\n'
         )
     else:
         rule = f"{account.pw_name} ALL=(ALL) NOPASSWD:ALL\n"
+        path_rule = None
     write_private(policy, rule)
     policy.chmod(0o440)
     try:
         subprocess.run(["/usr/sbin/visudo", "-cf", str(policy)], env=ROOT_ENV,
                        check=True, stdout=subprocess.DEVNULL)
+        if path_rule is not None:
+            write_private(path_policy, path_rule)
+            path_policy.chmod(0o440)
+            subprocess.run(["/usr/sbin/visudo", "-cf", str(path_policy)], env=ROOT_ENV,
+                           check=True, stdout=subprocess.DEVNULL)
     except BaseException:
         policy.unlink(missing_ok=True)
+        path_policy.unlink(missing_ok=True)
         raise
 
 
