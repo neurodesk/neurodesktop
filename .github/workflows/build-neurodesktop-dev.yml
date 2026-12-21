@@ -52,7 +52,7 @@ jobs:
             runs_on: ubuntu-24.04
           - arch: arm64
             docker_platform: linux/arm64
-            runs_on: blacksmith-8vcpu-ubuntu-2404-arm
+            runs_on: ibm-arm-neurodesktop
     steps:
       - name: Fetch github api rate limit
         env:
@@ -115,7 +115,9 @@ jobs:
           fi
           echo "NEUROCOMMAND_REF=$NEUROCOMMAND_REF"
           echo "NEUROCOMMAND_REF=$NEUROCOMMAND_REF" >> "$GITHUB_ENV"
+      # Fusion uses the built-in Buildx driver of its rootless Docker daemon.
       - name: Set up Docker Buildx
+        if: matrix.platform.arch == 'amd64'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Login to GHCR
         uses: ./.github/actions/docker-login-retry
