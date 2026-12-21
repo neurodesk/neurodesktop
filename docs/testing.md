@@ -525,6 +525,13 @@ passes does `merge-manifests` promote the architecture, date, and `latest` tags
 and copy them to configured registries. Failed candidates remain available for
 diagnosis under their run tags; they do not replace release tags.
 
+The ARM64 build job uses the dedicated Fusion OpenShift runner
+`ibm-arm-neurodesktop`. Its per-job rootless Docker daemon provides Buildx.
+The three workflows share one desktop build slot, separate from the 30
+Neurocontainers recipe slots. Native ARM64 runtime checks still run on
+Blacksmith VMs for the privileged desktop profiles. PR image acceptance
+continues to use GitHub-hosted runners.
+
 The production workflow retries a failed architecture build once after 30
 seconds. Both attempts use the same source SHA, build arguments, cache, and
 run-specific candidate tag, so a transient upstream registry failure can recover

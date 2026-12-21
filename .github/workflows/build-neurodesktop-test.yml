@@ -52,10 +52,9 @@ jobs:
           - arch: amd64
             docker_platform: linux/amd64
             runs_on: neurodesk-syd-arcrunner-neurodesktop
-          # arm64 builds NATIVELY on a Blacksmith arm runner (no QEMU).
           - arch: arm64
             docker_platform: linux/arm64
-            runs_on: blacksmith-8vcpu-ubuntu-2404-arm
+            runs_on: ibm-arm-neurodesktop
     steps:
       - name: Fetch github api rate limit
         env:
@@ -94,9 +93,9 @@ jobs:
             echo "IMAGEID=$IMAGEID"
             echo "IMAGENAME=$IMAGENAME"
           } >> "$GITHUB_ENV"
-      # No `Set up QEMU` step — amd64 builds natively on the x86 ARC pool and
-      # arm64 builds natively on a Blacksmith arm runner. Nothing is emulated.
+      # Fusion uses the built-in Buildx driver of its rootless Docker daemon.
       - name: Set up Docker Buildx
+        if: matrix.platform.arch == 'amd64'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         # this is for testing the arc runners.
         with:

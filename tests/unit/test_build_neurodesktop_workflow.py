@@ -234,6 +234,18 @@ def test_release_tags_wait_for_validation_of_run_specific_candidates():
                        for s in jobs['build-image']['steps'])
 
 
+def test_arm64_image_builds_use_fusion_and_its_native_builder():
+    for path in IMAGE_TEST_WORKFLOWS:
+        job = yaml.safe_load(path.read_text())["jobs"]["build-image"]
+        platforms = job["strategy"]["matrix"]["platform"]
+        arm = next(platform for platform in platforms if platform["arch"] == "arm64")
+        assert arm["runs_on"] == "ibm-arm-neurodesktop"
+        assert arm["docker_platform"] == "linux/arm64"
+        setup = next(step for step in job["steps"]
+                     if step.get("uses", "").startswith("docker/setup-buildx-action@"))
+        assert setup["if"] == "matrix.platform.arch == 'amd64'"
+
+
 def test_every_image_flavor_runs_native_arm64_runtime_checks():
     """Require runtime coverage on native runners for both published architectures."""
     for path in IMAGE_TEST_WORKFLOWS:
