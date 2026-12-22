@@ -824,16 +824,19 @@ def stage_worker_build_context(workspace, destination):
         shutil.copyfile(workspace / "tools" / "javascript-lint" / name, lint / name)
 
 
-def validate_candidate_patch(workspace, control, output, baseline):
+def validate_candidate_patch(workspace, control, output, baseline, *, unchanged_canary=False):
     name = f"neurodesktop-check-{uuid.uuid4().hex}"
     (output / "container-name").write_text(name)
+    cmd = [
+        "python", "/control/validate.py", "--baseline", "/baseline",
+        "--workspace", "/workspace",
+    ]
+    if unchanged_canary:
+        cmd.append("--unchanged-canary")
     try:
         return command(docker_args(
             name, workspace, control, output, baseline=baseline
-        ) + [
-            "python", "/control/validate.py", "--baseline", "/baseline",
-            "--workspace", "/workspace",
-        ], timeout=1800)
+        ) + cmd, timeout=1800)
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
 
@@ -859,7 +862,9 @@ def validate_checkout_canary(workspace, control, output):
             command([*prefix, "clone", "--no-hardlinks", "--no-checkout", "--", str(workspace), str(checkout)], env=GIT_ENV)
             command([*prefix, "checkout", "--detach", revision], cwd=checkout, env=GIT_ENV)
             snapshot_validation_baseline(checkout, revision, baseline)
-            validation = validate_candidate_patch(checkout, control, output, baseline)
+            validation = validate_candidate_patch(
+                checkout, control, output, baseline, unchanged_canary=True
+            )
     except (RuntimeError, subprocess.TimeoutExpired) as failure:
         report = validation_failure_report(failure)
         (output / "canary-validation.txt").write_text(report)

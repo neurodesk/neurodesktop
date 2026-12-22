@@ -137,6 +137,11 @@ def main(argv=None):
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--prepare-workspace", type=Path)
+    parser.add_argument(
+        "--unchanged-canary",
+        action="store_true",
+        help="Canary mode for an unchanged checkout: run full frozen_baseline once and verify candidate pytest collection without executing the identical suite twice.",
+    )
     args = parser.parse_args(argv)
     if args.prepare_workspace is not None:
         prepare_checkout_dependencies(args.prepare_workspace.resolve())
@@ -173,9 +178,15 @@ def main(argv=None):
         env=baseline_env,
     )
     print("=== candidate tests ===", flush=True)
+    candidate_argv = [sys.executable, "-m", "pytest", "tests/unit", "-q"]
+    if args.unchanged_canary:
+        # Baseline and workspace are snapshots of the same HEAD commit, so
+        # frozen_baseline has already executed the full suite offline. Verify
+        # candidate pytest config and test discovery without running it twice.
+        candidate_argv.append("--collect-only")
     candidate_status = run(
         "candidate",
-        [sys.executable, "-m", "pytest", "tests/unit", "-q"],
+        candidate_argv,
         cwd=workspace,
     )
     results = [base_status, candidate_status]
