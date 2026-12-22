@@ -30,6 +30,37 @@ def _append_missing(entries, new_entries):
     return entries
 
 
+def _remove_lmod_rc(target):
+    current = os.environ.get("LMOD_RC", "")
+    if not current:
+        return
+    remaining = [entry for entry in current.split(":") if entry and entry != target]
+    if remaining:
+        os.environ["LMOD_RC"] = ":".join(remaining)
+    else:
+        os.environ.pop("LMOD_RC", None)
+
+
+def _configure_lmod_rc(target):
+    if os.environ.get("NEURODESK_LMOD_SYSTEM_CACHE", "1") == "0" or not os.access(
+        target, os.R_OK
+    ):
+        _remove_lmod_rc(target)
+        return
+    current = os.environ.get("LMOD_RC", "")
+    entries = [entry for entry in current.split(":") if entry]
+    if target in entries:
+        return
+    if not entries:
+        os.environ["LMOD_RC"] = target
+        return
+    # Lmod 6 reads LMOD_RC as a single filename, whereas Lmod 8+ splits on ':'.
+    version = os.environ.get("LMOD_VERSION", "")
+    major_str = version.split(".", 1)[0]
+    if major_str.isdigit() and int(major_str) >= 8:
+        os.environ["LMOD_RC"] = f"{current}:{target}"
+
+
 def refresh_modulepath():
     """Merge Neurodesk local/CVMFS module roots into this process.
 
@@ -46,6 +77,9 @@ def refresh_modulepath():
     cvmfs_modules = os.environ.get("CVMFS_MODULES", DEFAULT_CVMFS_MODULES)
     if not cvmfs_modules.endswith("/"):
         cvmfs_modules += "/"
+    lmod_rc = os.path.join(
+        os.path.dirname(cvmfs_modules.rstrip("/")), "lmod-cache", "lmodrc.lua"
+    )
 
     entries = _split_modulepath(os.environ.get("MODULEPATH", ""))
 
@@ -56,7 +90,11 @@ def refresh_modulepath():
     except OSError:
         cvmfs_entries = []
     else:
-        cvmfs_entries = sorted(glob(os.path.join(cvmfs_modules, "*")))
+        cvmfs_entries = sorted(
+            path
+            for path in glob(os.path.join(cvmfs_modules, "*"))
+            if os.path.isdir(path)
+        )
 
     if os.path.isdir(offline_modules):
         _append_missing(entries, [offline_modules])
@@ -64,10 +102,14 @@ def refresh_modulepath():
     if cvmfs_entries:
         _append_missing(entries, cvmfs_entries)
         os.environ["CVMFS_DISABLE"] = "false"
+        _configure_lmod_rc(lmod_rc)
     elif os.path.isdir(offline_modules):
         if not entries:
             entries = [offline_modules]
         os.environ["CVMFS_DISABLE"] = "true"
+        _remove_lmod_rc(lmod_rc)
+    else:
+        _remove_lmod_rc(lmod_rc)
 
     if entries:
         os.environ["MODULEPATH"] = ":".join(entries)

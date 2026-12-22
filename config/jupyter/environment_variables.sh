@@ -39,6 +39,50 @@ export LMOD_AVAIL_EXTENSIONS="${LMOD_AVAIL_EXTENSIONS:-no}"
 export NEURODESKTOP_LOCAL_CONTAINERS="${NEURODESKTOP_LOCAL_CONTAINERS:-/neurodesktop-storage/containers}"
 export OFFLINE_MODULES=${NEURODESKTOP_LOCAL_CONTAINERS}/modules/
 export CVMFS_MODULES=/cvmfs/neurodesk.ardc.edu.au/neurodesk-modules/
+NEURODESK_LMOD_RC=/cvmfs/neurodesk.ardc.edu.au/lmod-cache/lmodrc.lua
+
+_neurodesk_remove_lmod_rc() {
+        local target="$1"
+        local filtered=""
+        local entry
+        local -a entries=()
+        [ -n "${LMOD_RC:-}" ] || return 0
+        IFS=':' read -r -a entries <<< "$LMOD_RC"
+        for entry in "${entries[@]}"; do
+                [ -n "$entry" ] || continue
+                if [ "$entry" != "$target" ]; then
+                        filtered="${filtered:+${filtered}:}${entry}"
+                fi
+        done
+        if [ -n "$filtered" ]; then
+                export LMOD_RC="$filtered"
+        else
+                unset LMOD_RC
+        fi
+}
+
+_neurodesk_configure_lmod_rc() {
+        local target="$1"
+        if [ "${NEURODESK_LMOD_SYSTEM_CACHE:-1}" = "0" ] || [ ! -r "$target" ]; then
+                _neurodesk_remove_lmod_rc "$target"
+                return 0
+        fi
+        case ":${LMOD_RC:-}:" in
+                *":${target}:"*)
+                        ;;
+                "::")
+                        export LMOD_RC="$target"
+                        ;;
+                *)
+                        # Lmod 6 reads LMOD_RC as a single filename, whereas Lmod 8+ splits on ':'.
+                        case "${LMOD_VERSION:-}" in
+                                [89].*|[1-9][0-9].*)
+                                        export LMOD_RC="${LMOD_RC}:${target}"
+                                        ;;
+                        esac
+                        ;;
+        esac
+}
 
 # Nudge autofs so a lazily-mounted CVMFS becomes visible to the `-d` check
 # below. Without this, the check can return false on a fresh shell even when
@@ -51,19 +95,35 @@ ls "$CVMFS_MODULES" >/dev/null 2>&1 || true
 # entry so Lmod presents modules as `<tool>/<version>` rather than
 # `<category>/<tool>/<version>`.
 if [ -d "$CVMFS_MODULES" ]; then
-        cvmfs_expanded=$(echo "${CVMFS_MODULES}"* | sed 's/ /:/g')
-        if [ -d "$OFFLINE_MODULES" ]; then
-                export MODULEPATH=${OFFLINE_MODULES}:${cvmfs_expanded}
+        _neurodesk_cvmfs_dirs=()
+        for _neurodesk_dir in "${CVMFS_MODULES}"*/; do
+                [ -d "$_neurodesk_dir" ] || continue
+                _neurodesk_cvmfs_dirs+=("${_neurodesk_dir%/}")
+        done
+        if [ "${#_neurodesk_cvmfs_dirs[@]}" -gt 0 ]; then
+                cvmfs_expanded=$(IFS=:; echo "${_neurodesk_cvmfs_dirs[*]}")
+                if [ -d "$OFFLINE_MODULES" ]; then
+                        export MODULEPATH="${OFFLINE_MODULES}:${cvmfs_expanded}"
+                else
+                        export MODULEPATH="${cvmfs_expanded}"
+                fi
+                export CVMFS_DISABLE=false
+                _neurodesk_configure_lmod_rc "$NEURODESK_LMOD_RC"
+                unset cvmfs_expanded
         else
-                export MODULEPATH=${cvmfs_expanded}
+                export MODULEPATH="${OFFLINE_MODULES}"
+                export CVMFS_DISABLE=true
+                _neurodesk_remove_lmod_rc "$NEURODESK_LMOD_RC"
         fi
-        export CVMFS_DISABLE=false
-        unset cvmfs_expanded
+        unset _neurodesk_cvmfs_dirs _neurodesk_dir
 else
         # CVMFS genuinely unavailable (offline install / disabled).
-        export MODULEPATH=${OFFLINE_MODULES}
+        export MODULEPATH="${OFFLINE_MODULES}"
         export CVMFS_DISABLE=true
+        _neurodesk_remove_lmod_rc "$NEURODESK_LMOD_RC"
 fi
+unset -f _neurodesk_configure_lmod_rc _neurodesk_remove_lmod_rc
+unset NEURODESK_LMOD_RC
 
 # Show informational messages in interactive terminals (outside the NEURODESKTOP_ENV_SOURCED guard so they show on each new terminal)
 # Use a separate guard to prevent duplicate messages when sourced from both /etc/bash.bashrc and ~/.bashrc

@@ -274,14 +274,27 @@ sets that cost, so it is largest for users far from every mirror.
 After the deferred worker's CVMFS attempt, it launches
 [`warm_module_cache.sh`](../../config/jupyter/warm_module_cache.sh) in the
 background. The script runs as the notebook user with a clean environment and
-`nice -n 10`. After initializing the user's environment, it reads the cache
-directory from `module --config-json` and invalidates that cache so a restart
-lists tools published since the last build. The installed Lmod 8.7.60 uses
+`nice -n 10`. It initializes Lmod before sourcing
+`environment_variables.sh` so `LMOD_VERSION` is known when `LMOD_RC` is
+configured.
+
+When `/cvmfs/neurodesk.ardc.edu.au/lmod-cache/lmodrc.lua` is readable and
+`NEURODESK_LMOD_SYSTEM_CACHE` is not `0`, both `environment_variables.sh` and
+`jupyterlmod_modulepath.py` wire `LMOD_RC` to the pre-built CVMFS system spider
+cache (appending on Lmod 8+ and preserving a pre-existing single-file `LMOD_RC`
+on Lmod 6) and remove that entry if CVMFS becomes unavailable. When
+`module --config-json` reports a readable system spider cache,
+`warm_module_cache.sh` invalidates any existing user cache directory so newly
+added local modules are never hidden, then warms both `module --quiet avail`
+and `module --quiet --terse avail` without forcing a per-user cache rebuild.
+
+Without an active system cache, `warm_module_cache.sh` creates the cache
+directory reported by `module --config-json` (installed Lmod 8.7.60 uses
 `~/.cache/lmod` and does not honor `XDG_CACHE_HOME`; the warm-up follows Lmod's
-reported directory, including site overrides. It creates cache directories and
-files with a private umask, then runs
-`module avail` with `LMOD_SHORT_TIME=0` so Lmod writes the cache even when the
-build is quick. The build does not delay the worker's completion marker or
+reported directory, including site overrides) with a private umask, invalidates
+it so a restart lists tools published since the last build, and runs
+`module avail` with `LMOD_SHORT_TIME=0` so Lmod writes the user cache even when
+the build is quick. The build does not delay the worker's completion marker or
 Slurm. It is skipped when CVMFS modules are unavailable or when
 `NEURODESKTOP_LMOD_CACHE_WARMUP=0`, and it stops after 15 minutes. Failures are
 logged and leave Lmod to build the cache on demand. An `ml av` that runs during
