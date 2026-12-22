@@ -18,15 +18,41 @@ TIMEOUT_SECONDS="${NEURODESKTOP_WARM_TIMEOUT_SECONDS:-900}"
 log() { echo "[module-cache] $*"; }
 
 build_cache() {
-    local cache_dir
+    local config_out cache_dir has_system_cache
     unset NEURODESKTOP_ENV_SOURCED
-    # shellcheck source=/dev/null
-    source "$ENV_SCRIPT" >/dev/null 2>&1
+    # Initialize Lmod before sourcing environment_variables.sh so LMOD_VERSION
+    # is known when LMOD_RC is configured.
     # shellcheck source=/dev/null
     source "$LMOD_INIT"
-    cache_dir=$(module --config-json 2>&1 | python3 -c \
-        'import json, sys; print(json.load(sys.stdin)["configT"]["usrCacheDir"])') || return 1
+    # shellcheck source=/dev/null
+    source "$ENV_SCRIPT" >/dev/null 2>&1
+    config_out=$(module --config-json 2>&1 | python3 -c '
+import json, os, sys
+data = json.load(sys.stdin)
+usr_dir = data["configT"]["usrCacheDir"]
+has_sys = "no"
+for entry in data.get("cache") or []:
+    if isinstance(entry, list) and entry:
+        cdir = entry[0]
+        if any(os.access(os.path.join(cdir, fn), os.R_OK) for fn in ("spiderT.lua", "moduleT.lua")):
+            has_sys = "yes"
+            break
+print(f"{has_sys}\t{usr_dir}")
+') || return 1
+    IFS=$'\t' read -r has_system_cache cache_dir <<< "$config_out"
     umask 077
+    if [ "$has_system_cache" = "yes" ]; then
+        # A pre-built CVMFS system spider cache is active. Still invalidate any
+        # existing user cache so newly added local modules are never hidden for
+        # up to a day, and warm both plain `avail` (system cache file) and
+        # `--terse avail` (used by jupyterlmod side panel and tab completion).
+        if [ -d "$cache_dir" ]; then
+            : > "${cache_dir}/invalidated" || return 1
+        fi
+        module --quiet avail >/dev/null 2>&1 || return $?
+        module --quiet --terse avail >/dev/null 2>&1
+        return $?
+    fi
     mkdir -p "$cache_dir" || return 1
     # Lmod reuses a user cache for a day. Invalidate it so every start lists
     # tools published since; Lmod removes the marker after it rebuilds.

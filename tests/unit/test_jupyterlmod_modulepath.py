@@ -124,3 +124,48 @@ def test_install_ignores_jupyterlmod_traitlets_deprecation(tmp_path, monkeypatch
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
         assert module.install() is True
+
+
+def test_refresh_modulepath_wires_and_cleans_lmod_rc(tmp_path, monkeypatch):
+    module = load_modulepath_module()
+    cvmfs_root = tmp_path / "cvmfs"
+    cvmfs_modules = cvmfs_root / "neurodesk-modules"
+    (cvmfs_modules / "mri").mkdir(parents=True)
+    lmod_rc = cvmfs_root / "lmod-cache" / "lmodrc.lua"
+    lmod_rc.parent.mkdir(parents=True)
+    lmod_rc.write_text("scDescriptT = {}\n")
+
+    monkeypatch.setenv("CVMFS_MODULES", str(cvmfs_modules))
+    monkeypatch.delenv("LMOD_RC", raising=False)
+    monkeypatch.delenv("NEURODESK_LMOD_SYSTEM_CACHE", raising=False)
+
+    module.refresh_modulepath()
+    assert os.environ["LMOD_RC"] == str(lmod_rc)
+
+    # Pre-existing LMOD_RC on Lmod 8+ appends managed RC once.
+    monkeypatch.setenv("LMOD_RC", "/etc/site-lmodrc.lua")
+    monkeypatch.setenv("LMOD_VERSION", "8.7.60")
+    module.refresh_modulepath()
+    assert os.environ["LMOD_RC"] == f"/etc/site-lmodrc.lua:{lmod_rc}"
+
+    # Pre-existing LMOD_RC on Lmod 6 is preserved without colon concatenation.
+    monkeypatch.setenv("LMOD_RC", "/etc/site-lmodrc.lua")
+    monkeypatch.setenv("LMOD_VERSION", "6.6")
+    module.refresh_modulepath()
+    assert os.environ["LMOD_RC"] == "/etc/site-lmodrc.lua"
+
+    # Opt-out removes only Neurodesk's entry.
+    monkeypatch.setenv("LMOD_RC", f"/etc/site-lmodrc.lua:{lmod_rc}")
+    monkeypatch.setenv("NEURODESK_LMOD_SYSTEM_CACHE", "0")
+    module.refresh_modulepath()
+    assert os.environ["LMOD_RC"] == "/etc/site-lmodrc.lua"
+
+    # Disappearing CVMFS removes Neurodesk's entry cleanly.
+    monkeypatch.delenv("NEURODESK_LMOD_SYSTEM_CACHE", raising=False)
+    monkeypatch.setenv("LMOD_RC", str(lmod_rc))
+    monkeypatch.setenv("CVMFS_MODULES", str(tmp_path / "missing" / "neurodesk-modules"))
+    # Re-test against original path disappearing.
+    monkeypatch.setenv("CVMFS_MODULES", str(cvmfs_modules))
+    lmod_rc.unlink()
+    module.refresh_modulepath()
+    assert "LMOD_RC" not in os.environ

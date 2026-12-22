@@ -176,3 +176,40 @@ def test_deferred_startup_launches_warmup_without_delaying_done(tmp_path):
     while not (tmp_path / "warmed").exists() and time.monotonic() < deadline:
         time.sleep(0.1)
     assert (tmp_path / "warmed").exists(), "the warm-up must still run after startup is done"
+
+
+def test_warms_system_cache_invalidates_existing_user_cache_and_warms_terse(tmp_path):
+    env, calls, _, home = _fixture(tmp_path)
+    sys_cache_dir = tmp_path / "sys-cache"
+    sys_cache_dir.mkdir()
+    (sys_cache_dir / "spiderT.lua").write_text("spiderT = {}\n")
+    existing_user_cache = home / ".cache/lmod"
+    existing_user_cache.mkdir(parents=True)
+    (existing_user_cache / "spiderT.x86_64_Linux.lua").write_text("spiderT = {}\n")
+    _write(
+        tmp_path / "lmod/init/bash",
+        (
+            "module() {\n"
+            '    local cache_dir="${LMOD_TEST_CACHE_DIR:-$HOME/.cache/lmod}"\n'
+            '    if [ "$1" = "--config-json" ]; then\n'
+            f'        printf \'{{"configT":{{"usrCacheDir":"%s"}},"cache":[["{sys_cache_dir}","{sys_cache_dir}/system.txt"]]}}\\n\' "$cache_dir" >&2\n'
+            "        return 0\n"
+            "    fi\n"
+            '    marker=no; [ -f "$cache_dir/invalidated" ] && marker=yes\n'
+            f'    printf "%s|%s|%s|%s|%s\\n" "$(id -un)" "${{LMOD_SHORT_TIME:-unset}}" "$MODULEPATH" '
+            f'"$marker" "$*" >> "{calls}"\n'
+            "    return 0\n"
+            "}\n"
+        ),
+    )
+    result = _run(env)
+    assert result.returncode == 0, result.stderr
+    assert "cache built" in result.stdout
+    lines = [line.split("|") for line in calls.read_text().strip().splitlines()]
+    assert len(lines) == 2
+    assert lines[0][1] == "unset"
+    assert lines[0][3] == "yes"
+    assert lines[0][4] == "--quiet avail"
+    assert lines[1][1] == "unset"
+    assert lines[1][4] == "--quiet --terse avail"
+    assert (existing_user_cache / "invalidated").is_file()
