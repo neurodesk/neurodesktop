@@ -28,7 +28,7 @@ http://s1sydney-cvmfs.openhtc.io
 http://s1perth-cvmfs.openhtc.io
 http://s1nikhef-cvmfs.openhtc.io
 http://s1osggoc-cvmfs.openhtc.io:8080
-http://s1bnl-cvmfs.openhtc.io
+http://s1bnl-cvmfs.openhtc.io:8080
 http://s1fnal-cvmfs.openhtc.io:8080
 http://s1sampa-cvmfs.openhtc.io:8080
 http://s1ral-cvmfs.openhtc.io
