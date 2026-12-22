@@ -7,6 +7,8 @@
     "julia.executablePath": "/opt/julia-latest/bin/julia",
     "julia.enableTelemetry": false,
     "update.mode": "none",
+    "extensions.autoUpdate": false,
+    "extensions.autoCheckUpdates": false,
     "remote.autoForwardPorts": false,
     "remote.restoreForwardedPorts": false
 }

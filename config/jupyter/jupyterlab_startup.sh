@@ -274,6 +274,13 @@ ensure_codeserver_extensions() {
         return
     fi
 
+    # Prune obsolete extension directories and cached VSIX trash left by
+    # earlier sessions, and disable background extension auto-updates on
+    # existing homes unless the user explicitly opted in.
+    if [ -f /opt/neurodesktop/code_server_ready.py ]; then
+        /usr/bin/python3 -I /opt/neurodesktop/code_server_ready.py --prune-extensions || true
+    fi
+
     # Anthropic Claude assistant
     ensure_codeserver_extension "anthropic.claude-code"
 
@@ -295,6 +302,11 @@ ensure_codeserver_extensions() {
     
     # slurm extension
     ensure_codeserver_extension "xy-sss.slurm--extension"
+
+    # Clear VSIX archives moved into CachedExtensionVSIXs/.trash during install.
+    if [ -f /opt/neurodesktop/code_server_ready.py ]; then
+        /usr/bin/python3 -I /opt/neurodesktop/code_server_ready.py --prune-vsix-trash || true
+    fi
 }
 
 ensure_codeserver_extensions &
