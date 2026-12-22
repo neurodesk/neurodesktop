@@ -44,11 +44,16 @@ The session home is `/home/kasm-user`; persist that path instead of overriding
   `neurodesk cite` fetches, in the neurocontainers `apps.json` format; defaults
   to `https://apps-json.scigetorg.workers.dev/neuroimaging/apps.json` (mainly
   for testing)
-- `NEURODESKTOP_LMOD_CACHE_WARMUP`: defaults to `1`, building the notebook
-  user's Lmod module cache in the background after CVMFS mounts so the first
+- `NEURODESKTOP_LMOD_CACHE_WARMUP`: defaults to `1`, building or warming the
+  Lmod module cache in the background after CVMFS mounts so the first
   `ml av` does not fetch every modulefile. Set to `0` to skip it, for example
   on metered connections. See
   [Module cache warm-up](architecture/cvmfs.md#module-cache-warm-up).
+- `NEURODESK_LMOD_SYSTEM_CACHE`: defaults to `1`, wiring `LMOD_RC` to the
+  pre-built CVMFS Lmod system spider cache at
+  `/cvmfs/neurodesk.ardc.edu.au/lmod-cache/lmodrc.lua` when CVMFS is mounted
+  (preserving single-file `LMOD_RC` semantics on Lmod 6 and appending on
+  Lmod 8+). Set to `0` to opt out and fall back to per-user spider caches.
 - `CVMFS_DISABLE`: set to `true` to disable CVMFS mounting
 - `CVMFS_MODULES`: CVMFS module catalogue path used when refreshing
   `MODULEPATH`. Fixed to `/cvmfs/neurodesk.ardc.edu.au/neurodesk-modules/` by

@@ -160,12 +160,24 @@ def test_refresh_modulepath_wires_and_cleans_lmod_rc(tmp_path, monkeypatch):
     module.refresh_modulepath()
     assert os.environ["LMOD_RC"] == "/etc/site-lmodrc.lua"
 
-    # Disappearing CVMFS removes Neurodesk's entry cleanly.
+    # Non-directory entries inside CVMFS_MODULES are ignored.
+    (cvmfs_modules / "README.txt").write_text("not a category\n")
     monkeypatch.delenv("NEURODESK_LMOD_SYSTEM_CACHE", raising=False)
-    monkeypatch.setenv("LMOD_RC", str(lmod_rc))
-    monkeypatch.setenv("CVMFS_MODULES", str(tmp_path / "missing" / "neurodesk-modules"))
-    # Re-test against original path disappearing.
-    monkeypatch.setenv("CVMFS_MODULES", str(cvmfs_modules))
+    monkeypatch.delenv("MODULEPATH", raising=False)
+    monkeypatch.delenv("LMOD_RC", raising=False)
+    entries = module.refresh_modulepath()
+    assert str(cvmfs_modules / "mri") in entries
+    assert str(cvmfs_modules / "README.txt") not in entries
+    assert os.environ["LMOD_RC"] == str(lmod_rc)
+
+    # Disappearing lmodrc.lua removes Neurodesk's entry cleanly.
     lmod_rc.unlink()
     module.refresh_modulepath()
     assert "LMOD_RC" not in os.environ
+
+    # Disappearing CVMFS module directories also removes Neurodesk's entry cleanly.
+    lmod_rc.write_text("scDescriptT = {}\n")
+    monkeypatch.setenv("LMOD_RC", f"/etc/site-lmodrc.lua:{lmod_rc}")
+    (cvmfs_modules / "mri").rmdir()
+    module.refresh_modulepath()
+    assert os.environ["LMOD_RC"] == "/etc/site-lmodrc.lua"

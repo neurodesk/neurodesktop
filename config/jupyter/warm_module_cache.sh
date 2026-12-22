@@ -86,6 +86,7 @@ if [ "$(id -u)" -eq 0 ]; then
     # keeping the notebook user's conda-enabled PATH for Lmod/python3.
     run=(runuser -u "$user" -- env -i PATH="$_user_path" LANG="${LANG:-C.UTF-8}"
          HOME="$home" USER="$user" NB_USER="$user"
+         NEURODESK_LMOD_SYSTEM_CACHE="${NEURODESK_LMOD_SYSTEM_CACHE:-1}"
          NEURODESKTOP_WARM_LMOD_INIT="$LMOD_INIT" NEURODESKTOP_WARM_ENV_SCRIPT="$ENV_SCRIPT"
          "${run[@]}")
 fi

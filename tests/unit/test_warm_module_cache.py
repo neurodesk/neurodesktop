@@ -144,12 +144,13 @@ def test_root_builds_as_the_notebook_user_with_a_clean_environment(tmp_path):
         'exec env AS_USER=1 "$@"\n'
     ), 0o755)
     env.update(PATH=f"{shims}:{env['PATH']}", NB_USER="alice", HOME="/root-home",
-               STARTUP_SECRET="root-only")
+               STARTUP_SECRET="root-only", NEURODESK_LMOD_SYSTEM_CACHE="0")
     result = _run(env)
     assert result.returncode == 0, result.stdout + result.stderr
     invocation = log.read_text()
     assert invocation.startswith("-u alice -- env -i ")
     assert f"HOME={home}" in invocation
+    assert "NEURODESK_LMOD_SYSTEM_CACHE=0" in invocation
     assert "STARTUP_SECRET" not in invocation
     assert calls.read_text().count("--quiet avail") == 1
     assert (home / ".cache/lmod").is_dir()
@@ -213,3 +214,71 @@ def test_warms_system_cache_invalidates_existing_user_cache_and_warms_terse(tmp_
     assert lines[1][1] == "unset"
     assert lines[1][4] == "--quiet --terse avail"
     assert (existing_user_cache / "invalidated").is_file()
+
+
+def test_environment_variables_wires_and_cleans_lmod_rc(tmp_path):
+    cvmfs_root = tmp_path / "cvmfs" / "neurodesk.ardc.edu.au"
+    cvmfs_modules = cvmfs_root / "neurodesk-modules"
+    (cvmfs_modules / "mri").mkdir(parents=True)
+    (cvmfs_modules / "README.txt").write_text("not a category\n")
+    lmod_rc = cvmfs_root / "lmod-cache" / "lmodrc.lua"
+    lmod_rc.parent.mkdir(parents=True)
+    lmod_rc.write_text("scDescriptT = {}\n")
+
+    script = tmp_path / "environment_variables.sh"
+    script.write_text(
+        _source("environment_variables.sh")
+        .read_text()
+        .replace("/cvmfs/neurodesk.ardc.edu.au/", f"{cvmfs_root}/")
+    )
+
+    def run_env(**overrides):
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path),
+            "USER": "jovyan",
+            "NEURODESKTOP_LOCAL_CONTAINERS": str(tmp_path / "local"),
+            "NEURODESKTOP_SLURM_MODE": "local",
+            "NEURODESKTOP_MSG_SHOWN": "1",
+        }
+        env.update(overrides)
+        res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{script}" && printf "%s|%s|%s|%s" '
+                '"${LMOD_RC:-<unset>}" "$MODULEPATH" "$CVMFS_DISABLE" '
+                '"$(type -t _neurodesk_configure_lmod_rc || echo unset)"',
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert res.returncode == 0, res.stderr
+        return res.stdout.split("|")
+
+    # Sets LMOD_RC, filters non-directory entries, and unsets helper functions.
+    rc, mp, disabled, helper_type = run_env()
+    assert rc == str(lmod_rc)
+    assert mp == str(cvmfs_modules / "mri")
+    assert disabled == "false"
+    assert helper_type == "unset"
+
+    # Appends on Lmod 8+, preserves single-file LMOD_RC on Lmod 6.
+    rc, _, _, _ = run_env(LMOD_RC="/etc/site-lmodrc.lua", LMOD_VERSION="8.7.60")
+    assert rc == f"/etc/site-lmodrc.lua:{lmod_rc}"
+    rc, _, _, _ = run_env(LMOD_RC="/etc/site-lmodrc.lua", LMOD_VERSION="6.6")
+    assert rc == "/etc/site-lmodrc.lua"
+
+    # Opt-out removes only Neurodesk's entry.
+    rc, _, _, _ = run_env(
+        LMOD_RC=f"/etc/site-lmodrc.lua:{lmod_rc}",
+        NEURODESK_LMOD_SYSTEM_CACHE="0",
+    )
+    assert rc == "/etc/site-lmodrc.lua"
+
+    # Missing lmodrc.lua removes Neurodesk's entry cleanly.
+    lmod_rc.unlink()
+    rc, _, _, _ = run_env(LMOD_RC=str(lmod_rc))
+    assert rc == "<unset>"
