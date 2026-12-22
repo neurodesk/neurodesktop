@@ -36,7 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         cvmfs-servers: ["s1fnal-cvmfs.openhtc.io:8080",
-                        "s1bnl-cvmfs.openhtc.io",
+                        "s1bnl-cvmfs.openhtc.io:8080",
                         "s1osggoc-cvmfs.openhtc.io:8080",
                         "s1brisbane-cvmfs.openhtc.io",
                         "s1sydney-cvmfs.openhtc.io",
