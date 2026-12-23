@@ -1,6 +1,7 @@
 self-hosted-runner:
   labels:
     - ibm-arm-neurodesktop
+    - ibm-arm-nd-tests
     - neurodesk-syd-arcrunner-neurodesktop
 
 config-variables: null

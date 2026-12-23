@@ -525,12 +525,21 @@ passes does `merge-manifests` promote the architecture, date, and `latest` tags
 and copy them to configured registries. Failed candidates remain available for
 diagnosis under their run tags; they do not replace release tags.
 
-The ARM64 build job uses the dedicated Fusion OpenShift runner
-`ibm-arm-neurodesktop`. Its per-job rootless Docker daemon provides Buildx.
-The three workflows share one desktop build slot, separate from the 30
-Neurocontainers recipe slots. Native ARM64 runtime checks still run on
-Blacksmith VMs for the privileged desktop profiles. PR image acceptance
-continues to use GitHub-hosted runners.
+The three workflows share one Fusion ARM64 build slot
+(`ibm-arm-neurodesktop`) and four dedicated runtime test slots
+(`ibm-arm-nd-tests`). Each job gets a fresh rootless Docker daemon.
+The runtime jobs start after both architecture builds finish. They test
+sudo disabled, sudo enabled, package-only sudo and the HPC Apptainer
+simulation. The three Fusion sudo profiles start as root with Docker's default
+capabilities. The inner test container uses `seccomp=unconfined` so Apptainer
+can create user namespaces for the Glass tests. CVMFS is disabled for these
+profiles, and privileged mode would attempt a sysfs mount blocked by OpenShift.
+The HPC test creates bind mounts under `runner.temp` so the runner and Docker
+sidecar see the same files. The two CVMFS-enabled profiles remain amd64-only.
+PR image acceptance and scans use GitHub-hosted runners. The validator
+identifies Fusion's rootless ARM64 daemon by its `DOCKER_HOST` socket
+(`unix:///run/arc-docker/docker.sock`). The regular PR test container keeps
+`--privileged` on hosted ARM64 so Apptainer can set mount propagation.
 
 The production workflow retries a failed architecture build once after 30
 seconds. Both attempts use the same source SHA, build arguments, cache, and

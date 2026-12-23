@@ -64,12 +64,20 @@ cleanup() {
 trap cleanup EXIT
 
 if [ "$mode" != hpc ]; then
+  # Hosted ARM64 PR jobs need --privileged for Apptainer mount propagation.
+  # Fusion's rootless ARC daemon cannot mount sysfs with --privileged.
+  # On that socket, allow nested user namespaces for the Glass tests.
+  privilege=(--privileged)
+  if [[ ${RUNNER_ARCH:-} == ARM64 && ${DOCKER_HOST:-} == unix:///run/arc-docker/docker.sock &&
+    $cvmfs_disable == true && $needs_cvmfs == false ]]; then
+    privilege=(--security-opt seccomp=unconfined)
+  fi
   docker_args=()
   if [ "$needs_cvmfs" = "true" ]; then
     docker_args=(-v /cvmfs:/cvmfs:shared)
   fi
   docker rm -f neurodesktop-test 2>/dev/null || true
-  docker run -d --shm-size=1gb --privileged --user=root \
+  docker run -d --shm-size=1gb "${privilege[@]}" --user=root \
     --name neurodesktop-test \
     "${docker_args[@]}" \
     -e "CVMFS_DISABLE=$cvmfs_disable" \
