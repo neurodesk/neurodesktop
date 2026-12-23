@@ -1,5 +1,6 @@
 """The VS Code launcher hides code-server's socket until its routes answer."""
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -630,3 +631,238 @@ def test_socket_publication_serializes_cleanup_against_successor_publish(
 def test_launcher_is_installed_executable():
     dockerfile = repo_path("Dockerfile").read_text(encoding="utf-8")
     assert "install -m 0755 /tmp/jupyter/code_server_ready.py /opt/neurodesktop/code_server_ready.py" in dockerfile
+
+
+def test_ensure_extension_auto_update_disabled_merges_only_missing_keys(
+    code_server_ready, tmp_path
+):
+    data_dir = tmp_path / "code-server"
+    settings_path = data_dir / "User" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    settings_path.write_text(
+        json.dumps({"update.mode": "none", "editor.tabSize": 2}) + "\n",
+        encoding="utf-8",
+    )
+
+    assert code_server_ready.ensure_extension_auto_update_disabled(data_dir) is True
+    updated = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert updated == {
+        "update.mode": "none",
+        "editor.tabSize": 2,
+        "extensions.autoUpdate": False,
+        "extensions.autoCheckUpdates": False,
+    }
+    # Second call is a no-op once both keys are present.
+    assert code_server_ready.ensure_extension_auto_update_disabled(data_dir) is False
+
+
+def test_ensure_extension_auto_update_disabled_respects_user_override_and_jsonc(
+    code_server_ready, tmp_path
+):
+    opt_in_dir = tmp_path / "opt-in"
+    opt_in_settings = opt_in_dir / "User" / "settings.json"
+    opt_in_settings.parent.mkdir(parents=True)
+    opt_in_settings.write_text(
+        json.dumps({"extensions.autoUpdate": True}),
+        encoding="utf-8",
+    )
+
+    assert code_server_ready.ensure_extension_auto_update_disabled(opt_in_dir) is True
+    assert json.loads(opt_in_settings.read_text(encoding="utf-8")) == {
+        "extensions.autoUpdate": True,
+        "extensions.autoCheckUpdates": False,
+    }
+
+    jsonc_dir = tmp_path / "jsonc"
+    jsonc_settings = jsonc_dir / "User" / "settings.json"
+    jsonc_settings.parent.mkdir(parents=True)
+    raw_jsonc = '// user comment\n{"editor.fontSize": 14,}\n'
+    jsonc_settings.write_text(raw_jsonc, encoding="utf-8")
+
+    assert code_server_ready.ensure_extension_auto_update_disabled(jsonc_dir) is False
+    assert jsonc_settings.read_text(encoding="utf-8") == raw_jsonc
+
+    symlink_dir = tmp_path / "symlink"
+    target = tmp_path / "external-settings.json"
+    target.write_text('{"editor.fontSize": 12}\n', encoding="utf-8")
+    (symlink_dir / "User").mkdir(parents=True)
+    (symlink_dir / "User" / "settings.json").symlink_to(target)
+
+    assert code_server_ready.ensure_extension_auto_update_disabled(symlink_dir) is False
+    assert json.loads(target.read_text(encoding="utf-8")) == {"editor.fontSize": 12}
+
+
+def test_prune_obsolete_extensions_removes_only_safe_obsolete_entries(
+    code_server_ready, tmp_path
+):
+    ext_dir = tmp_path / "extensions"
+    ext_dir.mkdir()
+    obsolete_pkg = ext_dir / "openai.chatgpt-1.0.0-linux-x64"
+    obsolete_pkg.mkdir()
+    (obsolete_pkg / "payload.bin").write_text("stale", encoding="utf-8")
+
+    active_pkg = ext_dir / "openai.chatgpt-2.0.0-linux-x64"
+    active_pkg.mkdir()
+    (active_pkg / "payload.bin").write_text("active", encoding="utf-8")
+
+    outside = tmp_path / "outside-keep"
+    outside.mkdir()
+    (outside / "important.txt").write_text("keep", encoding="utf-8")
+    symlink_entry = ext_dir / "symlinked.ext-1.0.0"
+    symlink_entry.symlink_to(outside)
+
+    (ext_dir / ".obsolete").write_text(
+        json.dumps(
+            {
+                "openai.chatgpt-1.0.0-linux-x64": True,
+                "already.gone-0.1.0": True,
+                "../outside-keep": True,
+                "symlinked.ext-1.0.0": True,
+                "openai.chatgpt-2.0.0-linux-x64": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    removed = code_server_ready.prune_obsolete_extensions(ext_dir)
+    assert removed == 1
+    assert not obsolete_pkg.exists()
+    assert active_pkg.exists()
+    assert outside.exists() and (outside / "important.txt").read_text(encoding="utf-8") == "keep"
+    assert symlink_entry.is_symlink()
+    remaining = json.loads((ext_dir / ".obsolete").read_text(encoding="utf-8"))
+    assert "openai.chatgpt-1.0.0-linux-x64" not in remaining
+    assert "already.gone-0.1.0" not in remaining
+    assert remaining["../outside-keep"] is True
+    assert remaining["symlinked.ext-1.0.0"] is True
+    assert remaining["openai.chatgpt-2.0.0-linux-x64"] is False
+
+
+def test_prune_obsolete_extensions_unlinks_empty_obsolete_file(
+    code_server_ready, tmp_path
+):
+    ext_dir = tmp_path / "extensions"
+    ext_dir.mkdir()
+    old = ext_dir / "anthropic.claude-code-1.0.0"
+    old.mkdir()
+    (ext_dir / ".obsolete").write_text(
+        json.dumps({"anthropic.claude-code-1.0.0": True}),
+        encoding="utf-8",
+    )
+
+    assert code_server_ready.prune_obsolete_extensions(ext_dir) == 1
+    assert not old.exists()
+    assert not (ext_dir / ".obsolete").exists()
+
+
+def test_prune_cached_vsix_trash_clears_entries_without_following_symlinks(
+    code_server_ready, tmp_path
+):
+    data_dir = tmp_path / "code-server"
+    trash_dir = data_dir / "CachedExtensionVSIXs" / ".trash"
+    trash_dir.mkdir(parents=True)
+    vsix_file = trash_dir / "openai.chatgpt-1.0.0"
+    vsix_file.write_bytes(b"vsix")
+    nested_dir = trash_dir / "partial-extract"
+    nested_dir.mkdir()
+    (nested_dir / "file.txt").write_text("tmp", encoding="utf-8")
+
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep", encoding="utf-8")
+    (trash_dir / "link-to-outside").symlink_to(outside)
+
+    removed = code_server_ready.prune_cached_vsix_trash(data_dir)
+    assert removed == 3
+    assert list(trash_dir.iterdir()) == []
+    assert outside.exists() and (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_cli_prune_modes_and_launcher_cleanup_before_exec(tmp_path):
+    data_dir = tmp_path / "data"
+    ext_dir = data_dir / "extensions"
+    trash_dir = data_dir / "CachedExtensionVSIXs" / ".trash"
+    settings_path = data_dir / "User" / "settings.json"
+    ext_dir.mkdir(parents=True)
+    trash_dir.mkdir(parents=True)
+    settings_path.parent.mkdir(parents=True)
+
+    settings_path.write_text('{"update.mode": "none"}\n', encoding="utf-8")
+    stale_ext = ext_dir / "openai.chatgpt-0.9.0"
+    stale_ext.mkdir()
+    (ext_dir / ".obsolete").write_text('{"openai.chatgpt-0.9.0": true}', encoding="utf-8")
+    (trash_dir / "openai.chatgpt-0.9.0").write_bytes(b"stale")
+
+    # --prune-vsix-trash touches only .trash, leaving settings and .obsolete intact.
+    subprocess.run(
+        [str(LAUNCHER), "--prune-vsix-trash", "--user-data-dir", str(data_dir)],
+        check=True,
+    )
+    assert list(trash_dir.iterdir()) == []
+    assert stale_ext.exists()
+    assert "extensions.autoUpdate" not in json.loads(settings_path.read_text(encoding="utf-8"))
+
+    # --prune-extensions cleans .obsolete, .trash, and disables auto-updates.
+    (trash_dir / "anthropic.claude-code-0.9.0").write_bytes(b"stale")
+    subprocess.run(
+        [str(LAUNCHER), "--prune-extensions", "--user-data-dir", str(data_dir)],
+        check=True,
+    )
+    assert not stale_ext.exists()
+    assert not (ext_dir / ".obsolete").exists()
+    assert list(trash_dir.iterdir()) == []
+    updated = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert updated["extensions.autoUpdate"] is False
+    assert updated["extensions.autoCheckUpdates"] is False
+
+
+def test_launcher_cleans_extension_storage_before_starting_code_server(tmp_path):
+    data_dir = tmp_path / "user-data"
+    ext_dir = data_dir / "extensions"
+    trash_dir = data_dir / "CachedExtensionVSIXs" / ".trash"
+    settings_path = data_dir / "User" / "settings.json"
+    ext_dir.mkdir(parents=True)
+    trash_dir.mkdir(parents=True)
+    settings_path.parent.mkdir(parents=True)
+
+    settings_path.write_text('{"update.mode": "none"}\n', encoding="utf-8")
+    stale_ext = ext_dir / "openai.chatgpt-1.0.0"
+    stale_ext.mkdir()
+    (ext_dir / ".obsolete").write_text('{"openai.chatgpt-1.0.0": true}', encoding="utf-8")
+    (trash_dir / "stale.vsix").write_bytes(b"stale")
+
+    # Fake code-server verifies cleanup already completed before it starts.
+    fake = tmp_path / "fake-code-server"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        f"data = Path({str(data_dir)!r})\n"
+        "assert not (data / 'extensions' / 'openai.chatgpt-1.0.0').exists()\n"
+        "assert not (data / 'extensions' / '.obsolete').exists()\n"
+        "assert list((data / 'CachedExtensionVSIXs' / '.trash').iterdir()) == []\n"
+        "cfg = json.loads((data / 'User' / 'settings.json').read_text())\n"
+        "assert cfg['extensions.autoUpdate'] is False\n"
+        "assert cfg['extensions.autoCheckUpdates'] is False\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+
+    socket_dir = Path(tempfile.mkdtemp(prefix="jupyter-server-proxy-", dir="/tmp"))
+    try:
+        endpoint = socket_dir / "socket"
+        result = subprocess.run(
+            [
+                str(LAUNCHER),
+                str(fake),
+                "--user-data-dir",
+                str(data_dir),
+                "--socket",
+                str(endpoint),
+            ],
+            check=False,
+        )
+        assert result.returncode == 0
+    finally:
+        shutil.rmtree(socket_dir, ignore_errors=True)

@@ -272,9 +272,10 @@ restore_defaults() {
         dest_file="${HOME_DIR}/${rel_path}"
 
         log_info "Processing: $rel_path"
-        # Seed page_config.json only when missing; update_page_config.py merges
-        # and migrates existing user settings without erasing user overrides.
-        if [ "$rel_path" = ".jupyter/labconfig/page_config.json" ]; then
+        # Seed user-owned JSON configs only when missing; dedicated startup
+        # hooks merge new defaults without erasing user overrides.
+        if [ "$rel_path" = ".jupyter/labconfig/page_config.json" ] \
+            || [ "$rel_path" = ".local/share/code-server/User/settings.json" ]; then
             sync_file_from_defaults "$src_file" "$dest_file" 1
         else
             sync_file_from_defaults "$src_file" "$dest_file"
