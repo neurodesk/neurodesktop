@@ -22,6 +22,8 @@ import uuid
 
 CATEGORIES = ("updates", "security", "dead-code", "test-coverage", "refactoring")
 IMAGE = "neurodesktop-agentic:codex-0.168.0"
+CODEX_TIMEOUT = 5400
+VALIDATION_TIMEOUT = 3120
 MAX_COMMAND_OUTPUT = 8 * 1024 * 1024
 MAX_PATCH = 2 * 1024 * 1024
 MAX_RESULT_BODY = 30000
@@ -836,7 +838,7 @@ def validate_candidate_patch(workspace, control, output, baseline, *, unchanged_
     try:
         return command(docker_args(
             name, workspace, control, output, baseline=baseline
-        ) + cmd, timeout=1800)
+        ) + cmd, timeout=VALIDATION_TIMEOUT)
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
 
@@ -906,7 +908,7 @@ def run_candidate(task, workspace, control, output, auth, model):
                 "--output-last-message", "/output/result.json",
             ] + permission_args() + ["-"]
             try:
-                command(args, data=prompt, timeout=5400)
+                command(args, data=prompt, timeout=CODEX_TIMEOUT)
             finally:
                 subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
             secrets += token_values(auth)
