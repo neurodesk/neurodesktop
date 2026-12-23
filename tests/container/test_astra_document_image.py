@@ -152,7 +152,6 @@ def test_file_browser_astra_document_refreshes_saved_spec_and_run(tmp_path):
     environment = {
         **os.environ,
         "HOME": str(tmp_path),
-        "NBI_TOUR_CONFIG_PATH": "/opt/jovyan_defaults/.jupyter/nbi/tour_config.json",
     }
     config = tmp_path / "jupyter_server_config.py"
     config.write_text(

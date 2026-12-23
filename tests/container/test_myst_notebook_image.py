@@ -368,7 +368,6 @@ def test_myst_headings_toc_fragment_links_and_rise_directives(tmp_path: Path) ->
     env = {
         **os.environ,
         "HOME": str(tmp_path),
-        "NBI_TOUR_CONFIG_PATH": "/opt/jovyan_defaults/.jupyter/nbi/tour_config.json",
     }
     server_config = tmp_path / "jupyter_server_config.py"
     server_config.write_text(

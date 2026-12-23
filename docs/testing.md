@@ -71,11 +71,16 @@ Git, curl, `jq`, GNU `mkdir`, and `ssh-keygen` (`openssh-client`); see
 `.github/workflows/unit-tests.yml`. The terminal-creation
 tests stub `curl` but use the real `jq` to parse responses.
 
+`docker exec` starts pytest without the exports from `environment_variables.sh`.
+`tests/conftest.py` therefore sets `NBI_TOUR_CONFIG_PATH` to the image's
+installed default, and every Jupyter server that a test starts inherits it. Without
+this setting, NBI's first-run tour can open over JupyterLab on a fresh home and
+take the clicks of a browser test. An explicit value still takes precedence.
+
 The installed workspace-link browser test starts Jupyter directly with a fresh
-home. It sets `NBI_TOUR_CONFIG_PATH` to the image's installed default and checks
-the authenticated capabilities response before clicking launcher tiles. This
-preserves the normal startup configuration that disables NBI's first-run tour
-and confirms that `refresh_open_files_on_disk_change` is locked off.
+home. It checks the authenticated capabilities response before clicking launcher
+tiles. This confirms that the server loaded the tour configuration and that
+`refresh_open_files_on_disk_change` is locked off.
 The same journey adds real launcher-model entries before clicking Slurm in two
 new launchers. The click waits for the tile to remain visible and unobscured
 as those entries change its position.

@@ -42,8 +42,7 @@ def test_document_viewers_open_and_render_local_volume(tmp_path, graphics_displa
              f"--ServerApp.port={port}", "--ServerApp.port_retries=0",
              f"--ServerApp.base_url={base_path}", f"--ServerApp.root_dir={tmp_path}",
              f"--FileContentsManager.preferred_dir={tmp_path}", f"--IdentityProvider.token={token}"],
-            env={**os.environ, "HOME": str(tmp_path),
-                 "NBI_TOUR_CONFIG_PATH": "/opt/jovyan_defaults/.jupyter/nbi/tour_config.json"}, stdout=log, stderr=subprocess.STDOUT,
+            env={**os.environ, "HOME": str(tmp_path)}, stdout=log, stderr=subprocess.STDOUT,
         )
         try:
             _wait_for_server(f"{origin}{base_path}api/status?token={token}", server, log_path)

@@ -170,7 +170,6 @@ def test_clicking_workspace_links_opens_rendered_documents(tmp_path, base):
     environment = {
         **os.environ,
         "HOME": str(tmp_path),
-        "NBI_TOUR_CONFIG_PATH": "/opt/jovyan_defaults/.jupyter/nbi/tour_config.json",
     }
     # Slurm initialization overwrites flat Tornado settings from this traitlet.
     # Keep this browser test independent of a host controller in HPC mode.
