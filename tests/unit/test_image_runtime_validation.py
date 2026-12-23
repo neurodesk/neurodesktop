@@ -195,6 +195,9 @@ def test_authenticated_http_response_runs_tests_and_cleans_up(validate, workflow
             "-R", f"{os.getuid()}:{os.getgid()}", "/cleanup",
         ]
     else:
+        command = next(record["args"] for record in records if record["args"][:2] == ["run", "-d"])
+        assert "--privileged" in command
+        assert "--security-opt" not in command
         assert records[-1]["args"] == ["rm", "-f", "neurodesktop-test"]
     assert not list(resources.iterdir())
     assert not (resources.parent / "sleep.log").exists()
