@@ -530,9 +530,11 @@ The three workflows share one Fusion ARM64 build slot
 (`ibm-arm-nd-tests`). Each job gets a fresh rootless Docker daemon.
 The runtime jobs start after both architecture builds finish. They test
 sudo disabled, sudo enabled, package-only sudo and the HPC Apptainer
-simulation. The HPC test creates bind mounts under `runner.temp` so the
-runner and Docker sidecar see the same files. The two CVMFS-enabled profiles
-remain amd64-only. PR image acceptance and scans use GitHub-hosted runners.
+simulation. The three ARM64 sudo profiles start as root with Docker's default
+capabilities. CVMFS is disabled for these profiles, and privileged mode would
+attempt a sysfs mount blocked by OpenShift. The HPC test creates bind mounts
+under `runner.temp` so the runner and Docker sidecar see the same files.
+The two CVMFS-enabled profiles remain amd64-only. PR image acceptance and scans use GitHub-hosted runners.
 
 The production workflow retries a failed architecture build once after 30
 seconds. Both attempts use the same source SHA, build arguments, cache, and

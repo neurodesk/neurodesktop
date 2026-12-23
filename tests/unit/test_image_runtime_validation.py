@@ -39,7 +39,7 @@ import time
 
 args = sys.argv[1:]
 record = {"args": args}
-if args[:2] == ["run", "-d"] and "--privileged" not in args:
+if args[:2] == ["run", "-d"] and "APPTAINER_CONTAINER=1" in args:
     mounts = [args[i + 1] for i, arg in enumerate(args) if arg == "-v"]
     record["resources"] = [mount.split(":", 1)[0] for mount in mounts]
     record["passwd"] = Path(record["resources"][1]).read_text()
@@ -93,8 +93,8 @@ sys.exit(99)
     mktemp = commands / "mktemp"
     mktemp.write_text('''#!/usr/bin/env bash
 echo allocation >> "$ALLOCATION_TRACE"
-if [ "${FAIL_ALLOCATION:-}" = "$(wc -l < "$ALLOCATION_TRACE")" ]; then exit 31; fi
-exec /usr/bin/mktemp "$@"
+if [ "${FAIL_ALLOCATION:-0}" -eq "$(wc -l < "$ALLOCATION_TRACE")" ]; then exit 31; fi
+exec /usr/bin/mktemp "$@" "$TMPDIR/tmp.XXXXXXXXXX"
 ''')
     mktemp.chmod(0o755)
     rm = commands / "rm"
@@ -117,6 +117,7 @@ exec /bin/rm "$@"
                 and ("HPC" in step["name"]) == hpc
             )
         values = {
+            "runner.temp": str(resources),
             "matrix.profile.grant_sudo": grant_sudo,
             "matrix.profile.needs_cvmfs": str(cvmfs).lower(),
             "matrix.profile.cvmfs_disable": str(not cvmfs).lower(),
@@ -134,6 +135,7 @@ exec /bin/rm "$@"
             "PATH": f"{commands}:{os.environ['PATH']}",
             "TMPDIR": str(resources),
             "IMAGE_REF": IMAGE,
+            "RUNNER_ARCH": "X64",
             "DOCKER_TRACE": str(trace),
             "SLEEP_TRACE": str(tmp_path / "sleep.log"),
             "ALLOCATION_TRACE": str(tmp_path / "allocation.log"),
@@ -233,6 +235,23 @@ def test_regular_profile_preserves_cvmfs_privileges_and_package_security_order(v
         "exec", "-e", "NEURODESKTOP_TEST_ALLOW_GLOBAL_DESKTOP_SERVICES=1",
         "-u", "jovyan", "neurodesktop-test", "pytest", "/opt/tests/", "-v",
     ]
+
+
+@pytest.mark.parametrize("grant_sudo", ["no", "yes", "packages"])
+def test_arm64_runs_full_suite_with_root_startup_without_privileged_mounts(validate, grant_sudo):
+    result, records, _ = validate(grant_sudo=grant_sudo, RUNNER_ARCH="ARM64")
+
+    assert result.returncode == 0, result.stderr
+    command = next(record["args"] for record in records if record["args"][:2] == ["run", "-d"])
+    assert "--privileged" not in command
+    assert "--user=root" in command
+    assert "CVMFS_DISABLE=true" in command
+    assert f"GRANT_SUDO={grant_sudo}" in command
+    calls = pytest_calls(records)
+    assert calls[-1][-3:] == ["pytest", "/opt/tests/", "-v"]
+    assert len(calls) == (2 if grant_sudo == "packages" else 1)
+    if grant_sudo == "packages":
+        assert "/opt/tests/test_security_policy.py" in calls[0]
 
 
 def test_hpc_profile_preserves_foreign_identity_and_removes_temporary_files(validate):
