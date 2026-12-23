@@ -69,7 +69,7 @@ jobs:
     needs: prepare
     if: needs.prepare.result == 'success' && needs.prepare.outputs.skip == 'false'
     runs-on: ${{ vars.AGENTIC_RUNNER || 'neurodesk-syd-arcrunner-neurodesktop' }}
-    timeout-minutes: 125
+    timeout-minutes: 155
     permissions:
       contents: read
     concurrency:

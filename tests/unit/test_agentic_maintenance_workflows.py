@@ -9,7 +9,7 @@ import textwrap
 
 import pytest
 
-from testlib import repo_path
+from testlib import load_source_module, repo_path
 
 
 WORKFLOWS = repo_path('.github/workflows')
@@ -60,7 +60,6 @@ def test_model_runner_and_publisher_have_separate_permissions_and_artifacts():
     assert "vars.AGENTIC_CODEX_HOME || '/var/lib/neurodesktop-codex'" in candidate
     assert 'group: neurodesktop-codex-subscription' in candidate
     assert 'queue: max' in candidate and 'cancel-in-progress: false' in candidate
-    assert 'timeout-minutes: 125' in candidate
     assert 'persist-credentials: false' in candidate
     assert 'ref: ${{ needs.prepare.outputs.base_sha }}' not in workflow
     assert 'ref: ${{ github.event.repository.default_branch }}' in candidate
@@ -167,7 +166,6 @@ def test_readiness_and_unit_ci_exercise_the_offline_validator():
         assert 'agentic_worker.py canary' in commands
         assert commands.index('agentic_worker.py stage') < commands.index('docker build')
         assert commands.index('docker build') < commands.index('agentic_worker.py canary')
-        assert job['timeout-minutes'] >= 40
         checkout = next(step for step in job['steps'] if step.get('uses', '').startswith('actions/checkout@'))
         assert checkout['with']['ref'] == '${{ github.sha }}'
         assert checkout['with']['persist-credentials'] is False
@@ -175,6 +173,27 @@ def test_readiness_and_unit_ci_exercise_the_offline_validator():
     unit_job = yaml.safe_load(source('unit-tests.yml'))['jobs']['worker-validation']
     assert 'secrets.' not in str(unit_job)
     assert 'AGENTIC_CODEX_HOME' not in str(unit_job)
+
+
+def test_nested_validation_deadlines_leave_time_to_report():
+    import yaml
+
+    validator = load_source_module(
+        'agentic_validator_deadlines', '/opt/validate.py', 'config/agentic/validate.py')
+    worker = load_source_module(
+        'agentic_worker_deadlines', '/opt/agentic_worker.py', '.github/scripts/agentic_worker.py')
+
+    def job_seconds(filename, job):
+        return yaml.safe_load(source(filename))['jobs'][job]['timeout-minutes'] * 60
+
+    # Both suites may use their full deadline and still report within the
+    # controller deadline; each job then needs time for setup and artifacts.
+    assert worker.VALIDATION_TIMEOUT >= 2 * validator.STAGE_TIMEOUT + 60
+    setup = 600
+    assert job_seconds('agentic-worker.yml', 'candidate') >= (
+        worker.CODEX_TIMEOUT + worker.VALIDATION_TIMEOUT + setup)
+    for filename, job in (('agentic-readiness.yml', 'readiness'), ('unit-tests.yml', 'worker-validation')):
+        assert job_seconds(filename, job) >= worker.VALIDATION_TIMEOUT + setup
 
 
 def test_worker_image_tags_and_renovate_sources_match_installed_codex():

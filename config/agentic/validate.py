@@ -20,7 +20,7 @@ import time
 LINT_NODE_MODULES = Path("/opt/javascript-lint/node_modules")
 MAX_STAGE_OUTPUT = 8 * 1024 * 1024
 STAGE_TAIL_BYTES = 8 * 1024
-STAGE_TIMEOUT = 840
+STAGE_TIMEOUT = 1500
 
 
 BASELINE_BOOTSTRAP = r"""

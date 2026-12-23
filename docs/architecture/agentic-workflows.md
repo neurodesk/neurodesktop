@@ -179,9 +179,12 @@ time, and bounded output. A failure in the first suite does not prevent the
 second suite from running or disappear behind its output. Missing tools,
 test failures, and interrupted validation remain failures; a failed unchanged
 checkout is not automatically classified as an environment problem.
-Each suite has an 840-second deadline, an 8 MiB output limit, and an 8 KiB
+Each suite has a 1,500-second deadline, an 8 MiB output limit, and an 8 KiB
 retained output tail. These limits leave time for both reports beneath the
-controller's 1,800-second validation deadline. A timeout or output overflow
+controller's 3,120-second validation deadline, which in turn fits the job
+timeouts. The suite takes about 900 seconds on the self-hosted runner, roughly
+twice as long as on a GitHub-hosted runner, so size these limits from
+self-hosted timings and raise them together. A timeout or output overflow
 terminates that suite's process group and still fails validation.
 When a suite's leader exits, the validator kills remaining processes in its
 group and drains buffered output for at most one second. It retains the leader's
