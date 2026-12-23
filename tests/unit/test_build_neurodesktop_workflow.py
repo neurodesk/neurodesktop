@@ -251,8 +251,15 @@ def test_every_image_flavor_runs_native_arm64_runtime_checks():
     for path in IMAGE_TEST_WORKFLOWS:
         job = yaml.safe_load(path.read_text())['jobs']['test-image']
         assert set(job['strategy']['matrix']['arch']) == {'amd64', 'arm64'}
-        assert 'arm64' in job['runs-on']
-        assert 'blacksmith' in job['runs-on']
+        assert job["runs-on"] == "${{ matrix.arch == 'arm64' && 'ibm-arm-nd-tests' || 'ubuntu-22.04' }}"
+        matrix = job["strategy"]["matrix"]
+        profiles = [p for p in matrix["profile"] if {"arch": "arm64", "profile": p} not in matrix["exclude"]]
+        assert sorted((p.get("hpc_mode", False), p["grant_sudo"]) for p in profiles) == [
+            (False, "no"), (False, "packages"), (False, "yes"), (True, "no"),
+        ]
+        steps = {step["name"]: step for step in job["steps"]}
+        assert steps["Free up build space"]["if"] == "runner.environment == 'github-hosted'"
+        assert steps["Test container (HPC Apptainer simulation)"]["env"]["TMPDIR"] == "${{ runner.temp }}"
 
 
 def test_every_image_flavor_invokes_the_runtime_validator_with_its_profile():
