@@ -1,6 +1,8 @@
 import json
 import os
+import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -36,11 +38,14 @@ def test_nbi_tour_config_disables_all_known_steps():
         assert step_config == {"enabled": False}, step_id
 
 
-@pytest.mark.parametrize("override, expected", [
-    (None, "/opt/jovyan_defaults/.jupyter/nbi/tour_config.json"),
-    ("", "/opt/jovyan_defaults/.jupyter/nbi/tour_config.json"),
+OVERRIDES = pytest.mark.parametrize("override, expected", [
+    (None, NBI_TOUR_CONFIG_PATH),
+    ("", NBI_TOUR_CONFIG_PATH),
     ("/tmp/custom-tour.json", "/tmp/custom-tour.json"),
 ])
+
+
+@OVERRIDES
 def test_nbi_tour_config_default_and_override_are_exported(tmp_path, override, expected):
     env_script = resolve_source(
         "/opt/neurodesktop/environment_variables.sh",
@@ -59,6 +64,28 @@ def test_nbi_tour_config_default_and_override_are_exported(tmp_path, override, e
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == expected
+
+
+@OVERRIDES
+def test_servers_started_by_tests_inherit_the_startup_tour_config(tmp_path, override, expected):
+    """CI runs pytest through ``docker exec``, which skips the startup exports."""
+    shutil.copy(repo_path("tests/conftest.py"), tmp_path)
+    (tmp_path / "test_server.py").write_text(
+        "import os, subprocess\n"
+        "def test_server():\n"
+        "    command = ['bash', '-c', 'printf \"%s\" \"$NBI_TOUR_CONFIG_PATH\"']\n"
+        "    assert subprocess.check_output(command, text=True) == "
+        f"{expected!r}\n"
+    )
+    environment = {**os.environ}
+    environment.pop("NBI_TOUR_CONFIG_PATH", None)
+    if override is not None:
+        environment["NBI_TOUR_CONFIG_PATH"] = override
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", str(tmp_path)], cwd=tmp_path,
+        env=environment, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_dockerfile_installs_nbi_tour_config():
