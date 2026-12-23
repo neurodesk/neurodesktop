@@ -6,10 +6,18 @@ directory on ``sys.path`` explicitly means ``from testlib import ...`` resolves
 the same way in every layout.
 """
 
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+# ``docker exec ... pytest`` skips environment_variables.sh. Without this export,
+# the first-run tour can cover JupyterLab and take the clicks of a browser test.
+os.environ["NBI_TOUR_CONFIG_PATH"] = (
+    os.environ.get("NBI_TOUR_CONFIG_PATH")
+    or "/opt/jovyan_defaults/.jupyter/nbi/tour_config.json"
+)
 
 
 import pytest
