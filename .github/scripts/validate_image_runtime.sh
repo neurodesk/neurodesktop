@@ -64,11 +64,12 @@ cleanup() {
 trap cleanup EXIT
 
 if [ "$mode" != hpc ]; then
-  # Fusion's rootless daemon cannot mount sysfs for --privileged.
-  # Nested Apptainer needs user namespaces for the Glass tests. Keep
-  # Docker's default capabilities and relax only the inner seccomp filter.
+  # Hosted ARM64 PR jobs need --privileged for Apptainer mount propagation.
+  # Fusion's rootless ARC daemon cannot mount sysfs with --privileged.
+  # On that socket, allow nested user namespaces for the Glass tests.
   privilege=(--privileged)
-  if [[ ${RUNNER_ARCH:-} == ARM64 && $cvmfs_disable == true && $needs_cvmfs == false ]]; then
+  if [[ ${RUNNER_ARCH:-} == ARM64 && ${DOCKER_HOST:-} == unix:///run/arc-docker/docker.sock &&
+    $cvmfs_disable == true && $needs_cvmfs == false ]]; then
     privilege=(--security-opt seccomp=unconfined)
   fi
   docker_args=()

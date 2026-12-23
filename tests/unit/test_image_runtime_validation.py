@@ -105,10 +105,10 @@ exec /bin/rm "$@"
     rm.chmod(0o755)
 
     def run(workflow=WORKFLOWS[0], *, hpc=False, grant_sudo="no", cvmfs=False,
-            cancel_scope=None, acceptance=False, **scenario):
-        if acceptance:
+            cancel_scope=None, pr_profile=None, **scenario):
+        if pr_profile:
             steps = yaml.safe_load(repo_path(".github/workflows/pr-image-validation.yml").read_text())["jobs"]["image"]["steps"]
-            step = next(step for step in steps if step.get("run", "").endswith(" acceptance"))
+            step = next(step for step in steps if f'"$IMAGE_REF" {pr_profile}' in step.get("run", ""))
         else:
             steps = yaml.safe_load(workflow.read_text())["jobs"]["test-image"]["steps"]
             step = next(
@@ -136,6 +136,7 @@ exec /bin/rm "$@"
             "TMPDIR": str(resources),
             "IMAGE_REF": IMAGE,
             "RUNNER_ARCH": "X64",
+            "DOCKER_HOST": "",
             "DOCKER_TRACE": str(trace),
             "SLEEP_TRACE": str(tmp_path / "sleep.log"),
             "ALLOCATION_TRACE": str(tmp_path / "allocation.log"),
@@ -240,9 +241,23 @@ def test_regular_profile_preserves_cvmfs_privileges_and_package_security_order(v
     ]
 
 
+def test_hosted_arm64_pr_keeps_privileged_mounts_for_apptainer(validate):
+    result, records, _ = validate(pr_profile="regular", RUNNER_ARCH="ARM64")
+
+    assert result.returncode == 0, result.stderr
+    command = next(record["args"] for record in records if record["args"][:2] == ["run", "-d"])
+    assert "--privileged" in command
+    assert "--security-opt" not in command
+    security, suite = pytest_calls(records)
+    assert "/opt/tests/test_security_policy.py" in security
+    assert suite[-3:] == ["pytest", "/opt/tests/", "-v"]
+
+
 @pytest.mark.parametrize("grant_sudo", ["no", "yes", "packages"])
-def test_arm64_runs_full_suite_with_root_startup_without_privileged_mounts(validate, grant_sudo):
-    result, records, _ = validate(grant_sudo=grant_sudo, RUNNER_ARCH="ARM64")
+def test_fusion_arm64_runs_full_suite_without_privileged_mounts(validate, grant_sudo):
+    result, records, _ = validate(
+        grant_sudo=grant_sudo, RUNNER_ARCH="ARM64", DOCKER_HOST="unix:///run/arc-docker/docker.sock",
+    )
 
     assert result.returncode == 0, result.stderr
     command = next(record["args"] for record in records if record["args"][:2] == ["run", "-d"])
@@ -467,7 +482,7 @@ def test_invalid_request_has_no_container_side_effects(tmp_path, args):
 
 
 def test_acceptance_requires_applications_and_graphics_and_propagates_failure(validate):
-    result, records, _ = validate(acceptance=True, GRAPHICS_STATUS=37)
+    result, records, _ = validate(pr_profile="acceptance", GRAPHICS_STATUS=37)
     assert result.returncode == 37, result.stderr
     calls = pytest_calls(records)
     assert any("NEURODESKTOP_REQUIRE_APPLICATIONS=1" in call for call in calls)
@@ -479,7 +494,7 @@ def test_acceptance_requires_applications_and_graphics_and_propagates_failure(va
 
 @pytest.mark.parametrize("scope", ["shell", "group"])
 def test_pr_acceptance_cancellation_stops_tests_and_cleans_up(validate, scope):
-    result, records, resources = validate(acceptance=True, cancel_scope=scope)
+    result, records, resources = validate(pr_profile="acceptance", cancel_scope=scope)
     assert result.returncode == -signal.SIGTERM
     assert not pytest_calls(records)
     assert any(record["args"] == ["rm", "-f", "neurodesktop-test"] for record in records[2:])
