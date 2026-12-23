@@ -280,6 +280,7 @@ jobs:
       run: |
         python scripts/check_fsl_notebook.py \
           --server-url "$API_URL/user/$USER/" \
+          --notebook tests/container/fixtures/fsl-bet/anatomical-phantom.ipynb \
           --output-name "$OUTPUT_NAME" \
           --evidence-dir fsl-evidence
         echo "NOTEBOOK_SUCCESS=true" >> "$GITHUB_ENV"
