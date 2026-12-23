@@ -30,8 +30,9 @@ recursively launch agents to repair their own unavailable authentication or runn
 The reporter groups unresolved failures only when the workflow ID, head
 repository, exact branch or PR scope, source SHA, and complete failure bundle
 match. Matrix job names and failed step names remain part of the identity.
-Complete Trivy finding tables, pytest failure sections, and exit-2
-object-storage missing-entry reports supply diagnostic identity (still scoped
+Complete Trivy finding tables, pytest failure sections, exit-2
+object-storage missing-entry reports, and structured JupyterHub FSL notebook
+execution and report failures supply diagnostic identity (still scoped
 to the same source SHA and failure bundle). Successful setup output, runner IDs, and run-specific image tags do
 not define a failure. Missing, oversized, incomplete, or unrecognized diagnostics
 remain specific to the run and attempt. A different SHA or failure bundle can

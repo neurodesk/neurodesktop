@@ -433,6 +433,7 @@ def test_notebook_workflow_packages_the_authenticated_acceptance_cli():
     workflow = NOTEBOOK_TEST_WORKFLOW.read_text()
     assert 'python scripts/check_fsl_notebook.py' in workflow
     assert '--server-url "$API_URL/user/$USER/"' in workflow
+    assert '--notebook tests/container/fixtures/fsl-bet/anatomical-phantom.ipynb' in workflow
     assert 'path: fsl-evidence/' in workflow
     assert 'test "${SERVER_STOP_SUCCEEDED:-false}" = "true"' in workflow
     assert 'test "${NOTEBOOK_SUCCESS:-false}" = "true"' in workflow

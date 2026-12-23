@@ -797,3 +797,207 @@ def test_malformed_or_mixed_object_storage_logs_stay_opaque_and_never_group(malf
     output = run_reporter(runs=[first, later])
     assert len(output["issues"]) == 2
     assert all("opaque:" in issue["body"] for issue in output["issues"])
+
+
+def _notebook_job_log(
+    diagnostic,
+    *,
+    server_start="true",
+    server_stop="true",
+    notebook_success="false",
+    primary_diagnostic=None,
+    exec_exit=1,
+    report_exit=1,
+    extra_exec_line=None,
+    post_cleanup_error=None,
+    exec_header_override=None,
+):
+    exec_ts_start = "2026-10-20T10:01:00.1000000Z"
+    exec_ts_end = "2026-10-20T10:01:03.7000000Z"
+    report_ts = "2026-10-20T10:01:17.9000000Z"
+    lines = []
+    if exec_header_override is not None:
+        lines.extend(f"{exec_ts_start} {line}" for line in exec_header_override)
+    else:
+        lines.extend([
+            f'{exec_ts_start} ##[group]Run python scripts/check_fsl_notebook.py \\',
+            f'{exec_ts_start} python scripts/check_fsl_notebook.py \\',
+            f'{exec_ts_start}   --server-url "$API_URL/user/$USER/" \\',
+            f'{exec_ts_start}   --notebook tests/container/fixtures/fsl-bet/anatomical-phantom.ipynb \\',
+            f'{exec_ts_start}   --output-name "$OUTPUT_NAME" \\',
+            f'{exec_ts_start}   --evidence-dir fsl-evidence',
+            f'{exec_ts_start} echo "NOTEBOOK_SUCCESS=true" >> "$GITHUB_ENV"',
+            f'{exec_ts_start} shell: /usr/bin/bash -e {{0}}',
+            f'{exec_ts_start} env:',
+            f'{exec_ts_start}   USER_TOKEN: ***',
+            f'{exec_ts_start}   pythonLocation: /opt/hostedtoolcache/Python/3.15.3/x64',
+            f'{exec_ts_start}   Python_ROOT_DIR: /opt/hostedtoolcache/Python/3.15.3/x64',
+            f'{exec_ts_start} ##[endgroup]',
+        ])
+    if extra_exec_line is not None:
+        lines.append(f"{exec_ts_end} {extra_exec_line}")
+    if diagnostic is not None:
+        lines.append(f"{exec_ts_end} {diagnostic}")
+    if exec_exit is not None:
+        lines.append(f"{exec_ts_end} ##[error]Process completed with exit code {exec_exit}.")
+    # Adjacent step starting in the same wall-clock second as exec step completion.
+    lines.extend([
+        "2026-10-20T10:01:03.8500000Z ##[group]Run actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+        "2026-10-20T10:01:03.8600000Z ##[endgroup]",
+        # Preceding stop-step tail in the same second as Generate Test Report.
+        "2026-10-20T10:01:17.8500000Z http=200 remote_ip=192.0.2.1 curl_exit=0",
+        "2026-10-20T10:01:17.8600000Z Server stopped successfully",
+        f'{report_ts} ##[group]Run echo "Server start: ${{SERVER_START_SUCCEEDED:-false}}"',
+        f'{report_ts} echo "Server start: ${{SERVER_START_SUCCEEDED:-false}}"',
+        f'{report_ts} shell: /usr/bin/bash -e {{0}}',
+        f'{report_ts} env:',
+        f'{report_ts}   pythonLocation: /opt/hostedtoolcache/Python/3.15.3/x64',
+        f'{report_ts} ##[endgroup]',
+        f"{report_ts} Server start: {server_start}",
+        f"{report_ts} Server stop: {server_stop}",
+        f"{report_ts} Executed notebook and numerical BET validation: {notebook_success}",
+    ])
+    if primary_diagnostic is not None:
+        lines.append(f"{report_ts} Primary diagnostic: {primary_diagnostic}")
+    if report_exit is not None:
+        lines.append(f"{report_ts} ##[error]Process completed with exit code {report_exit}.")
+    lines.extend([
+        "2026-10-20T10:01:17.9500000Z Post job cleanup.",
+        "2026-10-20T10:01:17.9600000Z [command]/usr/bin/git version",
+    ])
+    if post_cleanup_error is not None:
+        lines.append(f"2026-10-20T10:01:17.9700000Z {post_cleanup_error}")
+    return "\n".join(lines) + "\n"
+
+
+def _notebook_run(number, hour, log, *, include_start_failure=False):
+    run = incident_run(
+        number,
+        hour,
+        name="JupyterHub Notebook Testing (All instances)",
+        workflow_id=241582595,
+        event="schedule",
+    )
+    steps = [
+        {
+            "name": "Create and Execute FSL Notebook",
+            "conclusion": "failure",
+            "started_at": "2026-10-20T10:01:00Z",
+            "completed_at": "2026-10-20T10:01:03Z",
+        },
+        {
+            "name": "Generate Test Report",
+            "conclusion": "failure",
+            "started_at": "2026-10-20T10:01:17Z",
+            "completed_at": "2026-10-20T10:01:17Z",
+        },
+    ]
+    if include_start_failure:
+        steps.insert(
+            0,
+            {
+                "name": "Start JupyterHub Server",
+                "conclusion": "failure",
+                "started_at": "2026-10-20T10:00:10Z",
+                "completed_at": "2026-10-20T10:00:50Z",
+            },
+        )
+    run["jobs"] = [{
+        "id": number * 10,
+        "name": "test-notebooks (edu-neurodesk, JUPYTER_EDU_NEURODESK_TOKEN)",
+        "conclusion": "failure",
+        "status": "completed",
+        "started_at": run["run_started_at"],
+        "completed_at": run["updated_at"],
+        "steps": steps,
+    }]
+    run["logs"] = {str(number * 10): log}
+    return run
+
+
+@pytest.mark.parametrize(
+    ("first_diag", "second_diag"),
+    [
+        (
+            "cell 2 failed: CalledProcessError: Command '['bet', '/tmp/neurodesktop-bet-phantom-abc123/head.nii.gz']' returned non-zero exit status 1.",
+            "cell 2 failed: CalledProcessError: Command '['bet', '/tmp/neurodesktop-bet-phantom-xyz987/head.nii.gz']' returned non-zero exit status 1.",
+        ),
+        ("cell 1 timed out", "cell 1 timed out"),
+        (
+            "Jupyter POST request failed with HTTP 503",
+            "Jupyter POST request failed with HTTP 503",
+        ),
+    ],
+)
+def test_notebook_diagnostics_group_identical_failures_across_runs(first_diag, second_diag):
+    first = _notebook_run(51262753879, 10, _notebook_job_log(first_diag))
+    later = _notebook_run(51262753880, 11, _notebook_job_log(second_diag))
+    output = run_reporter(runs=[first, later])
+    assert len(output["issues"]) == 1
+    assert "opaque:" not in output["issues"][0]["body"]
+
+
+@pytest.mark.parametrize(
+    ("first_kwargs", "second_kwargs"),
+    [
+        (
+            {"diagnostic": "cell 2 failed: HTTPError: HTTP Error 503: Service Unavailable"},
+            {"diagnostic": "cell 2 failed: HTTPError: HTTP Error 502: Bad Gateway"},
+        ),
+        (
+            {"diagnostic": "cell 2 failed: AssertionError: known inner brain must be retained"},
+            {"diagnostic": "cell 2 timed out"},
+        ),
+        (
+            {"diagnostic": "cell 2 timed out", "server_stop": "true"},
+            {"diagnostic": "cell 2 timed out", "server_stop": "false"},
+        ),
+    ],
+)
+def test_changed_notebook_diagnostics_never_group(first_kwargs, second_kwargs):
+    first = _notebook_run(51262753879, 10, _notebook_job_log(**first_kwargs))
+    later = _notebook_run(51262753880, 11, _notebook_job_log(**second_kwargs))
+    output = run_reporter(runs=[first, later])
+    assert len(output["issues"]) == 2
+    assert all("opaque:" not in issue["body"] for issue in output["issues"])
+
+
+@pytest.mark.parametrize(
+    "log_factory",
+    [
+        lambda: _notebook_job_log("cell 2 failed"),
+        lambda: _notebook_job_log("cell 2 timed out", exec_exit=None),
+        lambda: _notebook_job_log("cell 2 timed out", exec_exit=2),
+        lambda: _notebook_job_log("cell 2 timed out", extra_exec_line="unexpected line"),
+        lambda: _notebook_job_log(
+            "cell 2 timed out",
+            post_cleanup_error="##[error]Runner lost communication with the server.",
+        ),
+        lambda: _notebook_job_log(
+            "cell 2 timed out",
+            exec_header_override=[
+                "##[group]Run python scripts/check_fsl_notebook.py",
+                "shell: /usr/bin/bash -e {0}",
+                "env:",
+                "  ERROR: injected failure",
+                "##[endgroup]",
+            ],
+        ),
+    ],
+)
+def test_malformed_or_incomplete_notebook_logs_stay_opaque_and_never_group(log_factory):
+    log = log_factory()
+    first = _notebook_run(51262753879, 10, log)
+    later = _notebook_run(51262753880, 11, log)
+    output = run_reporter(runs=[first, later])
+    assert len(output["issues"]) == 2
+    assert all("opaque:" in issue["body"] for issue in output["issues"])
+
+
+def test_notebook_server_start_failure_stays_opaque():
+    log = _notebook_job_log("cell 2 timed out")
+    first = _notebook_run(51262753879, 10, log, include_start_failure=True)
+    later = _notebook_run(51262753880, 11, log, include_start_failure=True)
+    output = run_reporter(runs=[first, later])
+    assert len(output["issues"]) == 2
+    assert all("opaque:" in issue["body"] for issue in output["issues"])

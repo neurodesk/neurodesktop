@@ -379,17 +379,21 @@ fails the test. DataLad creates a local annexed dataset, saves and clones it,
 retrieves exact content, drops the clone's content, and retrieves it again.
 Neither test needs an external dataset or account.
 
-The FSL notebook workflow executes code over the authenticated kernel
-WebSocket and requires a matching successful reply plus idle status. It saves
-and retrieves the executed notebook through Contents, validates code-cell
-outputs, and checks finite, compatible brain and binary-mask images against
+The FSL notebook workflow executes the self-contained anatomical phantom
+(`tests/container/fixtures/fsl-bet/anatomical-phantom.ipynb`) over the
+authenticated kernel WebSocket and requires a matching successful reply plus
+idle status, removing any nightly dependency on downloading external FSL course
+archives from `fsl.fmrib.ox.ac.uk`. It saves and retrieves the executed notebook
+through Contents and validates code-cell outputs; invoking
+`scripts/check_fsl_notebook.py` without `--notebook` still runs the FSL course
+archive check with finite, compatible brain and binary-mask verification against
 the input. A printed success message cannot hide a failed subprocess. Retrieved counts
 and outputs must match the results captured during execution. When a cell fails
 or times out, the client prints a sanitized, single-line error summary capped
 at 300 characters (with `USER_TOKEN` redacted) and writes the partially
 executed notebook to `fsl-evidence/failed.ipynb` without creating
 `executed.ipynb`, so the workflow's always-run artifact upload retains the
-kernel traceback and partial outputs. The independent
+kernel traceback and partial outputs. The same independent
 brain/skull fixture under `tests/container/fixtures/fsl-bet/` is executed by
 `test_fsl_bet_image.py`; it requires known brain tissue to survive and excludes
 the surrounding shell, so a consistent but anatomically wrong mask fails.

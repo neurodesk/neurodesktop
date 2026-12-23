@@ -28,6 +28,137 @@ const WORKFLOWS = new Set([
 
 const FAILED = new Set(["failure", "timed_out"]);
 const BOT = "github-actions[bot]";
+const NOTEBOOK_WORKFLOW = "JupyterHub Notebook Testing (All instances)";
+const NOTEBOOK_EXECUTION_STEP = "Create and Execute FSL Notebook";
+const NOTEBOOK_REPORT_STEP = "Generate Test Report";
+const NOTEBOOK_POST_EXIT_ERROR_RE = /(?:##\[error\]|^\s*(?:ERROR|FATAL|\w*Error|Exception)\s*:|^\s*FAILED |^\s*=+ (?:FAILURES|ERRORS) =+$)/i;
+const NOTEBOOK_EXECUTION_HEADER_RE = /^##\[group\]Run python scripts\/check_fsl_notebook\.py(?:\s.*)?$/;
+const NOTEBOOK_REPORT_HEADER_RE = /^##\[group\]Run echo "Server start: \$\{SERVER_START_SUCCEEDED:-false\}"$/;
+const NOTEBOOK_DIAGNOSTIC_PATTERNS = [
+  /^cell [1-9]\d* failed: \S.*$/,
+  /^cell [1-9]\d* timed out$/,
+  /^Jupyter (?:HTTP transport failed|(?:GET|POST|PUT|DELETE) request failed with HTTP [1-5]\d{2}|returned invalid JSON|kernel protocol failed \([^)]+\)|transport failed)$/,
+  /^could not remove previous notebook$/,
+  /^saved notebook (?:cell count differs|cell [1-9]\d* (?:differs|was not executed|contains an error|execution result differs)|execution counts are invalid)$/,
+];
+
+function extractNotebookStepBody(lines, headerStartPattern) {
+  const headerShellPattern = /^shell: \/\S+.*$/;
+  const headerEnvEntryPattern = /^  [A-Za-z_][A-Za-z0-9_]*:.*$/;
+  const headerForbiddenEnvPattern = /^  (?:ERROR|FATAL):/;
+  const matches = [];
+  for (let index = 0; index < lines.length; index++) {
+    if (headerStartPattern.test(lines[index])) matches.push(index);
+  }
+  if (matches.length > 1) return null;
+
+  let bodyStart = 0;
+  if (matches.length === 1) {
+    let stage = "command";
+    let endGroup = -1;
+    for (let index = matches[0] + 1; index < lines.length; index++) {
+      const line = lines[index];
+      if (line === "##[endgroup]") {
+        if (stage !== "after_shell" && stage !== "env") return null;
+        endGroup = index;
+        break;
+      }
+      if (stage === "command") {
+        if (headerShellPattern.test(line)) {
+          stage = "after_shell";
+          continue;
+        }
+        if (line.startsWith("##[group]") || NOTEBOOK_POST_EXIT_ERROR_RE.test(line)) return null;
+        continue;
+      }
+      if (stage === "after_shell" && line === "env:") {
+        stage = "env";
+        continue;
+      }
+      if (stage === "env" && headerEnvEntryPattern.test(line) && !headerForbiddenEnvPattern.test(line)) {
+        continue;
+      }
+      return null;
+    }
+    if (endGroup < 0) return null;
+    bodyStart = endGroup + 1;
+  } else if (lines.some((line) => line.startsWith("##[group]"))) {
+    return null;
+  }
+
+  let bodyExit = -1;
+  const body = [];
+  for (let index = bodyStart; index < lines.length; index++) {
+    const line = lines[index];
+    if (line === "##[error]Process completed with exit code 1.") {
+      bodyExit = index;
+      break;
+    }
+    if (!line.trim()) continue;
+    if (line.startsWith("##[group]") || line === "##[endgroup]" || line.startsWith("##[error]")) {
+      return null;
+    }
+    body.push(line);
+  }
+  if (bodyExit < 0) return null;
+
+  for (let index = bodyExit + 1; index < lines.length; index++) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    if (line.startsWith("##[group]")) break;
+    if (line === "Post job cleanup.") {
+      for (let cleanupIndex = index + 1; cleanupIndex < lines.length; cleanupIndex++) {
+        if (NOTEBOOK_POST_EXIT_ERROR_RE.test(lines[cleanupIndex])) return null;
+      }
+      break;
+    }
+    return null;
+  }
+  return body;
+}
+
+function notebookDiagnosis(rawLines, stepName) {
+  const lines = rawLines.map((line) => line.replace(/\r$/, ""));
+  if (stepName === NOTEBOOK_EXECUTION_STEP || !stepName) {
+    const body = extractNotebookStepBody(lines, NOTEBOOK_EXECUTION_HEADER_RE);
+    if (body && body.length === 1) {
+      const raw = body[0].trim();
+      if (NOTEBOOK_DIAGNOSTIC_PATTERNS.some((pattern) => pattern.test(raw))) {
+        const diagnostic = raw.replace(
+          /neurodesktop-bet(-phantom)?-[A-Za-z0-9_]+/g,
+          "neurodesktop-bet$1-<tmp>",
+        );
+        return {notebookExecution: {diagnostic}};
+      }
+    }
+    if (stepName === NOTEBOOK_EXECUTION_STEP) return null;
+  }
+  if (stepName === NOTEBOOK_REPORT_STEP || !stepName) {
+    const body = extractNotebookStepBody(lines, NOTEBOOK_REPORT_HEADER_RE);
+    if (!body || (body.length !== 3 && body.length !== 4)) return null;
+    const startMatch = body[0].match(/^Server start: (true|false)$/);
+    const stopMatch = body[1].match(/^Server stop: (true|false|not required)$/);
+    const notebookMatch = body[2].match(/^Executed notebook and numerical BET validation: (true|false)$/);
+    if (!startMatch || !stopMatch || !notebookMatch) return null;
+    const serverStart = startMatch[1];
+    const serverStop = stopMatch[1];
+    const notebookSuccess = notebookMatch[1];
+    let primaryDiagnostic = null;
+    if (body.length === 4) {
+      if (serverStart !== "false") return null;
+      const diagMatch = body[3].match(/^Primary diagnostic: ([a-z0-9-]+)$/);
+      if (!diagMatch) return null;
+      primaryDiagnostic = diagMatch[1];
+    } else if (serverStart !== "true") {
+      return null;
+    }
+    if (serverStart !== "false" && serverStop !== "false" && notebookSuccess !== "false") {
+      return null;
+    }
+    return {notebookReport: {serverStart, serverStop, notebookSuccess, primaryDiagnostic}};
+  }
+  return null;
+}
 
 function ownsMarker(item, marker) {
   return item.user?.login === BOT && item.body?.split("\n")[0] === marker;
@@ -135,8 +266,11 @@ function observationOf(run, jobs) {
   };
 }
 
-function meaningfulDiagnosis(text, run) {
+function meaningfulDiagnosis(text, run, stepName = null) {
   const lines = text.split("\n");
+  if (run?.name === NOTEBOOK_WORKFLOW) {
+    return notebookDiagnosis(lines, stepName);
+  }
   const exit = lines.findLastIndex((line) => /^##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line));
   const isObjectStorageFragment = lines.some((line) =>
     /^\s*ERROR:\s*(?:object-storage\b|\d+\s+of\s+\d+\s+object-storage\b)/i.test(line) ||
@@ -301,7 +435,7 @@ function jobDiagnosis(log, job, run) {
       });
     } else if (sections.length > 1) return null;
     const text = selected.map((line) => line.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s?/, "")).join("\n").trim();
-    const diagnosis = meaningfulDiagnosis(text, run);
+    const diagnosis = meaningfulDiagnosis(text, run, step?.name || null);
     if (!diagnosis) return null;
     diagnostics.push({step: step?.name || null, diagnosis});
   }
