@@ -246,6 +246,14 @@ def test_arm64_image_builds_use_fusion_and_its_native_builder():
         assert setup["if"] == "matrix.platform.arch == 'amd64'"
 
 
+def test_arm64_scans_share_the_larger_fusion_builder():
+    for path in IMAGE_TEST_WORKFLOWS:
+        scan = yaml.safe_load(path.read_text())["jobs"]["scan-image"]
+        assert scan["runs-on"] == "${{ matrix.arch == 'arm64' && 'ibm-arm-neurodesktop' || 'ubuntu-22.04' }}"
+        cleanup = next(step for step in scan["steps"] if step["name"] == "Free up build space")
+        assert cleanup["if"] == "runner.environment == 'github-hosted'"
+
+
 def test_every_image_flavor_runs_native_arm64_runtime_checks():
     """Require runtime coverage on native runners for both published architectures."""
     for path in IMAGE_TEST_WORKFLOWS:

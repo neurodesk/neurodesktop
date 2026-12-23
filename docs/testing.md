@@ -475,8 +475,12 @@ trusted proxies. The cross-spawn case verifies the patched 7.x release at
 ## Pull request image acceptance
 
 [PR image acceptance](../.github/workflows/pr-image-validation.yml) builds the
-run SHA on disposable native amd64 and arm64 GitHub runners. Its token has only
-`contents: read`; checkout credentials are not persisted. The candidate stays
+run SHA on disposable native runners. ARM64 runs on Fusion's
+`ibm-arm-neurodesktop` builder for same-repository PRs and manual runs.
+External fork PRs use GitHub-hosted ARM64, and amd64 stays GitHub-hosted.
+Fusion uses the built-in Docker Buildx driver and shared `runner.temp` for
+the HPC bind mounts. Only GitHub-hosted jobs modify the AppArmor setting.
+The workflow token has only `contents: read`. Checkout credentials are not persisted. The candidate stays
 local to each runner, and the workflow neither publishes nor promotes tags.
 Both architectures run the package-only sudo and foreign-UID HPC suites.
 Before runtime acceptance, each candidate passes the release workflow's
@@ -536,8 +540,9 @@ can create user namespaces for the Glass tests. CVMFS is disabled for these
 profiles, and privileged mode would attempt a sysfs mount blocked by OpenShift.
 The HPC test creates bind mounts under `runner.temp` so the runner and Docker
 sidecar see the same files. The two CVMFS-enabled profiles remain amd64-only.
-PR image acceptance and scans use GitHub-hosted runners. The validator
-identifies Fusion's rootless ARM64 daemon by its `DOCKER_HOST` socket
+ARM64 release scans and PR builds share the single Fusion build slot.
+The builder provides extra scratch space for the image and Trivy cache.
+The validator identifies Fusion's rootless ARM64 daemon by its `DOCKER_HOST` socket
 (`unix:///run/arc-docker/docker.sock`). The regular PR test container keeps
 `--privileged` on hosted ARM64 so Apptainer can set mount propagation.
 
