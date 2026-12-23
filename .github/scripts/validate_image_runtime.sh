@@ -65,10 +65,11 @@ trap cleanup EXIT
 
 if [ "$mode" != hpc ]; then
   # Fusion's rootless daemon cannot mount sysfs for --privileged.
-  # The ARM64 profiles without CVMFS need root startup only.
+  # Nested Apptainer needs user namespaces for the Glass tests. Keep
+  # Docker's default capabilities and relax only the inner seccomp filter.
   privilege=(--privileged)
   if [[ ${RUNNER_ARCH:-} == ARM64 && $cvmfs_disable == true && $needs_cvmfs == false ]]; then
-    privilege=()
+    privilege=(--security-opt seccomp=unconfined)
   fi
   docker_args=()
   if [ "$needs_cvmfs" = "true" ]; then

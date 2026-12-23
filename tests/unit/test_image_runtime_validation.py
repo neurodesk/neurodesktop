@@ -243,8 +243,8 @@ def test_arm64_runs_full_suite_with_root_startup_without_privileged_mounts(valid
 
     assert result.returncode == 0, result.stderr
     command = next(record["args"] for record in records if record["args"][:2] == ["run", "-d"])
+    assert command[3:6] == ["--security-opt", "seccomp=unconfined", "--user=root"]
     assert "--privileged" not in command
-    assert "--user=root" in command
     assert "CVMFS_DISABLE=true" in command
     assert f"GRANT_SUDO={grant_sudo}" in command
     calls = pytest_calls(records)

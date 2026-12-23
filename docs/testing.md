@@ -531,8 +531,9 @@ The three workflows share one Fusion ARM64 build slot
 The runtime jobs start after both architecture builds finish. They test
 sudo disabled, sudo enabled, package-only sudo and the HPC Apptainer
 simulation. The three ARM64 sudo profiles start as root with Docker's default
-capabilities. CVMFS is disabled for these profiles, and privileged mode would
-attempt a sysfs mount blocked by OpenShift. The HPC test creates bind mounts
+capabilities. The inner test container uses `seccomp=unconfined` so Apptainer
+can create user namespaces for the Glass tests. CVMFS is disabled for these
+profiles, and privileged mode would attempt a sysfs mount blocked by OpenShift. The HPC test creates bind mounts
 under `runner.temp` so the runner and Docker sidecar see the same files.
 The two CVMFS-enabled profiles remain amd64-only. PR image acceptance and scans use GitHub-hosted runners.
 
