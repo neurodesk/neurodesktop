@@ -16,6 +16,9 @@ import yaml
 
 from testlib import load_source_module, repo_path, resolve_source
 
+sys.path.insert(0, str(repo_path("extensions/astra-viewer")))
+sys.path.insert(0, str(repo_path("extensions/t3-code-server")))
+
 
 def test_print_access_url_rejects_ssrf_port_bad_base_url_and_symlinks(tmp_path):
     script = resolve_source(
