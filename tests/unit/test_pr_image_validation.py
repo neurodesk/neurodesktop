@@ -15,9 +15,15 @@ def test_pull_requests_build_and_test_native_candidates_without_publishing():
     assert "pull_request_target" not in triggers
     assert workflow["permissions"] == {"contents": "read"}
     job = workflow["jobs"]["image"]
-    assert job["strategy"]["matrix"]["include"] == [
-        {"arch": "amd64", "runner": "ubuntu-24.04"},
-        {"arch": "arm64", "runner": "ubuntu-24.04-arm"},
+    assert job["runs-on"] == "${{ matrix.runner }}"
+    platforms = job["strategy"]["matrix"]["include"]
+    assert [(row["arch"], " ".join(row["runner"].split())) for row in platforms] == [
+        ("amd64", "ubuntu-24.04"),
+        ("arm64", (
+            "${{ github.repository == 'neurodesk/neurodesktop' && "
+            "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && "
+            "'ibm-arm-neurodesktop' || 'ubuntu-24.04-arm' }}"
+        )),
     ]
     steps = job["steps"]
     checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
@@ -34,6 +40,9 @@ def test_pull_requests_build_and_test_native_candidates_without_publishing():
     assert all('"$IMAGE_REF"' in step["run"] for step in runtime)
     assert not runtime[0].get("if") and "regular true packages false" in runtime[0]["run"]
     assert not runtime[1].get("if") and " hpc" in runtime[1]["run"]
+    assert runtime[1]["env"]["TMPDIR"] == "${{ runner.temp }}"
+    for name in ("Make room on the disposable runner", "Set up Docker Buildx"):
+        assert next(step for step in steps if step["name"] == name)["if"] == "runner.environment == 'github-hosted'"
     assert runtime[2]["if"] == "matrix.arch == 'amd64'"
     assert " acceptance" in runtime[2]["run"]
     source = repo_path(".github/workflows/pr-image-validation.yml").read_text()
@@ -86,12 +95,12 @@ else:
            "RUNNER_TEMP": str(tmp_path), "TEST_HOST_POLICY": str(policy),
            "TEST_POLICY_FAILURE": failure}
     for step in before:
-        assert not step.get("if"), "The prerequisite must run on both architectures"
+        assert step["if"] == "runner.environment == 'github-hosted'"
         result = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, check=False)
         assert result.returncode == (42 if failure else 0)
     assert policy.read_text() == (original_policy if failure else "0")
     env["TEST_POLICY_FAILURE"] = ""
     for step in after:
-        assert step["if"] == "always()", "Restore on both architectures, including failed runs"
+        assert step["if"] == "always() && runner.environment == 'github-hosted'"
         subprocess.run(["bash", "-e", "-c", step["run"]], env=env, check=True)
     assert policy.read_text() == original_policy
