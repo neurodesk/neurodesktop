@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 import time
@@ -16,6 +17,106 @@ import websocket
 
 class AcceptanceError(Exception):
     pass
+
+
+ANSI_ESCAPE_RE = re.compile(
+    r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])'
+)
+CONTROL_CHAR_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]+')
+MAX_DIAGNOSTIC_LENGTH = 300
+
+
+def _sanitize_diagnostic(text, token=''):
+    if not isinstance(text, str):
+        text = str(text)
+    text = ANSI_ESCAPE_RE.sub('', text)
+    if token:
+        text = text.replace(token, '[REDACTED]')
+    text = CONTROL_CHAR_RE.sub(' ', text)
+    if token:
+        text = text.replace(token, '[REDACTED]')
+    return ' '.join(text.split())
+
+
+def _output_text(output):
+    text = output.get('text')
+    if isinstance(text, list):
+        return ''.join(str(part) for part in text)
+    return '' if text is None else str(text)
+
+
+def _format_cell_failure(index, cell, reply, token=''):
+    prefix = f'cell {index} failed'
+    outputs = [output for output in cell.get('outputs', []) if isinstance(output, dict)]
+    error_output = next(
+        (output for output in outputs if output.get('output_type') == 'error'),
+        None,
+    )
+    reply_dict = reply if isinstance(reply, dict) else {}
+    ename = _sanitize_diagnostic(
+        (error_output.get('ename') if error_output else None)
+        or reply_dict.get('ename')
+        or '',
+        token,
+    )
+    evalue = _sanitize_diagnostic(
+        (error_output.get('evalue') if error_output else None)
+        or reply_dict.get('evalue')
+        or '',
+        token,
+    )
+    detail = ''
+    if ename and evalue:
+        detail = f'{ename}: {evalue}'
+    elif ename or evalue:
+        detail = ename or evalue
+    elif reply_dict.get('status') and reply_dict.get('status') != 'ok':
+        status = _sanitize_diagnostic(reply_dict['status'], token)
+        if status:
+            detail = f'status={status}'
+
+    stderr_text = _sanitize_diagnostic(
+        ' '.join(
+            _output_text(output)
+            for output in outputs
+            if output.get('output_type') == 'stream' and output.get('name') == 'stderr'
+        ),
+        token,
+    )
+    if stderr_text and stderr_text not in detail:
+        detail = f'{detail} (stderr: {stderr_text})' if detail else f'stderr: {stderr_text}'
+
+    if not detail:
+        return prefix
+    message = f'{prefix}: {detail}'
+    if len(message) > MAX_DIAGNOSTIC_LENGTH:
+        return message[: MAX_DIAGNOSTIC_LENGTH - 3].rstrip() + '...'
+    return message
+
+
+def _redact_value(value, token):
+    if not token:
+        return value
+    if isinstance(value, str):
+        return value.replace(token, '[REDACTED]')
+    if isinstance(value, list):
+        return [_redact_value(item, token) for item in value]
+    if isinstance(value, dict):
+        return {
+            _redact_value(key, token): _redact_value(item, token)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _write_failed_evidence(evidence, notebook, token):
+    try:
+        evidence.mkdir(parents=True, exist_ok=True)
+        (evidence / 'failed.ipynb').write_text(
+            json.dumps(_redact_value(notebook, token), indent=2)
+        )
+    except OSError:
+        pass
 
 
 class Jupyter:
@@ -90,7 +191,10 @@ class Jupyter:
                     if remaining <= 0:
                         raise AcceptanceError(f'cell {index} timed out')
                     connection.settimeout(remaining)
-                    frame = connection.recv()
+                    try:
+                        frame = connection.recv()
+                    except (websocket.WebSocketTimeoutException, TimeoutError):
+                        raise AcceptanceError(f'cell {index} timed out') from None
                     if protocol == 'v1.kernel.websocket.jupyter.org':
                         parts = int.from_bytes(frame[:8], 'little')
                         if not 6 <= parts < len(frame) // 8:
@@ -132,7 +236,16 @@ class Jupyter:
                     elif kind == 'clear_output':
                         cell['outputs'] = []
                 if reply['status'] != 'ok' or any(o['output_type'] == 'error' for o in cell['outputs']):
-                    raise AcceptanceError(f'cell {index} failed')
+                    if reply.get('status') == 'error' and not any(
+                        o['output_type'] == 'error' for o in cell['outputs']
+                    ):
+                        cell['outputs'].append({
+                            'output_type': 'error',
+                            'ename': reply.get('ename') or '',
+                            'evalue': reply.get('evalue') or '',
+                            'traceback': reply.get('traceback') or [],
+                        })
+                    raise AcceptanceError(_format_cell_failure(index, cell, reply, self.token))
         except (websocket.WebSocketException, ValueError, KeyError, TypeError,
                 IndexError, AttributeError, struct.error) as error:
             detail = str(error) if str(error) in ('invalid binary kernel frame', 'invalid binary kernel offsets') else type(error).__name__
@@ -172,18 +285,25 @@ def validate_notebook(notebook, expected):
 def run(url, token, notebook, output_name, timeout, evidence):
     client = Jupyter(url, token)
     path = 'api/contents/' + quote(output_name, safe='')
+    failure_artifact = None
     try:
         response = client.session.delete(client.url + path, timeout=60, allow_redirects=False)
         if response.status_code not in (204, 404):
             raise AcceptanceError('could not remove previous notebook')
+        failure_artifact = notebook
         client.execute(notebook, timeout)
         expected = json.loads(json.dumps(notebook))
         client.request('PUT', path, {'type': 'notebook', 'format': 'json', 'content': notebook})
         saved = client.request('GET', path)['content']
+        failure_artifact = saved
         validate_notebook(saved, expected)
         evidence.mkdir(parents=True, exist_ok=True)
         (evidence / 'executed.ipynb').write_text(json.dumps(saved, indent=2))
         print('Notebook executed and verified through the Contents API')
+    except AcceptanceError:
+        if failure_artifact is not None:
+            _write_failed_evidence(evidence, failure_artifact, token)
+        raise
     finally:
         failing = sys.exc_info()[0] is not None
         try:

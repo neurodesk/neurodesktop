@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import os
 import socket
@@ -11,6 +12,13 @@ import requests
 from testlib import repo_path
 
 CLI = repo_path('scripts/check_fsl_notebook.py')
+
+
+def _load_cli_module():
+    spec = importlib.util.spec_from_file_location('check_fsl_notebook', CLI)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 @pytest.fixture(scope='module', params=['modern', 'legacy'])
 def server(tmp_path_factory, request):
@@ -54,19 +62,24 @@ def server(tmp_path_factory, request):
         process.wait(timeout=15)
 
 
-def run_notebook(server, tmp_path, source):
+def run_cells(server, tmp_path, sources, timeout='20'):
     notebook = {'nbformat': 4, 'nbformat_minor': 5, 'metadata': {'kernelspec': {
         'name': 'python3', 'display_name': 'Python 3', 'language': 'python'}},
-        'cells': [{'cell_type': 'code', 'id': 'acceptance', 'metadata': {},
-                   'source': source, 'execution_count': None, 'outputs': []}]}
+        'cells': [{'cell_type': 'code', 'id': f'acceptance-{index}', 'metadata': {},
+                   'source': source, 'execution_count': None, 'outputs': []}
+                  for index, source in enumerate(sources)]}
     fixture = tmp_path / 'input.json'
     fixture.write_text(json.dumps(notebook))
     url, token, _ = server
     env = {**os.environ, 'USER_TOKEN': token}
     return subprocess.run([sys.executable, str(CLI), '--server-url', url,
-                           '--notebook', str(fixture), '--timeout', '20',
+                           '--notebook', str(fixture), '--timeout', str(timeout),
                            '--evidence-dir', str(tmp_path / 'evidence')],
                           env=env, capture_output=True, text=True, timeout=40)
+
+
+def run_notebook(server, tmp_path, source):
+    return run_cells(server, tmp_path, [source])
 
 
 def test_failed_command_cannot_pass_by_printing_success(server, tmp_path):
@@ -75,7 +88,52 @@ def test_failed_command_cannot_pass_by_printing_success(server, tmp_path):
         "subprocess.run(['sh', '-c', 'echo success; exit 7'], check=True)")
     assert result.returncode != 0
     assert 'local-acceptance-secret' not in result.stdout + result.stderr
-    assert 'cell 1 failed' in result.stderr
+    assert 'cell 1 failed: CalledProcessError:' in result.stderr
+    assert not (tmp_path / 'evidence/executed.ipynb').exists()
+    failed = json.loads((tmp_path / 'evidence/failed.ipynb').read_text())
+    assert any(
+        output.get('output_type') == 'error' and output.get('ename') == 'CalledProcessError'
+        for output in failed['cells'][0]['outputs']
+    )
+
+
+def test_failed_cell_reports_sanitized_diagnostic_and_writes_failed_evidence(server, tmp_path):
+    result = run_cells(server, tmp_path, [
+        "print('cell-one-ok')",
+        "import sys\n"
+        "print('stderr-clue local-acceptance-secret', file=sys.stderr)\n"
+        "raise RuntimeError('boom \\x1b[31mlocal-acceptance-secret\\x1b[0m\\n\\r\\x07 ' + 'x' * 400)",
+    ])
+    assert result.returncode == 1
+    assert 'local-acceptance-secret' not in result.stdout + result.stderr
+    stderr_line = result.stderr.strip()
+    assert '\n' not in stderr_line
+    assert '\r' not in stderr_line
+    assert '\x1b' not in stderr_line
+    assert all(ord(ch) >= 0x20 and not (0x7F <= ord(ch) <= 0x9F) for ch in stderr_line)
+    assert len(stderr_line) <= 300
+    assert stderr_line.startswith('cell 2 failed: RuntimeError: boom [REDACTED]')
+    assert stderr_line.endswith('...')
+    assert not (tmp_path / 'evidence/executed.ipynb').exists()
+    failed_path = tmp_path / 'evidence/failed.ipynb'
+    assert failed_path.is_file()
+    failed_raw = failed_path.read_text()
+    assert 'local-acceptance-secret' not in failed_raw
+    failed = json.loads(failed_raw)
+    assert failed['cells'][0]['execution_count'] == 1
+    assert failed['cells'][0]['outputs'][0]['text'] == 'cell-one-ok\n'
+    error_outputs = [
+        output for output in failed['cells'][1]['outputs']
+        if output.get('output_type') == 'error'
+    ]
+    assert len(error_outputs) == 1
+    assert error_outputs[0]['ename'] == 'RuntimeError'
+    assert error_outputs[0]['traceback']
+    stderr_outputs = [
+        output for output in failed['cells'][1]['outputs']
+        if output.get('output_type') == 'stream' and output.get('name') == 'stderr'
+    ]
+    assert any('[REDACTED]' in output.get('text', '') for output in stderr_outputs)
 
 
 def test_success_is_saved_and_retrieved_with_real_execution(server, tmp_path):
@@ -140,7 +198,13 @@ def test_stdout_before_timeout_does_not_establish_completion(server, tmp_path):
         '--notebook', str(notebook), '--timeout', '2', '--evidence-dir', str(tmp_path / 'evidence')],
         env={**os.environ, 'USER_TOKEN': token}, capture_output=True, text=True, timeout=15)
     assert result.returncode == 1
+    assert result.stderr.strip() == 'cell 1 timed out'
     assert not (tmp_path / 'evidence/executed.ipynb').exists()
+    failed = json.loads((tmp_path / 'evidence/failed.ipynb').read_text())
+    assert any(
+        output.get('output_type') == 'stream' and 'All steps completed' in output.get('text', '')
+        for output in failed['cells'][0]['outputs']
+    )
 
 
 def test_binary_widget_traffic_does_not_break_notebook_execution(server, tmp_path):
@@ -172,3 +236,27 @@ def test_saved_results_must_match_the_executed_notebook(tmp_path, corruption):
         '--expected-notebook', str(original)], capture_output=True, text=True)
     assert result.returncode == 1
     assert 'execution result differs' in result.stderr
+
+
+def test_format_cell_failure_handles_reply_only_errors_aborts_and_stderr():
+    cli = _load_cli_module()
+    assert cli._format_cell_failure(
+        2,
+        {'outputs': [{'output_type': 'stream', 'name': 'stderr', 'text': ['tar: ', 'unexpected EOF\n']}]},
+        {'status': 'error', 'ename': 'CalledProcessError', 'evalue': 'exit 2'},
+    ) == 'cell 2 failed: CalledProcessError: exit 2 (stderr: tar: unexpected EOF)'
+    assert cli._format_cell_failure(
+        3,
+        {'outputs': []},
+        {'status': 'abort', 'ename': None, 'evalue': None},
+    ) == 'cell 3 failed: status=abort'
+    assert cli._format_cell_failure(
+        4,
+        {'outputs': []},
+        {'status': 'ok'},
+    ) == 'cell 4 failed'
+    redacted = cli._redact_value(
+        {'a': 'top-secret', 'b': ['nested top-secret', 7]},
+        'top-secret',
+    )
+    assert redacted == {'a': '[REDACTED]', 'b': ['nested [REDACTED]', 7]}

@@ -384,7 +384,12 @@ WebSocket and requires a matching successful reply plus idle status. It saves
 and retrieves the executed notebook through Contents, validates code-cell
 outputs, and checks finite, compatible brain and binary-mask images against
 the input. A printed success message cannot hide a failed subprocess. Retrieved counts
-and outputs must match the results captured during execution. The independent
+and outputs must match the results captured during execution. When a cell fails
+or times out, the client prints a sanitized, single-line error summary capped
+at 300 characters (with `USER_TOKEN` redacted) and writes the partially
+executed notebook to `fsl-evidence/failed.ipynb` without creating
+`executed.ipynb`, so the workflow's always-run artifact upload retains the
+kernel traceback and partial outputs. The independent
 brain/skull fixture under `tests/container/fixtures/fsl-bet/` is executed by
 `test_fsl_bet_image.py`; it requires known brain tissue to survive and excludes
 the surrounding shell, so a consistent but anatomically wrong mask fails.
