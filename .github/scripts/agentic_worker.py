@@ -34,8 +34,8 @@ REVIEW_COMMIT = "[agentic-review]"
 GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 # Git output can echo credentials, so a failed push reports only these reasons.
 PUSH_REFUSALS = (
-    ("could not read Username", "GitHub rejected the token as invalid, expired, or revoked"),
-    ("returned error: 403", "GitHub accepted the token but denied it write access"),
+    ("could not read Username", "the remote asked for other credentials; the token is probably invalid, expired, or revoked"),
+    ("returned error: 403", "the remote returned HTTP 403; the token probably lacks write access"),
 )
 FAILURE_RUN_FIELDS = (
     "id", "name", "path", "html_url", "run_attempt", "event", "status",

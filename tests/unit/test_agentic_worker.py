@@ -808,10 +808,10 @@ def credential_push(worker, monkeypatch):
     return state
 
 
-@pytest.mark.parametrize("secret", ["AGENTIC_PUSH_TOKEN", "AGENTIC_CI_TOKEN"])
+@pytest.mark.parametrize("secret", ["AGENTIC_PUSH_TOKEN", "AGENTIC_CI_TOKEN", "GH_TOKEN"])
 @pytest.mark.parametrize(("status", "reason"), [
-    (401, "invalid, expired, or revoked"),
-    (403, "denied it write access"),
+    (401, "probably invalid, expired, or revoked"),
+    (403, "probably lacks write access"),
     (500, "unrecognized reason"),
 ])
 def test_refused_push_names_the_secret_without_exposing_git_output(
