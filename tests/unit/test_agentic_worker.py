@@ -2,10 +2,12 @@
 
 from datetime import datetime, UTC
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -902,6 +904,81 @@ def test_workflow_patch_seeds_base_and_retries_scoped_push(worker, proposal, pub
     notices = [body for path, body in calls if path.endswith("/comments") and "ci-review-required" in body["body"]]
     assert len(notices) == 1
     assert "AUTHORIZATION" not in (repo / ".git" / "config").read_text()
+
+
+@pytest.fixture
+def refusing_remote(proposal, monkeypatch):
+    """Serve pushes from an HTTP remote that refuses the credential, as GitHub does."""
+    _, _, repo, remote = proposal
+    refusal = {"status": 401}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"private-server-detail\n"
+            self.send_response(refusal["status"])
+            if refusal["status"] == 401:
+                self.send_header("WWW-Authenticate", 'Basic realm="GitHub"')
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    for name in ("GIT_ASKPASS", "SSH_ASKPASS"):
+        monkeypatch.delenv(name, raising=False)
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    subprocess.run(["git", "remote", "set-url", "--push", "origin",
+                    f"http://127.0.0.1:{server.server_port}/owner/repo.git"], cwd=repo, check=True)
+    yield refusal, remote
+    server.shutdown()
+    thread.join()
+    server.server_close()
+
+
+@pytest.mark.parametrize("status, reason", [
+    (401, "expired, revoked, or invalid"),
+    (403, "lacks write access"),
+])
+@pytest.mark.parametrize("secret", ["AGENTIC_PUSH_TOKEN", "AGENTIC_CI_TOKEN"])
+def test_refused_push_credential_names_the_secret_to_replace(
+    worker, proposal, publisher_api, refusing_remote, monkeypatch, status, reason, secret,
+):
+    task, output, repo, _ = proposal
+    refusal, remote = refusing_remote
+    refusal["status"] = status
+    monkeypatch.setenv(secret, "private-test-token")
+    if secret == "AGENTIC_CI_TOKEN":
+        # Only the later CI push uses this token, so the patch is already published.
+        worker.git("push", str(remote), f"HEAD:refs/heads/{task['branch']}", cwd=repo)
+
+        def publish():
+            worker.trigger_ci(task, repo)
+    else:
+        def publish():
+            worker.publish(task, output, repo)
+
+    with pytest.raises(RuntimeError) as failure:
+        publish()
+
+    message = str(failure.value)
+    assert secret in message
+    assert reason in message
+    assert "private" not in message
+
+
+def test_unrecognized_push_failure_stays_a_command_failure(
+    worker, proposal, publisher_api, refusing_remote, monkeypatch,
+):
+    task, output, repo, _ = proposal
+    refusing_remote[0]["status"] = 503
+    monkeypatch.setenv("AGENTIC_PUSH_TOKEN", "private-test-token")
+    with pytest.raises(worker.CommandFailure) as failure:
+        worker.publish(task, output, repo)
+    assert "private" not in str(failure.value)
 
 
 def test_issue_dedup_ignores_marker_quoted_in_another_owned_pr(worker, github, tmp_path):
