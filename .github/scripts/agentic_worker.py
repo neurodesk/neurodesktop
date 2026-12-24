@@ -32,10 +32,11 @@ MAX_REVIEW_COMMITS = 3
 MAX_FAILURE_EVIDENCE = 40000
 REVIEW_COMMIT = "[agentic-review]"
 GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
-PUSH_REFUSALS = {
-    "is expired, revoked, or invalid": r"could not read Username|Authentication failed|returned error: 401",
-    "lacks write access": r"returned error: 403",
-}
+# Git output can echo credentials, so a failed push reports only these reasons.
+PUSH_REFUSALS = (
+    ("could not read Username", "the remote asked for other credentials; the token is probably invalid, expired, or revoked"),
+    ("returned error: 403", "the remote returned HTTP 403; the token probably lacks write access"),
+)
 FAILURE_RUN_FIELDS = (
     "id", "name", "path", "html_url", "run_attempt", "event", "status",
     "conclusion", "head_branch", "head_sha", "created_at", "updated_at",
@@ -1174,20 +1175,15 @@ def publish(task, output, workspace):
 
 
 def push_branch(branch, workspace, secret="AGENTIC_PUSH_TOKEN"):
-    token = os.environ.get(secret)
-    if not token:
-        git("push", "origin", f"HEAD:refs/heads/{branch}", cwd=workspace)
-        return
+    if not os.environ.get(secret):
+        secret = "GH_TOKEN"
     try:
         command(["git", "-c", "core.hooksPath=/dev/null", "push", "origin", f"HEAD:refs/heads/{branch}"],
-                cwd=workspace, env=git_environment(token))
-    except CommandFailure as error:
-        # Report fixed text only: Git's own output may echo credentials.
-        for reason, evidence in PUSH_REFUSALS.items():
-            if re.search(evidence, error.output):
-                raise RuntimeError(f"GitHub refused {secret}: the token {reason}. "
-                                   "Fix that repository secret, then re-run the failed jobs.") from error
-        raise
+                cwd=workspace, env=git_environment(os.environ.get(secret)))
+    except CommandFailure as failure:
+        reason = next((reason for text, reason in PUSH_REFUSALS if text in failure.output),
+                      "git failed for an unrecognized reason")
+        raise RuntimeError(f"Could not push {branch} with {secret}: {reason}") from failure
 
 
 def workflow_base(task, workspace):

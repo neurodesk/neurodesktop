@@ -809,6 +809,52 @@ def credential_push(worker, monkeypatch):
     return state
 
 
+@pytest.mark.parametrize("secret", ["AGENTIC_PUSH_TOKEN", "AGENTIC_CI_TOKEN", "GH_TOKEN"])
+@pytest.mark.parametrize(("status", "reason"), [
+    (401, "probably invalid, expired, or revoked"),
+    (403, "probably lacks write access"),
+    (500, "unrecognized reason"),
+])
+def test_refused_push_names_the_secret_without_exposing_git_output(
+    worker, proposal, publisher_api, monkeypatch, capsys, status, reason, secret,
+):
+    class Refuse(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            if status == 401:
+                self.send_header("WWW-Authenticate", 'Basic realm="GitHub"')
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"private-remote-detail")
+
+        def log_message(self, *args):
+            pass
+
+    task, output, repo, _ = proposal
+    if secret == "AGENTIC_CI_TOKEN":
+        worker.git("push", "origin", f"HEAD:refs/heads/{task['branch']}", cwd=repo)
+    monkeypatch.delenv("GIT_ASKPASS", raising=False)
+    monkeypatch.delenv("SSH_ASKPASS", raising=False)
+    monkeypatch.setenv(secret, "private-test-token")
+    with HTTPServer(("127.0.0.1", 0), Refuse) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/owner/repo"
+        worker.git("config", "remote.origin.pushurl", url, cwd=repo)
+        with pytest.raises(RuntimeError) as failure:
+            if secret == "AGENTIC_CI_TOKEN":
+                worker.trigger_ci(task, repo)
+            else:
+                worker.publish(task, output, repo)
+        server.shutdown()
+    message = str(failure.value)
+    assert secret in message
+    assert reason in message
+    # An uncaught error leaves its whole traceback in the public Actions log.
+    log = "".join([*traceback.format_exception(failure.value), *capsys.readouterr()])
+    assert "private" not in log
+    assert url not in log
+
+
 def test_existing_pr_repairs_failed_labels_without_another_commit(worker, proposal, publisher_api, monkeypatch):
     task, output, repo, remote = proposal
     calls, created, original = publisher_api
@@ -905,86 +951,6 @@ def test_workflow_patch_seeds_base_and_retries_scoped_push(worker, proposal, pub
     notices = [body for path, body in calls if path.endswith("/comments") and "ci-review-required" in body["body"]]
     assert len(notices) == 1
     assert "AUTHORIZATION" not in (repo / ".git" / "config").read_text()
-
-
-@pytest.fixture
-def refusing_remote(proposal, monkeypatch):
-    """Serve pushes from an HTTP remote that refuses the credential, as GitHub does."""
-    _, _, repo, remote = proposal
-    refusal = {"status": 401}
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            body = b"private-server-detail\n"
-            self.send_response(refusal["status"])
-            if refusal["status"] == 401:
-                self.send_header("WWW-Authenticate", 'Basic realm="GitHub"')
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args):
-            pass
-
-    for name in ("GIT_ASKPASS", "SSH_ASKPASS"):
-        monkeypatch.delenv(name, raising=False)
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    subprocess.run(["git", "remote", "set-url", "--push", "origin",
-                    f"http://127.0.0.1:{server.server_port}/owner/repo.git"], cwd=repo, check=True)
-    yield refusal, remote
-    server.shutdown()
-    thread.join()
-    server.server_close()
-
-
-def public_log(error, capsys):
-    """Return what an uncaught error leaves in the Actions log."""
-    return "".join([*traceback.format_exception(error), *capsys.readouterr()])
-
-
-@pytest.mark.parametrize("status, reason", [
-    (401, "expired, revoked, or invalid"),
-    (403, "lacks write access"),
-])
-@pytest.mark.parametrize("secret", ["AGENTIC_PUSH_TOKEN", "AGENTIC_CI_TOKEN"])
-def test_refused_push_credential_names_the_secret_to_replace(
-    worker, proposal, publisher_api, refusing_remote, monkeypatch, capsys, status, reason, secret,
-):
-    task, output, repo, _ = proposal
-    refusal, remote = refusing_remote
-    refusal["status"] = status
-    monkeypatch.setenv(secret, "private-test-token")
-    if secret == "AGENTIC_CI_TOKEN":
-        # Only the later CI push uses this token, so the patch is already published.
-        worker.git("push", str(remote), f"HEAD:refs/heads/{task['branch']}", cwd=repo)
-
-        def publish():
-            worker.trigger_ci(task, repo)
-    else:
-        def publish():
-            worker.publish(task, output, repo)
-
-    with pytest.raises(RuntimeError) as failure:
-        publish()
-
-    message = str(failure.value)
-    assert secret in message
-    assert reason in message
-    assert "private" not in public_log(failure.value, capsys)
-
-
-def test_unrecognized_push_failure_stays_a_command_failure(
-    worker, proposal, publisher_api, refusing_remote, monkeypatch, capsys,
-):
-    task, output, repo, _ = proposal
-    refusing_remote[0]["status"] = 503
-    monkeypatch.setenv("AGENTIC_PUSH_TOKEN", "private-test-token")
-    with pytest.raises(worker.CommandFailure) as failure:
-        worker.publish(task, output, repo)
-    assert "private" not in public_log(failure.value, capsys)
 
 
 def test_issue_dedup_ignores_marker_quoted_in_another_owned_pr(worker, github, tmp_path):

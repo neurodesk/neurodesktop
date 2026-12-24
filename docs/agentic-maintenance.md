@@ -345,13 +345,21 @@ publisher's reconciliation. **Re-run all jobs** prepares a new task and skips
 an issue that already has an open agent PR, so it cannot repair an incomplete
 publication after that PR was created. Artifacts expire after seven days.
 
-If the publisher reports `GitHub refused AGENTIC_PUSH_TOKEN` or
-`GitHub refused AGENTIC_CI_TOKEN`, the candidate is intact and only that
-credential needs attention. For an expired, revoked, or invalid token, create a
-new one and update the repository secret. For missing write access, restore the
-token's [repository permissions](#review-and-validation). Then re-run the
-failed jobs. A run that proposes no change does not push, so an expired token
-can stay unnoticed until the next proposed change.
+A refused publisher push ends the job log with `Could not push BRANCH with
+CREDENTIAL` and a likely reason. Git's own output is withheld because it can
+contain credentials, so confirm the reason before you change anything:
+
+- For `AGENTIC_PUSH_TOKEN` or `AGENTIC_CI_TOKEN`, check the token's expiry,
+  repository, and permissions in its owner's GitHub settings. Replace an expired
+  or revoked token and update the repository secret. Check both tokens:
+  `AGENTIC_CI_TOKEN` is used only after the patch is pushed, so its failure
+  appears after the PR exists.
+- `GH_TOKEN` is the job's built-in `GITHUB_TOKEN`, not a repository secret. Check
+  the publish job's `permissions` and the repository's Actions and branch rules.
+
+Then rerun the failed publisher. It uses the controller saved by the original
+run, so a run prepared before this message existed still reports only
+`git -c exited 128`.
 
 If GitHub rejects a workflow-file push, configure `AGENTIC_PUSH_TOKEN` with
 repository Contents and Workflows write permissions, then rerun the failed
