@@ -17,6 +17,10 @@ def command(*args):
     return subprocess.run(args, capture_output=True, text=True, check=True, timeout=90).stdout.strip()
 
 
+def delete_accounting_user(user):
+    command("sacctmgr", "--immediate", "delete", "user", "where", f"name={user}")
+
+
 @pytest.mark.skipif(os.geteuid() != 0, reason="requires disposable-container root fixtures")
 def test_login_environments_are_per_user_and_survive_reconfigure():
     """The real login shell supplies each user's defaults without a shared cache."""
@@ -95,5 +99,31 @@ def test_login_environments_are_per_user_and_survive_reconfigure():
                 assert "\nState:\tZ" not in Path(f"/proc/{worker_pid}/status").read_text()
         finally:
             command("scancel", "--user", user)
-            command("sacctmgr", "--immediate", "delete", "user", "where", f"name={user}")
+            delete_accounting_user(user)
             command("userdel", "--remove", user)
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="requires disposable-container root fixtures")
+def test_accounting_user_removal_waits_for_the_recorded_job_end():
+    """Slurmdbd refuses to remove a user while it still records one of their jobs as running."""
+    _skip_if_slurm_not_expected()
+    user = f"ndenv{uuid.uuid4().hex[:12]}"
+    command("useradd", "--create-home", "--user-group", "--shell", "/bin/bash", user)
+    try:
+        command("sacctmgr", "--immediate", "add", "user", user, "Account=default")
+        job_id = command(
+            "runuser", "-u", user, "--", "sbatch", "--parsable", "--export=NIL", "--time=00:01:00",
+            "--mem=64M", "--chdir=/", "--output=/dev/null", "--wrap=sleep 3",
+        ).split(";")[0]
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            state = command("sacct", "--allocations", "--noheader", "--parsable2", "--format=State", "--jobs", job_id)
+            if state == "RUNNING":
+                break
+            time.sleep(0.1)
+        assert state == "RUNNING", state
+        delete_accounting_user(user)
+        assert command("sacctmgr", "--noheader", "show", "user", user) == ""
+    finally:
+        command("scancel", "--user", user)
+        command("userdel", "--remove", user)
