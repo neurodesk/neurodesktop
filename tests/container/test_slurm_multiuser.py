@@ -126,13 +126,11 @@ def test_accounting_user_removal_waits_for_the_recorded_job_end():
     _skip_if_slurm_not_expected()
     user = f"ndenv{uuid.uuid4().hex[:12]}"
     command("useradd", "--create-home", "--user-group", "--shell", "/bin/bash", user)
-    release = Path(pwd.getpwnam(user).pw_dir) / "release"
     try:
         command("sacctmgr", "--immediate", "add", "user", user, "Account=default")
         job_id = command(
             "runuser", "-u", user, "--", "sbatch", "--parsable", "--export=NIL", "--time=00:01:00",
-            "--mem=64M", "--chdir=/", "--output=/dev/null",
-            f"--wrap=until [ -e {release} ]; do sleep 0.1; done",
+            "--mem=64M", "--chdir=/", "--output=/dev/null", "--wrap=sleep infinity",
         ).split(";")[0]
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -145,11 +143,14 @@ def test_accounting_user_removal_waits_for_the_recorded_job_end():
             removal = pool.submit(delete_accounting_user, user)
             with pytest.raises(TimeoutError):
                 removal.result(timeout=2)
-            release.touch()
+            command("scancel", "--user", user)
             removal.result()
         assert command("sacctmgr", "--noheader", "show", "user", user) == ""
     finally:
-        release.touch()
+        command("scancel", "--user", user)
+        deadline = time.monotonic() + 30
+        while command("squeue", "--noheader", "--user", user) and time.monotonic() < deadline:
+            time.sleep(0.1)
         if command("sacctmgr", "--noheader", "show", "user", user):
             delete_accounting_user(user)
         command("userdel", "--remove", user)
