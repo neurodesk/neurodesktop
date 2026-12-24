@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import traceback
 
 import pytest
 
@@ -815,7 +816,7 @@ def credential_push(worker, monkeypatch):
     (500, "unrecognized reason"),
 ])
 def test_refused_push_names_the_secret_without_exposing_git_output(
-    worker, proposal, publisher_api, monkeypatch, status, reason, secret,
+    worker, proposal, publisher_api, monkeypatch, capsys, status, reason, secret,
 ):
     class Refuse(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -848,8 +849,10 @@ def test_refused_push_names_the_secret_without_exposing_git_output(
     message = str(failure.value)
     assert secret in message
     assert reason in message
-    assert "private" not in message
-    assert url not in message
+    # An uncaught error leaves its whole traceback in the public Actions log.
+    log = "".join([*traceback.format_exception(failure.value), *capsys.readouterr()])
+    assert "private" not in log
+    assert url not in log
 
 
 def test_existing_pr_repairs_failed_labels_without_another_commit(worker, proposal, publisher_api, monkeypatch):
