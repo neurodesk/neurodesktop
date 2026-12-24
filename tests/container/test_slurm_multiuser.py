@@ -1,5 +1,6 @@
 """Root-owned fixtures for the disposable default-permission Slurm check."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ def run(*args):
 
 
 def checked_output(result):
-    assert result.returncode == 0, f"{result.args} exited {result.returncode}: {result.stderr or result.stdout}"
+    assert result.returncode == 0, f"{result.args} exited {result.returncode}: {result.stdout}{result.stderr}"
     return result.stdout.strip()
 
 
@@ -125,11 +126,13 @@ def test_accounting_user_removal_waits_for_the_recorded_job_end():
     _skip_if_slurm_not_expected()
     user = f"ndenv{uuid.uuid4().hex[:12]}"
     command("useradd", "--create-home", "--user-group", "--shell", "/bin/bash", user)
+    release = Path(pwd.getpwnam(user).pw_dir) / "release"
     try:
         command("sacctmgr", "--immediate", "add", "user", user, "Account=default")
         job_id = command(
             "runuser", "-u", user, "--", "sbatch", "--parsable", "--export=NIL", "--time=00:01:00",
-            "--mem=64M", "--chdir=/", "--output=/dev/null", "--wrap=sleep 3",
+            "--mem=64M", "--chdir=/", "--output=/dev/null",
+            f"--wrap=until [ -e {release} ]; do sleep 0.1; done",
         ).split(";")[0]
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -138,8 +141,15 @@ def test_accounting_user_removal_waits_for_the_recorded_job_end():
                 break
             time.sleep(0.1)
         assert state == "RUNNING", state
-        delete_accounting_user(user)
+        with ThreadPoolExecutor() as pool:
+            removal = pool.submit(delete_accounting_user, user)
+            with pytest.raises(TimeoutError):
+                removal.result(timeout=2)
+            release.touch()
+            removal.result()
         assert command("sacctmgr", "--noheader", "show", "user", user) == ""
     finally:
-        command("scancel", "--user", user)
+        release.touch()
+        if command("sacctmgr", "--noheader", "show", "user", user):
+            delete_accounting_user(user)
         command("userdel", "--remove", user)

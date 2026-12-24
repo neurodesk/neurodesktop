@@ -1367,7 +1367,7 @@ two temporary users with distinct login profiles, checks all export modes and
 submitted-value precedence, verifies the compatibility library stays out of job
 processes, and repeats after a real worker reconfiguration. A failing login profile
 must requeue and hold the job without killing the worker. The test removes its users
-and accounting associations. `slurmctld` reports a job as finished before `slurmdbd`
+and accounting associations. `slurmctld` ends or cancels a job before `slurmdbd`
 records its end, and `slurmdbd` refuses to remove the user until then, so the removal
 retries that refusal for up to 30 seconds. The notebook-user suite also verifies that
 completed and cancelled batch jobs retain their exact Lightcone-style comment in `sacct`.
