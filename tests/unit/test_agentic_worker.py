@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import traceback
 
 import pytest
 
@@ -939,13 +940,18 @@ def refusing_remote(proposal, monkeypatch):
     server.server_close()
 
 
+def public_log(error, capsys):
+    """Return what an uncaught error leaves in the Actions log."""
+    return "".join([*traceback.format_exception(error), *capsys.readouterr()])
+
+
 @pytest.mark.parametrize("status, reason", [
     (401, "expired, revoked, or invalid"),
     (403, "lacks write access"),
 ])
 @pytest.mark.parametrize("secret", ["AGENTIC_PUSH_TOKEN", "AGENTIC_CI_TOKEN"])
 def test_refused_push_credential_names_the_secret_to_replace(
-    worker, proposal, publisher_api, refusing_remote, monkeypatch, status, reason, secret,
+    worker, proposal, publisher_api, refusing_remote, monkeypatch, capsys, status, reason, secret,
 ):
     task, output, repo, _ = proposal
     refusal, remote = refusing_remote
@@ -967,18 +973,18 @@ def test_refused_push_credential_names_the_secret_to_replace(
     message = str(failure.value)
     assert secret in message
     assert reason in message
-    assert "private" not in message
+    assert "private" not in public_log(failure.value, capsys)
 
 
 def test_unrecognized_push_failure_stays_a_command_failure(
-    worker, proposal, publisher_api, refusing_remote, monkeypatch,
+    worker, proposal, publisher_api, refusing_remote, monkeypatch, capsys,
 ):
     task, output, repo, _ = proposal
     refusing_remote[0]["status"] = 503
     monkeypatch.setenv("AGENTIC_PUSH_TOKEN", "private-test-token")
     with pytest.raises(worker.CommandFailure) as failure:
         worker.publish(task, output, repo)
-    assert "private" not in str(failure.value)
+    assert "private" not in public_log(failure.value, capsys)
 
 
 def test_issue_dedup_ignores_marker_quoted_in_another_owned_pr(worker, github, tmp_path):
