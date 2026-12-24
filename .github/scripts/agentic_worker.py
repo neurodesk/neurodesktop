@@ -32,6 +32,10 @@ MAX_REVIEW_COMMITS = 3
 MAX_FAILURE_EVIDENCE = 40000
 REVIEW_COMMIT = "[agentic-review]"
 GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+PUSH_REFUSALS = {
+    "is expired, revoked, or invalid": r"could not read Username|Authentication failed|returned error: 401",
+    "lacks write access": r"returned error: 403",
+}
 FAILURE_RUN_FIELDS = (
     "id", "name", "path", "html_url", "run_attempt", "event", "status",
     "conclusion", "head_branch", "head_sha", "created_at", "updated_at",
@@ -1169,13 +1173,21 @@ def publish(task, output, workspace):
     return complete_publication(task, pr, result, workspace, validation)
 
 
-def push_branch(branch, workspace, token=None):
-    token = token or os.environ.get("AGENTIC_PUSH_TOKEN")
+def push_branch(branch, workspace, secret="AGENTIC_PUSH_TOKEN"):
+    token = os.environ.get(secret)
     if not token:
         git("push", "origin", f"HEAD:refs/heads/{branch}", cwd=workspace)
         return
-    command(["git", "-c", "core.hooksPath=/dev/null", "push", "origin", f"HEAD:refs/heads/{branch}"],
-            cwd=workspace, env=git_environment(token))
+    try:
+        command(["git", "-c", "core.hooksPath=/dev/null", "push", "origin", f"HEAD:refs/heads/{branch}"],
+                cwd=workspace, env=git_environment(token))
+    except CommandFailure as error:
+        # Report fixed text only: Git's own output may echo credentials.
+        for reason, evidence in PUSH_REFUSALS.items():
+            if re.search(evidence, error.output):
+                raise RuntimeError(f"GitHub refused {secret}: the token {reason}. "
+                                   "Fix that repository secret, then re-run the failed jobs.") from error
+        raise
 
 
 def workflow_base(task, workspace):
@@ -1197,8 +1209,7 @@ def workflow_base(task, workspace):
 
 
 def trigger_ci(task, workspace):
-    token = os.environ.get("AGENTIC_CI_TOKEN")
-    if not token:
+    if not os.environ.get("AGENTIC_CI_TOKEN"):
         return
     base = workflow_base(task, workspace)
     message = f"[agentic-ci] Run pull request checks ({task['run_id']})"
@@ -1211,7 +1222,7 @@ def trigger_ci(task, workspace):
     git("config", "user.name", "github-actions[bot]", cwd=workspace)
     git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com", cwd=workspace)
     git("commit", "--allow-empty", "-m", message, cwd=workspace)
-    push_branch(task["branch"], workspace, token=token)
+    push_branch(task["branch"], workspace, secret="AGENTIC_CI_TOKEN")
 
 
 def fetch_revision(workspace, revision):
