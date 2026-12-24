@@ -250,9 +250,11 @@ comparison, the checker reports every remaining omission and exits with code 2.
 A failing replica job reports that mirror's state on that run. It does not show
 that the mirror should leave the selector pool or the matrix: a lagging or
 briefly unreachable Stratum 1 or CDN alias normally recovers, and the incident
-closes when the original job passes again. Remove an endpoint only after a
-maintainer decides to decommission it, and keep the pool and matrix identical
-when doing so. See
+closes when the original job passes again. Repeated runs with the same mirror
+outage join one issue; see
+[how failures are grouped](agentic-workflows.md#events-lead-to-a-reviewable-result).
+Remove an endpoint only after a maintainer decides to decommission it, and keep
+the pool and matrix identical when doing so. See
 [incident repair scope](agentic-workflows.md#incident-repair-scope).
 
 The scheduled [object-storage health workflow](../../.github/workflows/test-objectstorage.yml)

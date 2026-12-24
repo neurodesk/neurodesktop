@@ -1556,6 +1556,15 @@ def test_incident_prepare_cannot_be_suppressed_by_spoofed_pr(worker, github, mon
     assert task["incident"] == binding
 
 
+@pytest.mark.parametrize("sha", ["c" * 40, "not-a-revision"])
+def test_revision_bound_incident_rejects_an_occurrence_from_another_revision(worker, sha):
+    issue, _ = workflow_incident()
+    assert worker.incident_record(issue)["observations"]
+    issue["body"] = issue["body"].replace(f'"sha":"{"a" * 40}"', f'"sha":"{sha}"')
+    with pytest.raises(ValueError, match="Malformed"):
+        worker.incident_record(issue)
+
+
 def test_incident_prepare_uses_trusted_occurrences_instead_of_pasted_urls(worker, github, monkeypatch, tmp_path):
     responses, calls = github
     issue, binding = workflow_incident()
