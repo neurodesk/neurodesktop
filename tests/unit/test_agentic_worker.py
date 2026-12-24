@@ -2,10 +2,12 @@
 
 from datetime import datetime, UTC
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -804,6 +806,50 @@ def credential_push(worker, monkeypatch):
         return original(args, **kwargs)
     monkeypatch.setattr(worker, "command", command)
     return state
+
+
+@pytest.mark.parametrize("secret", ["AGENTIC_PUSH_TOKEN", "AGENTIC_CI_TOKEN"])
+@pytest.mark.parametrize(("status", "reason"), [
+    (401, "invalid, expired, or revoked"),
+    (403, "denied it write access"),
+    (500, "unrecognized reason"),
+])
+def test_refused_push_names_the_secret_without_exposing_git_output(
+    worker, proposal, publisher_api, monkeypatch, status, reason, secret,
+):
+    class Refuse(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            if status == 401:
+                self.send_header("WWW-Authenticate", 'Basic realm="GitHub"')
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"private-remote-detail")
+
+        def log_message(self, *args):
+            pass
+
+    task, output, repo, _ = proposal
+    if secret == "AGENTIC_CI_TOKEN":
+        worker.git("push", "origin", f"HEAD:refs/heads/{task['branch']}", cwd=repo)
+    monkeypatch.delenv("GIT_ASKPASS", raising=False)
+    monkeypatch.delenv("SSH_ASKPASS", raising=False)
+    monkeypatch.setenv(secret, "private-test-token")
+    with HTTPServer(("127.0.0.1", 0), Refuse) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/owner/repo"
+        worker.git("config", "remote.origin.pushurl", url, cwd=repo)
+        with pytest.raises(RuntimeError) as failure:
+            if secret == "AGENTIC_CI_TOKEN":
+                worker.trigger_ci(task, repo)
+            else:
+                worker.publish(task, output, repo)
+        server.shutdown()
+    message = str(failure.value)
+    assert secret in message
+    assert reason in message
+    assert "private" not in message
+    assert url not in message
 
 
 def test_existing_pr_repairs_failed_labels_without_another_commit(worker, proposal, publisher_api, monkeypatch):
