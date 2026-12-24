@@ -13,12 +13,28 @@ import pytest
 from test_slurm import _skip_if_slurm_not_expected
 
 
+def run(*args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=90)
+
+
+def checked_output(result):
+    assert result.returncode == 0, f"{result.args} exited {result.returncode}: {result.stderr or result.stdout}"
+    return result.stdout.strip()
+
+
 def command(*args):
-    return subprocess.run(args, capture_output=True, text=True, check=True, timeout=90).stdout.strip()
+    return checked_output(run(*args))
 
 
 def delete_accounting_user(user):
-    command("sacctmgr", "--immediate", "delete", "user", "where", f"name={user}")
+    """Wait for slurmdbd to record the end of jobs that slurmctld already reports as finished."""
+    removal = ("sacctmgr", "--immediate", "delete", "user", "where", f"name={user}")
+    deadline = time.monotonic() + 30
+    result = run(*removal)
+    while "Job(s) active" in result.stderr and time.monotonic() < deadline:
+        time.sleep(0.1)
+        result = run(*removal)
+    checked_output(result)
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="requires disposable-container root fixtures")
