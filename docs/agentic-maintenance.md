@@ -345,6 +345,15 @@ publisher's reconciliation. **Re-run all jobs** prepares a new task and skips
 an issue that already has an open agent PR, so it cannot repair an incomplete
 publication after that PR was created. Artifacts expire after seven days.
 
+A refused publisher push ends the job log with `Could not push BRANCH with
+SECRET` and a reason. If the token is invalid, expired, or revoked, generate a
+replacement with the permissions listed above, update that repository secret,
+and rerun the failed publisher. If GitHub denied write access, correct the
+token's repository or permissions first. Check the expiry of the other
+publisher token too: `AGENTIC_CI_TOKEN` is used only after the patch is pushed,
+so its failure appears after the PR exists. Git's own output is withheld because
+it can contain credentials.
+
 If GitHub rejects a workflow-file push, configure `AGENTIC_PUSH_TOKEN` with
 repository Contents and Workflows write permissions, then rerun the failed
 publisher. `AGENTIC_CI_TOKEN` does not authenticate that initial patch push.
