@@ -723,20 +723,26 @@ def _click_dom_element(
     *,
     x_fraction: float = 0.5,
     y_fraction: float = 0.5,
+    timeout: float = 10,
 ) -> None:
-    point = json.loads(
-        bidi.evaluate(
-            context,
-            "JSON.stringify((() => {"
-            f"const node = {element_expression};"
-            "if (!node) return null;"
-            "const rect = node.getBoundingClientRect();"
-            f"return {{x: Math.round(rect.left + rect.width * {x_fraction}),"
-            f"y: Math.round(rect.top + rect.height * {y_fraction})}};"
-            "})())",
-        )
+    locate = (
+        "JSON.stringify((() => {"
+        f"const node = {element_expression};"
+        "if (!node) return {problem: 'is not in the page'};"
+        "const rect = node.getBoundingClientRect();"
+        f"const x = Math.round(rect.left + rect.width * {x_fraction});"
+        f"const y = Math.round(rect.top + rect.height * {y_fraction});"
+        "const hit = document.elementFromPoint(x, y);"
+        "if (node.contains(hit)) return {x, y};"
+        "return {problem: hit"
+        " ? `is covered at (${x}, ${y}) by ${hit.cloneNode(false).outerHTML.slice(0, 300)}`"
+        " : `is outside the viewport at (${x}, ${y})`};"
+        "})())"
     )
-    assert point is not None
+    deadline = time.monotonic() + timeout
+    while "problem" in (point := json.loads(bidi.evaluate(context, locate))):
+        assert time.monotonic() < deadline, f"{element_expression} {point['problem']}"
+        time.sleep(0.1)
     bidi.request(
         "input.performActions",
         {
