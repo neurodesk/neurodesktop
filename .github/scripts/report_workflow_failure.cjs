@@ -28,7 +28,7 @@ const WORKFLOWS = new Set([
 
 const FAILED = new Set(["failure", "timed_out"]);
 const BOT = "github-actions[bot]";
-// Image check logs reach 6.8 MB. The log is untrusted, so diagnosis must stay linear in its size.
+// Image check logs reach 6.8 MB. The log is untrusted, so no part of the diagnosis may take quadratic time.
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const CVMFS_WORKFLOW = "Test cvmfs";
 const CVMFS_MOUNT_ERROR_RE = /^##\[error\]Cannot read a mounted CVMFS repository at \/cvmfs\/(\S+); inventory comparison was not run\.$/;
@@ -307,15 +307,19 @@ function pytestSections(lines) {
   return lines.slice(start, end).join("\n").trim().replace(/\bndenv[0-9a-f]{12}\b/g, "ndenv<random>");
 }
 
+function timeOf(line) {
+  return Date.parse(line.match(/^\d{4}-\d\d-\d\dT[\d:.]+Z/)?.[0]);
+}
+
 function isDuring(step, line) {
-  const at = Date.parse(line.match(/^\d{4}-\d\d-\d\dT[\d:.]+Z/)?.[0]);
+  const at = timeOf(line);
   return at >= Date.parse(step.started_at) && at < Date.parse(step.completed_at) + 1000;
 }
 
 // GitHub reports step times in whole seconds, so a time window also holds output of the steps around it.
 // Every step that ran prints one top-level Run header, so the n-th of these steps owns the n-th header.
 // The runner's own steps print none, and composite actions print theirs between start and end markers.
-// If the counts or times disagree, no boundary is certain.
+// If the counts or times disagree, or a marker has no partner, no boundary is certain.
 function stepSections(lines, steps) {
   const ran = steps.filter(({conclusion, name}) => conclusion !== "skipped" &&
     !/^(?:Set up job|Initialize containers|Stop containers|Complete job|(?:Pre|Post) .+|(?:Build|Pull) [^\s/]+\/\S+)$/.test(name));
@@ -323,18 +327,20 @@ function stepSections(lines, steps) {
   let depth = 0;
   lines.forEach((line, index) => {
     if (/^\S+Z ##\[start-action /.test(line)) depth++;
-    else if (/^\S+Z ##\[end-action /.test(line)) depth--;
+    else if (/^\S+Z ##\[end-action /.test(line)) depth = depth > 0 ? depth - 1 : NaN;
     else if (depth === 0 && /^\S+Z ##\[group\]Run /.test(line)) headers.push(index);
   });
-  if (ran.length !== headers.length || !ran.every((step, index) => isDuring(step, lines[headers[index]]))) return new Map();
+  if (depth !== 0 || ran.length !== headers.length || !ran.every((step, index) => isDuring(step, lines[headers[index]]))) return new Map();
   return new Map(ran.map((step, index) => [step, lines.slice(headers[index], headers[index + 1])]));
 }
 
 // A step's output is complete if it has an exit line and no text without a time from the step.
-// Output of the runner's own steps can follow that of the last step.
+// Later output of the runner's own steps can follow that of the last step.
 function completeOutput(section, step) {
-  const output = section.slice(0, section.findLastIndex((line) => isDuring(step, line)) + 1).filter((line) => line.trim());
-  return output.every((line) => isDuring(step, line)) &&
+  const text = section.filter((line) => line.trim());
+  const end = text.findLastIndex((line) => isDuring(step, line)) + 1;
+  const output = text.slice(0, end);
+  return output.every((line) => isDuring(step, line)) && text.slice(end).every((line) => timeOf(line)) &&
     output.some((line) => /^\S+Z ##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line)) ? output : null;
 }
 

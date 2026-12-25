@@ -41,15 +41,16 @@ create a separate incident even when a human later identifies a shared cause.
 
 Diagnosis reads only the output of the failed steps. A job log over 16 MiB
 counts as oversized. Image check logs reach 6.8 MB because they include the
-image build. The log is untrusted, so parsing it must take time proportional to
-its size.
+image build. The log is untrusted, so no part of the parsing may take
+quadratic time.
 
 GitHub reports step times in whole seconds, so times alone cannot separate a
 step from its neighbors. Every step that ran prints one top-level `Run` header,
 and the reporter gives the n-th of these steps the output from the n-th header
 up to the next one. The diagnosis counts as incomplete if the numbers of steps
-and headers differ, if a header is outside its step's time, or if the failed
-step's output has no exit line or contains a line without a time from the step.
+and headers differ, if a header is outside its step's time, if the start and end
+markers of composite actions do not pair up, or if the failed step's output has
+no exit line or contains a line without a time from the step.
 Notebook reports validate their own step headers instead.
 
 A CVMFS mount failure is the one exception to the SHA rule. When the client

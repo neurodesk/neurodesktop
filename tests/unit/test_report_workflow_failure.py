@@ -773,14 +773,19 @@ def test_large_image_check_log_keeps_different_failures_apart(first, later):
     [_swap(EXIT, "The runner stopped"), _failing_cleanup("alpha")],
     [_swap(f"2026-10-20T{BUSY}Z {EXIT}", f"2026-10-20T10:05:02.0000000Z {EXIT}")],
     [_swap(f"2026-10-20T{BUSY}Z E   ", "E   ")],
+    [_swap(f"{EXIT}\n", f"{EXIT}\nThe runner stopped\n")],
     [_insert(SLURM_HEADER, *_pytest_failure("alpha"), EXIT, "##[group]Run diagnostics")],
     # The scan's own commands look like the two steps that are missing at the end of the log.
     [_insert("##[group]Run entrypoint.sh", "##[debug]Probe", "##[group]Run pytest", *_pytest_failure("alpha"), EXIT,
              "##[group]Run report"), lambda log: log.split(f"2026-10-20T{BUSY}Z {SLURM_HEADER}")[0]],
+    [_insert(CLEANUP_HEADER, "##[start-action display=Clean up;id=x]", *_pytest_failure("alpha"), EXIT)],
+    [_insert(CLEANUP_HEADER, "##[end-action id=x;outcome=success]", "##[start-action display=Clean up;id=x]",
+             *_pytest_failure("alpha"), EXIT)],
     # An extra header in the build and a missing one at the end give the scan's output to the failed step.
     [_swap(f"{BUILD_HEADER}\n", f"{BUILD_HEADER}\n" + _stamped("10:03:00.1000000", "##[group]Run diagnostics")),
      _swap("Report Summary\n", "Probe\n" + _stamped(BUSY, *_pytest_failure("alpha"), EXIT)), _swap(CLEANUP_HEADER, "Removed")],
-], ids=["oversized", "no-exit", "late-exit", "line-without-time", "extra-header", "truncated-in-composite", "shifted-headers"])
+], ids=["oversized", "no-exit", "late-exit", "line-without-time", "end-without-time", "extra-header",
+        "truncated-in-composite", "unclosed-composite", "misordered-composite", "shifted-headers"])
 def test_oversized_or_unclear_image_check_log_stays_opaque_and_never_groups(edits):
     output = run_reporter(runs=[_image_check_run(1234, 10, edits), _image_check_run(1235, 11, edits)])
     assert len(output["issues"]) == 2
