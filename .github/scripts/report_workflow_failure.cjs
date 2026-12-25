@@ -31,8 +31,8 @@ const BOT = "github-actions[bot]";
 const DISPATCH_RECEIPT = "<!-- neurodesktop-workflow-failure-dispatched:";
 // Image check logs reach 6.8 MB. The log is untrusted, so no part of the diagnosis may take quadratic time.
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
-// Without step times the whole log is diagnosed. A large log holds the output of too many steps for that.
-const MAX_UNTIMED_LOG_BYTES = 1024 * 1024;
+// A larger log holds the output of too many steps to diagnose it without step times or its end.
+const LARGE_LOG_BYTES = 1024 * 1024;
 // The only output that can come between a report and the exit line. After any other output, the step can have failed
 // for another reason. validate_image_runtime.sh prints this group.
 const CONTAINER_LOG_GROUP = "##[group]Image test container log tail";
@@ -305,7 +305,7 @@ function observationOf(run, jobs) {
 }
 
 // Scans by line because one expression over the whole text takes quadratic time on hostile output.
-function pytestSections(lines) {
+function pytestSections(lines, exit) {
   const start = lines.findIndex((line) => /^=+ (?:FAILURES|ERRORS) =+$/.test(line));
   const summary = lines.findIndex((line, index) => index > start && /^=+ short test summary info =+$/.test(line));
   const end = lines.findIndex((line, index) => index > summary && line.endsWith("=") && /^=+ .*\b(?:failed|errors?)\b/.test(line));
@@ -314,9 +314,9 @@ function pytestSections(lines) {
   const listed = lines.slice(summary, end).filter((line) => /^(?:FAILED|SUBFAILED|ERROR)\b/.test(line)).length;
   const counted = [...lines[end].matchAll(/ (\d+) (?:failed|errors?)\b/g)].reduce((sum, [, count]) => sum + Number(count), 0);
   const after = lines.slice(end + 1).filter((line) => line.trim());
-  const exit = after[after[0] === CONTAINER_LOG_GROUP ? after.indexOf("##[endgroup]") + 1 : 0] || "";
+  const next = after[after[0] === CONTAINER_LOG_GROUP ? after.indexOf("##[endgroup]") + 1 : 0] || "";
   const errors = [...lines.slice(0, start), ...after].filter((line) => line.startsWith("##[error]"));
-  if (!counted || counted !== listed || !/^(?:##\[error\]Process completed with exit code [12]\.)?$/.test(exit) ||
+  if (!counted || counted !== listed || next !== exit || !/^(?:##\[error\]Process completed with exit code [12]\.)?$/.test(exit) ||
     errors.join("\n") !== exit) return null;
   // test_slurm_multiuser.py gives its accounts a new random name in every run.
   const report = lines.slice(start, end).join("\n").trim().replace(/\bndenv[0-9a-f]{12}\b/g, "ndenv<random>");
@@ -367,7 +367,7 @@ function completeOutput(section, step) {
     const aroundExit = open.pop() < exit && exit < index;
     return (aroundExit ? /;conclusion=failure\b/ : /;conclusion=(?:success|skipped)\b/).test(line);
   });
-  return exit >= 0 && failedAtExit &&
+  return exit >= 0 && failedAtExit && !open.length &&
     output.every((line) => isDuring(step, line)) && text.slice(end).every((line) => timeOf(line) > Date.parse(step.completed_at)) ? output : null;
 }
 
@@ -410,7 +410,7 @@ function meaningfulDiagnosis(text, run, stepName = null) {
       last = index;
     }
     if (!sections.length || !lines.slice(last + 1, exit).every((line) => TRIVY_NOTICE_RE.test(line))) return null;
-    const errors = lines.filter((line) => line.startsWith("##[error]") && !line.includes("Process completed with exit code"));
+    const errors = lines.filter((line) => line.startsWith("##[error]") && line !== lines[exit]);
     return {trivy: sections, errors};
   }
   if (isObjectStorageStep) {
@@ -518,7 +518,7 @@ function meaningfulDiagnosis(text, run, stepName = null) {
     }
     return null;
   }
-  const pytest = pytestSections(lines);
+  const pytest = pytestSections(lines, lines[exit] || "");
   if (pytest) return {pytest};
   const nonempty = lines.filter((line) => line.trim());
   if (nonempty.length && nonempty.every((line) =>
@@ -532,10 +532,12 @@ function jobDiagnosis(log, job, run) {
   if (Buffer.byteLength(log) > MAX_LOG_BYTES) return null;
   // GitHub joins large logs from parts that each start with a byte order mark.
   const lines = log.replace(/^\ufeff|\x1b\[[0-9;]*m/gm, "").split("\n");
-  // This includes steps that were cancelled or never finished. They have no exit line, so they keep the job opaque.
   const steps = (job.steps || []).filter((step) => !["success", "skipped"].includes(step.conclusion));
-  // If no recorded step failed, a failure in the log can be one that the job tolerated.
-  if (job.steps?.length && !steps.length) return null;
+  // If no recorded step failed, or one was cancelled or never finished, a failure in the log can be one that the job tolerated.
+  if (job.steps?.length && !(steps.length && steps.every((step) => FAILED.has(step.conclusion)))) return null;
+  // The runner prints this line at the end of every job. Without it, the log is cut off.
+  const large = Buffer.byteLength(log) > LARGE_LOG_BYTES;
+  if (large && !lines.some((line) => /^\S+Z Cleaning up orphan processes$/.test(line))) return null;
   const sections = steps.length ? steps : [null];
   const ownLines = stepSections(lines, job.steps || []);
   const diagnostics = [];
@@ -547,7 +549,7 @@ function jobDiagnosis(log, job, run) {
       // Notebook diagnosis finds and validates its own step headers.
       selected = run?.name === NOTEBOOK_WORKFLOW ? lines.filter((line) => isDuring(step, line)) : completeOutput(ownLines.get(step) || [], step);
       if (!selected) return null;
-    } else if (sections.length > 1 || Buffer.byteLength(log) > MAX_UNTIMED_LOG_BYTES) return null;
+    } else if (sections.length > 1 || large) return null;
     const text = selected.map((line) => line.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s?/, "")).join("\n").trim();
     const diagnosis = meaningfulDiagnosis(text, run, step?.name || null);
     if (!diagnosis) return null;

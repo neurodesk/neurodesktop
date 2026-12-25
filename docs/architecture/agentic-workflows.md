@@ -57,7 +57,9 @@ Notebook reports validate their own step headers instead.
 
 A job whose recorded steps include no failed one also stays specific to the run,
 because a failure in its log can be one that the job tolerated. So does a job
-with a cancelled or unfinished step, or a log over 1 MiB without step times.
+with a cancelled or unfinished step. A log over 1 MiB also needs step times and
+the runner's closing line, `Cleaning up orphan processes`. Without that line,
+the log is cut off.
 
 A pytest report identifies a failure only if its summary lists as many failures
 as its last line counts. After a pytest or Trivy report, the step's exit line
