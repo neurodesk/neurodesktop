@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import yaml
@@ -11,53 +12,113 @@ import yaml
 from testlib import repo_path
 
 
-@pytest.mark.parametrize("failure", ["", "run", "bootstrap", "tests", "cleanup"])
-def test_slurm_image_validation_preserves_permissions_and_cleans_up(tmp_path, failure):
-    commands = tmp_path / "bin"
-    commands.mkdir()
-    trace = tmp_path / "docker.jsonl"
-    docker = commands / "docker"
-    docker.write_text(f"#!{sys.executable}\n" + '''
+DOCKER = '''
 import json
 import os
 import sys
 
 args = sys.argv[1:]
-with open(os.environ["DOCKER_TRACE"], "a") as stream:
+failure = os.environ["FAIL_STAGE"]
+trace = os.environ["DOCKER_TRACE"]
+with open(trace, "a") as stream:
     stream.write(json.dumps(args) + "\\n")
-if args[0] == "run":
-    stage = "run"
+calls = [json.loads(line) for line in open(trace)]
+command = " ".join(args)
+output = ""
+if args[0] in ("run", "kill", "start", "stop"):
+    stage = args[0]
 elif args[0] == "rm":
     stage = "cleanup"
 elif args[-1] == "/opt/neurodesktop/setup_and_start_slurm.sh":
-    stage = "bootstrap"
-else:
+    restarted = any(call[0] == "start" for call in calls)
+    stage = "restarted-setup" if restarted else "setup"
+elif "check-accounting" in args:
+    stage = "accounting " + " ".join(args[args.index("check-accounting") + 1:])
+elif "sbatch" in command:
+    stage = "held-job" if "--hold" in command else "job"
+    submitted = sum("sbatch" in " ".join(call) for call in calls)
+    output = 1 if failure == "reused-id" else submitted
+elif "[ ! -e assoc_usage ]" in command:
+    stage = "early-state"
+elif "ls clustername assoc_usage" in command:
+    stage = "complete-state"
+elif "squeue" in args:
+    stage = "queue"
+    output = "" if failure == "lost-queue" else "PENDING"
+elif "pytest" in args:
     stage = "tests"
-sys.exit(37 if stage == os.environ["FAIL_STAGE"] else 0)
-''')
+else:
+    stage = "other"
+print(output)
+with open(trace + ".stages", "a") as stream:
+    stream.write(stage + "\\n")
+sys.exit(37 if failure and stage.split()[0] == failure else 0)
+'''
+
+
+@pytest.fixture
+def validate(tmp_path):
+    """Run the image check against a Docker stand-in that fails at one stage."""
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    trace = tmp_path / "docker.jsonl"
+    docker = commands / "docker"
+    docker.write_text(f"#!{sys.executable}\n{DOCKER}")
     docker.chmod(0o755)
-    result = subprocess.run(
-        ["bash", str(repo_path("scripts/verify_slurm_image.sh")), "candidate:slurm"],
-        env={**os.environ, "PATH": f"{commands}:{os.environ['PATH']}",
-             "DOCKER_TRACE": str(trace), "FAIL_STAGE": failure},
-        capture_output=True, text=True, timeout=10,
-    )
-    calls = [json.loads(line) for line in trace.read_text().splitlines()]
+
+    def run(failure=""):
+        result = subprocess.run(
+            ["bash", str(repo_path("scripts/verify_slurm_image.sh")), "candidate:slurm"],
+            env={**os.environ, "PATH": f"{commands}:{os.environ['PATH']}",
+                 "DOCKER_TRACE": str(trace), "FAIL_STAGE": failure},
+            capture_output=True, text=True, timeout=20,
+        )
+        calls = [json.loads(line) for line in trace.read_text().splitlines()]
+        stages = Path(f"{trace}.stages").read_text().splitlines()
+        return result, calls, [stage for stage in stages if stage != "other"]
+    return run
+
+
+def test_slurm_image_validation_restarts_before_the_suites_and_cleans_up(validate):
+    result, calls, stages = validate()
+    assert result.returncode == 0, result.stderr
     run = calls[0]
     name = run[run.index("--name") + 1]
     assert name.startswith("neurodesktop-slurm-test-")
     assert run == ["run", "-d", "--init", "--user", "root", "--name", name,
                    "-e", "NEURODESKTOP_SLURM_ENABLE=1", "-e", "NEURODESKTOP_SLURM_MODE=local",
                    "--entrypoint", "/bin/bash", "candidate:slurm", "-c", "sleep infinity"]
-    assert calls[-1] == ["rm", "-f", name]
-    if failure != "run":
-        assert calls[1] == ["exec", name, "/opt/neurodesktop/setup_and_start_slurm.sh"]
-    if failure not in ("run", "bootstrap"):
-        assert calls[2] == ["exec", "--user", "jovyan", name,
-                            "pytest", "/opt/tests/test_slurm.py", "-v"]
-    if failure not in ("run", "bootstrap", "tests"):
-        assert calls[3] == ["exec", name, "pytest", "/opt/tests/test_slurm_multiuser.py", "-v"]
-    assert result.returncode == (1 if failure == "cleanup" else 37 if failure else 0)
+    assert stages == [
+        "run", "setup", "job", "early-state",
+        "kill", "start", "restarted-setup", "accounting 1", "job", "held-job", "complete-state",
+        "stop", "start", "restarted-setup", "accounting 1 2", "queue", "job",
+        "tests", "tests", "cleanup",
+    ]
+    assert calls[-3:] == [
+        ["exec", "--user", "jovyan", name, "pytest", "/opt/tests/test_slurm.py", "-v"],
+        ["exec", name, "pytest", "/opt/tests/test_slurm_multiuser.py", "-v"],
+        ["rm", "-f", name],
+    ]
+
+
+@pytest.mark.parametrize("failure, status, last", [
+    ("run", 37, "run"),
+    ("setup", 37, "setup"),
+    ("job", 37, "job"),
+    ("early-state", 1, "early-state"),
+    ("complete-state", 1, "complete-state"),
+    ("restarted-setup", 37, "restarted-setup"),
+    ("accounting", 37, "accounting 1"),
+    ("reused-id", 1, "job"),
+    ("lost-queue", 1, "queue"),
+    ("tests", 37, "tests"),
+    ("cleanup", 1, "cleanup"),
+])
+def test_slurm_image_validation_stops_at_the_first_failure(validate, failure, status, last):
+    result, calls, stages = validate(failure)
+    assert result.returncode == status, result.stderr
+    assert calls[-1][:2] == ["rm", "-f"]
+    assert [stage for stage in stages if stage != "cleanup" or failure == "cleanup"][-1] == last
 
 
 def test_pr_candidates_run_default_permission_slurm_check():

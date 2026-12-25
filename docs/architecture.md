@@ -70,6 +70,8 @@ The startup sequence follows this order (per
    [`config/jupyter/cvmfs_server_select.sh`](../config/jupyter/cvmfs_server_select.sh).
    The worker waits for both components before writing its completion marker;
    that marker records completion of the attempts, not service health.
+   A lock admits one worker per user at a time. The kernel releases it when the worker
+   ends, so a container stopped during startup starts both services next time.
    After the CVMFS attempt it also launches the background
    [module cache warm-up](architecture/cvmfs.md#module-cache-warm-up), which
    does not delay the marker.

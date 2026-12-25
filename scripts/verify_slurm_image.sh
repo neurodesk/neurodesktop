@@ -23,5 +23,84 @@ docker run -d --init --user root --name "$slurm_container" \
     -e NEURODESKTOP_SLURM_ENABLE=1 -e NEURODESKTOP_SLURM_MODE=local \
     --entrypoint /bin/bash "$image_ref" -c 'sleep infinity'
 docker exec "$slurm_container" /opt/neurodesktop/setup_and_start_slurm.sh
+
+# Print the ID of a finished job once accounting has recorded it.
+record_job() {
+    docker exec --user jovyan "$slurm_container" bash -c '
+        job=$(timeout 120 sbatch --parsable --wait --output=/dev/null --wrap=true) || exit 1
+        for _ in {1..30}; do
+            if [ "$(sacct -n -X -P -j "$job" -o State)" = COMPLETED ]; then
+                echo "$job"
+                exit 0
+            fi
+            sleep 1
+        done
+        echo "Accounting did not record job $job." >&2
+        exit 1'
+}
+
+# Stop the container with the given Docker command, start it again, and require
+# accounting to be on with the given jobs still recorded.
+restart_and_check_accounting() {
+    local stop_command=$1
+    shift
+    docker "$stop_command" "$slurm_container"
+    docker start "$slurm_container"
+    docker exec "$slurm_container" /opt/neurodesktop/setup_and_start_slurm.sh
+    docker exec "$slurm_container" bash -c '
+        if ! scontrol show config | grep -Eq "^AccountingStorageType += accounting_storage/slurmdbd$"; then
+            echo "Slurm came back without its accounting database." >&2
+            exit 1
+        fi
+        for job; do
+            if [ "$(sacct -a -n -X -P -j "$job" -o State)" != COMPLETED ]; then
+                echo "Accounting lost job $job." >&2
+                exit 1
+            fi
+        done' check-accounting "$@"
+}
+
+# Each restart must start from the state it is meant to test. Run the given test
+# in the controller's state directory and stop with the message if it fails.
+require_state() {
+    if ! docker exec --workdir /var/spool/slurmctld "$slurm_container" bash -c "$1"; then
+        echo "$2" >&2
+        exit 1
+    fi
+}
+
+# The first stop is forced, and comes before the first five-minute checkpoint of
+# slurmctld: the MariaDB socket is stale and the controller state incomplete.
+# slurmctld saves its queue up to five seconds late, so wait for the first save.
+first_job=$(record_job)
+docker exec "$slurm_container" timeout 30 bash -c \
+    'until [ -e /var/spool/slurmctld/job_state ]; do sleep 0.5; done'
+require_state '[ -S /run/mysqld/mysqld.sock ] && [ -e clustername ] && [ ! -e assoc_usage ]' \
+    'Slurm already saved its complete state, so an early stop cannot be tested.'
+restart_and_check_accounting kill "$first_job"
+second_job=$(record_job)
+if [ "$second_job" -le "$first_job" ]; then
+    echo "Job $second_job reused an ID from before the restart." >&2
+    exit 1
+fi
+
+# A clean controller exit writes its complete state, which must survive as well:
+# the held job exists only there.
+held_job=$(docker exec --user jovyan "$slurm_container" \
+    sbatch --parsable --hold --output=/dev/null --wrap=true)
+docker exec "$slurm_container" pkill -x slurmctld
+docker exec "$slurm_container" timeout 30 bash -c \
+    'while pgrep -x slurmctld >/dev/null; do sleep 0.5; done'
+require_state 'ls clustername assoc_usage fed_mgr_state job_state node_state resv_state trigger_state' \
+    'slurmctld did not save its complete state on a clean exit.'
+restart_and_check_accounting stop "$first_job" "$second_job"
+held_state=$(docker exec "$slurm_container" squeue -h -j "$held_job" -o %T)
+if [ "$held_state" != PENDING ]; then
+    echo "The queue lost held job $held_job across a restart." >&2
+    exit 1
+fi
+docker exec "$slurm_container" scancel "$held_job"
+record_job
+
 docker exec --user jovyan "$slurm_container" pytest /opt/tests/test_slurm.py -v
 docker exec "$slurm_container" pytest /opt/tests/test_slurm_multiuser.py -v

@@ -16,18 +16,23 @@ if [ "${EUID:-$(id -u)}" -eq 0 ]; then
 fi
 
 DEFERRED_LOG="/tmp/neurodesktop-deferred-startup.log"
-DEFERRED_LOCK="/tmp/neurodesktop-deferred-startup.lock"
+DEFERRED_LOCK="/tmp/neurodesktop-deferred-startup.${EUID}.lock"
 DEFERRED_DONE="/tmp/neurodesktop-deferred-startup.done"
 
 exec >> "$DEFERRED_LOG" 2>&1
 
-# Prevent duplicate execution
-if ! mkdir "$DEFERRED_LOCK" 2>/dev/null; then
+# Prevent duplicate execution. The kernel releases this lock when the worker
+# ends for any reason, so stopping the container mid-startup cannot leave it held.
+# Everything started below closes the descriptor, or it would keep the lock.
+# Apptainer users may share the host's /tmp, so each user has their own lock.
+lock_status=0
+{ mkdir -p "$DEFERRED_LOCK" && exec 9<"$DEFERRED_LOCK" && flock -n -E 200 9; } || lock_status=$?
+if [ "$lock_status" -eq 200 ]; then
     echo "[deferred] Already running. Exiting."
     exit 0
+elif [ "$lock_status" -ne 0 ]; then
+    echo "[deferred] Could not lock $DEFERRED_LOCK. Continuing without it."
 fi
-cleanup_lock() { rmdir "$DEFERRED_LOCK" 2>/dev/null || true; }
-trap cleanup_lock EXIT
 
 # Phase timing helpers
 _phase_start() { _PHASE_T0=$(date +%s%3N); echo "[TIMING] $1 started"; }
@@ -39,7 +44,7 @@ _wait_python=(python3)
 if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -x /usr/bin/python3 ]; then
     _wait_python=(/usr/bin/python3 -I)
 fi
-if ! "${_wait_python[@]}" /opt/neurodesktop/wait_for_jupyter.py; then
+if ! "${_wait_python[@]}" /opt/neurodesktop/wait_for_jupyter.py 9<&-; then
     echo "[deferred] Jupyter did not become available within 120s. Proceeding anyway."
 fi
 _phase_end "wait-for-jupyter"
@@ -196,14 +201,14 @@ start_slurm() {
 
 # ── Run deferred components ──────────────────────────────────────────────────
 echo "[deferred] Starting deferred initialization..."
-start_cvmfs &
+start_cvmfs 9<&- &
 cvmfs_pid=$!
-start_slurm &
+start_slurm 9<&- &
 slurm_pid=$!
 wait "$cvmfs_pid"
 # Detached: building the module cache must not delay the done marker or Slurm.
 if [ -x /opt/neurodesktop/warm_module_cache.sh ]; then
-    /opt/neurodesktop/warm_module_cache.sh &
+    /opt/neurodesktop/warm_module_cache.sh 9<&- &
 fi
 wait "$slurm_pid"
 echo "[deferred] Deferred initialization complete."
