@@ -314,9 +314,10 @@ function pytestSections(lines) {
   const listed = lines.slice(summary, end).filter((line) => /^(?:FAILED|SUBFAILED|ERROR)\b/.test(line)).length;
   const counted = [...lines[end].matchAll(/ (\d+) (?:failed|errors?)\b/g)].reduce((sum, [, count]) => sum + Number(count), 0);
   const after = lines.slice(end + 1).filter((line) => line.trim());
-  const [exit = "", ...later] = after.slice(after[0] === CONTAINER_LOG_GROUP ? after.indexOf("##[endgroup]") + 1 : 0);
+  const exit = after[after[0] === CONTAINER_LOG_GROUP ? after.indexOf("##[endgroup]") + 1 : 0] || "";
+  const errors = [...lines.slice(0, start), ...after].filter((line) => line.startsWith("##[error]"));
   if (!counted || counted !== listed || !/^(?:##\[error\]Process completed with exit code [12]\.)?$/.test(exit) ||
-    later.some((line) => line.startsWith("##[end-action "))) return null;
+    errors.join("\n") !== exit) return null;
   // test_slurm_multiuser.py gives its accounts a new random name in every run.
   const report = lines.slice(start, end).join("\n").trim().replace(/\bndenv[0-9a-f]{12}\b/g, "ndenv<random>");
   return exit.endsWith(" 2.") ? `${report}\n${exit}` : report;
@@ -353,14 +354,20 @@ function stepSections(lines, steps) {
 
 // A step's output is complete if it has an exit line and no text without a time from the step.
 // Later lines can follow, such as the output of the runner's own steps.
-// In a composite action, the part with the last exit line must be the only one that failed the step.
+// In a composite action, all parts around the last exit line must have failed the step, and no other part.
 function completeOutput(section, step) {
   const text = section.filter((line) => line.trim());
   const end = text.findLastIndex((line) => isDuring(step, line)) + 1;
   const output = text.slice(0, end);
   const exit = output.findLastIndex((line) => /^\S+Z ##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line));
-  const parts = output.slice(exit + 1).filter((line) => /^\S+Z ##\[end-action /.test(line));
-  return exit >= 0 && parts.every((line, index) => /;conclusion=(?:success|skipped)\b/.test(line) === index > 0) &&
+  const open = [];
+  const failedAtExit = output.every((line, index) => {
+    if (/^\S+Z ##\[start-action /.test(line)) open.push(index);
+    if (!/^\S+Z ##\[end-action /.test(line)) return true;
+    const aroundExit = open.pop() < exit && exit < index;
+    return (aroundExit ? /;conclusion=failure\b/ : /;conclusion=(?:success|skipped)\b/).test(line);
+  });
+  return exit >= 0 && failedAtExit &&
     output.every((line) => isDuring(step, line)) && text.slice(end).every((line) => timeOf(line) > Date.parse(step.completed_at)) ? output : null;
 }
 
@@ -525,7 +532,8 @@ function jobDiagnosis(log, job, run) {
   if (Buffer.byteLength(log) > MAX_LOG_BYTES) return null;
   // GitHub joins large logs from parts that each start with a byte order mark.
   const lines = log.replace(/^\ufeff|\x1b\[[0-9;]*m/gm, "").split("\n");
-  const steps = (job.steps || []).filter((step) => FAILED.has(step.conclusion));
+  // This includes steps that were cancelled or never finished. They have no exit line, so they keep the job opaque.
+  const steps = (job.steps || []).filter((step) => !["success", "skipped"].includes(step.conclusion));
   // If no recorded step failed, a failure in the log can be one that the job tolerated.
   if (job.steps?.length && !steps.length) return null;
   const sections = steps.length ? steps : [null];

@@ -788,7 +788,7 @@ BYTE_ORDER_MARK = _swap(f"2026-10-20T{BUSY}Z E   ", f"\ufeff2026-10-20T{BUSY}Z E
 
 COMPOSITE_STEP = _insert(
     SLURM_HEADER, "##[start-action display=Clean up;id=x]", "##[debug]Starting: Clean up",
-    "##[group]Run rm -f report", "##[end-action id=x;outcome=success]")
+    "##[group]Run rm -f report", "##[end-action id=x;outcome=success;conclusion=success]")
 
 
 def _failing_cleanup(error):
@@ -810,19 +810,24 @@ def test_large_image_check_log_keeps_different_failures_apart(first, later):
     assert all("opaque:" not in issue["body"] for issue in output["issues"])
 
 
-@pytest.mark.parametrize("scan,later,issues", [
-    ("outcome=failure;conclusion=failure", "outcome=success;conclusion=success", 1),
-    ("outcome=failure;conclusion=success", "outcome=failure;conclusion=failure", 2),
-    ("outcome=failure;conclusion=success", "outcome=success;conclusion=success", 2),
-    ("outcome=failure;conclusion=failure", "outcome=failure;conclusion=failure", 2),
-], ids=["scan-fails", "scan-is-ignored", "no-part-fails", "both-fail"])
-def test_scan_in_a_composite_action_is_diagnosed_only_if_nothing_else_failed_the_step(scan, later, issues):
+PASSES, IGNORED, FAILS = (f"outcome={outcome};conclusion={conclusion}" for outcome, conclusion in [
+    ("success", "success"), ("failure", "success"), ("failure", "failure")])
+
+
+@pytest.mark.parametrize("build,scan,action,publish,issues", [
+    (PASSES, FAILS, FAILS, PASSES, 1), (IGNORED, FAILS, FAILS, IGNORED, 1),
+    (FAILS, FAILS, FAILS, PASSES, 2), (PASSES, FAILS, FAILS, FAILS, 2), (PASSES, IGNORED, PASSES, FAILS, 2),
+    (PASSES, IGNORED, FAILS, PASSES, 2), (PASSES, FAILS, IGNORED, PASSES, 2),
+], ids=["scan", "others-ignored", "build-too", "publish-too", "publish", "scan-ignored", "scan-action-ignored"])
+def test_scan_in_a_composite_action_is_diagnosed_only_if_nothing_else_failed_the_step(build, scan, action, publish, issues):
     fixture = repo_path("tests/fixtures/workflow-failures/trivy-arm64.log").read_text()
     report = [line.partition(" ")[2] for line in fixture.splitlines()]
 
     def run(number, hour):
-        step = _stamped(BUSY, SLURM_HEADER, "##[start-action display=Scan;id=a]", *report, f"##[end-action id=a;{scan}]",
-                        "##[start-action display=Publish;id=b]", f"publish: error {number}", f"##[end-action id=b;{later}]")
+        step = _stamped(BUSY, SLURM_HEADER, "##[start-action display=Build;id=a]", f"build: error {number}", EXIT, f"##[end-action id=a;{build}]",
+                        "##[start-action display=Trivy;id=b]", "##[start-action display=Scan;id=b.1]", *report,
+                        f"##[end-action id=b.1;{scan}]", f"##[end-action id=b;{action}]",
+                        "##[start-action display=Publish;id=c]", f"publish: error {number}", f"##[end-action id=c;{publish}]")
         return _image_check_run(number, hour, [
             lambda log: log.split(f"2026-10-20T{BUSY}Z {SLURM_HEADER}")[0] + step + _stamped(BUSY, CLEANUP_HEADER)])
     output = run_reporter(runs=[run(1234, 10), run(1235, 11)])
@@ -842,17 +847,20 @@ UNCLEAR_LOGS = {
     "no-exit": [_swap(EXIT, "The runner stopped"), _failing_cleanup("alpha")],
     "late-exit": [_swap(f"2026-10-20T{BUSY}Z {EXIT}", f"2026-10-20T10:05:02.0000000Z {EXIT}")],
     "line-without-time": [_swap(f"2026-10-20T{BUSY}Z E   ", "E   ")],
-    "line-with-unclear-time": [_swap(f"{BUSY}Z {EXIT}", f"{BUSY}Z-Z {EXIT}")],
+    "line-with-unclear-time": [_swap(f"{BUSY}Z E   ", f"{BUSY}Z-Z E   ")],
     "end-without-time": [_swap(f"{EXIT}\n", f"{EXIT}\nThe runner stopped\n")],
     "end-with-earlier-line": [_swap(f"{EXIT}\n", f"{EXIT}\n" + _stamped("10:00:05.1000000", "Unpacking"))],
     "second-report": [_insert(SLURM_HEADER, *_pytest_failure("alpha"))],
     "captured-report": [_insert("=================== FAILURES ===================", *_pytest_failure("alpha")[3:])],
+    "captured-report-and-exit": [_insert("=================== FAILURES ===================", *_pytest_failure("alpha")[3:], EXIT)],
     # The step ignores the failed tests and then fails for another reason.
     "failure-after-report": [_before_exit("publish: No space left on device")],
     "silent-failure-after-report": [_swap(EXIT, "##[error]Process completed with exit code 126.")],
     "failure-after-report-in-composite": [
         _insert(SLURM_HEADER, "##[start-action display=Test;id=x]"),
         _swap(f"{EXIT}\n", f"{EXIT}\n" + _stamped(BUSY, "##[end-action id=x;outcome=failure;conclusion=success]", "publish: No space left", EXIT))],
+    "error-before-report": [_insert(SLURM_HEADER, "##[error]Could not publish the image")],
+    "error-after-exit": [_swap(f"{EXIT}\n", f"{EXIT}\n" + _stamped(BUSY, "##[error]Unable to process file command 'env' successfully."))],
     "unclosed-container-log": [_before_exit(CONTAINER_LOG, "publish: No space left on device")],
     "unlisted-failure": [_swap(_stamped(BUSY, "FAILED test_slurm_multiuser.py::test_login_environments"), "")],
     "uncounted-failure": [_swap("= 1 failed in", "= failed in"), _swap("FAILED test_slurm", "test_slurm")],
@@ -860,7 +868,8 @@ UNCLEAR_LOGS = {
     # An extra header in the build and a missing one at the end give the scan's output to the failed step.
     "shifted-headers": [
         _swap(f"{BUILD_HEADER}\n", f"{BUILD_HEADER}\n" + _stamped("10:03:00.1000000", "##[group]Run diagnostics")),
-        _swap("Report Summary\n", "Probe\n" + _stamped(BUSY, *_pytest_failure("alpha"), EXIT)), _swap(CLEANUP_HEADER, "Removed")],
+        _swap("Report Summary\n", "Probe\n" + _stamped(BUSY, *_pytest_failure("alpha"), EXIT)),
+        _swap("id=trivy;outcome=success", f"id=trivy;{FAILS}"), _swap(CLEANUP_HEADER, "Removed")],
     # The scan's own commands look like the two steps that are missing at the end of the log.
     "nested-headers": [
         _insert("##[group]Run entrypoint.sh", "##[debug]Probe", "##[group]Run pytest", *_pytest_failure("alpha"), EXIT,
@@ -889,8 +898,10 @@ def test_oversized_or_unclear_image_check_log_stays_opaque_and_never_groups(edit
 @pytest.mark.parametrize("change", [
     lambda job: job.pop("steps"), lambda job: job.update(steps=[]),
     lambda job: next(step for step in job["steps"] if step["conclusion"] == "failure").update(completed_at=None),
-], ids=["no-steps", "empty-steps", "no-end"])
-def test_large_log_without_step_times_stays_opaque_and_never_groups(change):
+    lambda job: job["steps"][-1].update(conclusion="cancelled"),
+    lambda job: job["steps"][-1].update(conclusion=None),
+], ids=["no-steps", "empty-steps", "no-end", "cancelled-step", "unfinished-step"])
+def test_large_log_with_unclear_steps_stays_opaque_and_never_groups(change):
     edits = [_swap("Report Summary", "No findings")]
     runs = [_image_check_run(1234, 10, edits), _image_check_run(1235, 11, edits)]
     for run in runs:

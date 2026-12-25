@@ -51,13 +51,13 @@ n-th of these steps the output from the n-th header up to the next one. The
 diagnosis counts as incomplete if the numbers of steps and headers differ, if a
 header is outside its step's time, if the start and end markers of composite
 actions do not pair up by ID, or if the failed step's output has no exit line or
-contains a line without a time from the step. If the failed step is a composite
-action, only the part with the last exit line may have failed the step. Notebook
-reports validate their own step headers instead.
+contains a line without a time from the step. In a composite action, all
+parts around the last exit line must have failed the step, and no other part.
+Notebook reports validate their own step headers instead.
 
 A job whose recorded steps include no failed one also stays specific to the run,
-because a failure in its log can be one that the job tolerated. So does a log
-over 1 MiB without step times.
+because a failure in its log can be one that the job tolerated. So does a job
+with a cancelled or unfinished step, or a log over 1 MiB without step times.
 
 A pytest report identifies a failure only if its summary lists as many failures
 as its last line counts. After a pytest or Trivy report, the step's exit line
@@ -65,7 +65,8 @@ must follow with an exit code of that tool. Pytest reports with different exit
 codes are different failures. Only the image test's container log and Trivy's
 version notice can come in between, and they are not compared. After any other
 output, the step can have failed for another reason, so the diagnosis counts as
-incomplete.
+incomplete. The same applies if the step has another `##[error]` line outside the
+pytest report. For Trivy, such lines are compared.
 
 A CVMFS mount failure is the one exception to the SHA rule. When the client
 consistently reports one failure on the mirror's side of the manifest download,
