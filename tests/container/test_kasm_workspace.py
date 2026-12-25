@@ -55,3 +55,9 @@ def test_jupyter_only_listens_on_loopback():
     output = subprocess.check_output(["ss", "-ltnH"], text=True)
     listeners = [line.split()[3] for line in output.splitlines() if ":8888" in line]
     assert listeners == ["127.0.0.1:8888"]
+
+
+def test_jupyter_log_is_private_because_it_holds_the_access_token():
+    log = Path.home() / ".jupyter/kasm-jupyter.log"
+    assert "token=" in log.read_text()
+    assert log.stat().st_mode & 0o077 == 0
