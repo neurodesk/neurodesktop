@@ -30,9 +30,9 @@ checksum before installing. Scan and SBOM actions reuse that binary rather
 than downloading it through `get.trivy.dev`.
 
 The shared [Trivy policy](../../.trivyignore.yaml) records individual scan
-exceptions. The first three kernel CVE exceptions cover `linux-libc-dev`
-7.0.0-43.43 and 7.0.0-44.44; subsequent unfixed kernel-header findings cover
-only 7.0.0-44.44. All current kernel-header exceptions expire on 2027-01-19.
+exceptions. Each kernel CVE exception covers only the `linux-libc-dev` versions
+that a scan reported, currently from 7.0.0-43.43 to 7.0.0-56.56. All current
+kernel-header exceptions expire on 2027-01-19.
 An exception must name the exact affected packages as package URLs, carry an
 `expired_at` date at most 90 days ahead, and state why the finding is not
 exploitable in this image.
