@@ -1,5 +1,6 @@
 """Exercise agent task boundaries and publication against real Git repositories."""
 
+import base64
 from datetime import datetime, UTC
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -809,14 +810,35 @@ def credential_push(worker, monkeypatch):
     return state
 
 
-@pytest.mark.parametrize("secret", ["AGENTIC_PUSH_TOKEN", "AGENTIC_CI_TOKEN", "GH_TOKEN"])
+@pytest.fixture
+def propose_workflow_change(worker, proposal):
+    def propose():
+        task, output, repo, _ = proposal
+        path = repo / ".github" / "workflows" / "example.yml"
+        path.parent.mkdir(parents=True)
+        path.write_text("name: Example\non: workflow_dispatch\njobs: {}\n")
+        worker.git("add", "--all", cwd=repo)
+        patch = worker.check_patch(repo)
+        (output / "change.patch").write_bytes(patch)
+        proof = {"passed": True, "patch_sha256": hashlib.sha256(patch).hexdigest()}
+        (output / "validation.txt").write_text(json.dumps(proof) + "\n12 passed\n")
+        worker.git("reset", "--hard", task["base_sha"], cwd=repo)
+    return propose
+
+
+@pytest.mark.parametrize(("push", "secret"), [
+    ("patch", "AGENTIC_PUSH_TOKEN"),
+    ("patch", "GH_TOKEN"),
+    ("workflow base", "GH_TOKEN"),
+    ("CI commit", "AGENTIC_CI_TOKEN"),
+])
 @pytest.mark.parametrize(("status", "reason"), [
     (401, "probably invalid, expired, or revoked"),
     (403, "probably lacks write access"),
     (500, "unrecognized reason"),
 ])
 def test_refused_push_names_the_secret_without_exposing_git_output(
-    worker, proposal, publisher_api, monkeypatch, capsys, status, reason, secret,
+    worker, proposal, publisher_api, propose_workflow_change, monkeypatch, capfd, status, reason, push, secret,
 ):
     class Refuse(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -831,17 +853,30 @@ def test_refused_push_names_the_secret_without_exposing_git_output(
             pass
 
     task, output, repo, _ = proposal
-    if secret == "AGENTIC_CI_TOKEN":
+    if push == "CI commit":
         worker.git("push", "origin", f"HEAD:refs/heads/{task['branch']}", cwd=repo)
+    if push == "workflow base":
+        propose_workflow_change()
     monkeypatch.delenv("GIT_ASKPASS", raising=False)
     monkeypatch.delenv("SSH_ASKPASS", raising=False)
-    monkeypatch.setenv(secret, "private-test-token")
+    for name in ("AGENTIC_PUSH_TOKEN", "AGENTIC_CI_TOKEN", "GH_TOKEN"):
+        monkeypatch.setenv(name, f"private-{name}")
+    if (push, secret) == ("patch", "GH_TOKEN"):
+        monkeypatch.delenv("AGENTIC_PUSH_TOKEN")
+    original, headers = worker.command, []
+
+    def command(args, **kwargs):
+        if "push" in args:
+            headers.append(kwargs["env"]["GIT_CONFIG_VALUE_1"])
+        return original(args, **kwargs)
+
+    monkeypatch.setattr(worker, "command", command)
     with HTTPServer(("127.0.0.1", 0), Refuse) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}/owner/repo"
         worker.git("config", "remote.origin.pushurl", url, cwd=repo)
         with pytest.raises(RuntimeError) as failure:
-            if secret == "AGENTIC_CI_TOKEN":
+            if push == "CI commit":
                 worker.trigger_ci(task, repo)
             else:
                 worker.publish(task, output, repo)
@@ -849,9 +884,13 @@ def test_refused_push_names_the_secret_without_exposing_git_output(
     message = str(failure.value)
     assert secret in message
     assert reason in message
+    # The remote sees no header here: Git scopes it to github.com.
+    sent = base64.b64encode(f"x-access-token:private-{secret}".encode()).decode()
+    assert headers == [f"AUTHORIZATION: basic {sent}"]
     # An uncaught error leaves its whole traceback in the public Actions log.
-    log = "".join([*traceback.format_exception(failure.value), *capsys.readouterr()])
+    log = "".join([*traceback.format_exception(failure.value), *capfd.readouterr()])
     assert "private" not in log
+    assert sent not in log
     assert url not in log
 
 
@@ -924,17 +963,11 @@ def test_comment_dedup_requires_bot_and_exact_first_line(worker, monkeypatch):
     assert calls[0][0] == "repos/owner/repo/issues/91/comments"
 
 
-def test_workflow_patch_seeds_base_and_retries_scoped_push(worker, proposal, publisher_api, credential_push, monkeypatch):
+def test_workflow_patch_seeds_base_and_retries_scoped_push(
+    worker, proposal, publisher_api, credential_push, propose_workflow_change, monkeypatch,
+):
     task, output, repo, remote = proposal
-    path = repo / ".github" / "workflows" / "example.yml"
-    path.parent.mkdir(parents=True)
-    path.write_text("name: Example\non: workflow_dispatch\njobs: {}\n")
-    worker.git("add", "--all", cwd=repo)
-    patch = worker.check_patch(repo)
-    (output / "change.patch").write_bytes(patch)
-    proof = {"passed": True, "patch_sha256": hashlib.sha256(patch).hexdigest()}
-    (output / "validation.txt").write_text(json.dumps(proof) + "\n12 passed\n")
-    worker.git("reset", "--hard", task["base_sha"], cwd=repo)
+    propose_workflow_change()
     monkeypatch.setenv("AGENTIC_PUSH_TOKEN", "private-test-token")
     monkeypatch.setenv("AGENTIC_CI_TOKEN", "private-test-token")
     credential_push["fail_once"] = True
