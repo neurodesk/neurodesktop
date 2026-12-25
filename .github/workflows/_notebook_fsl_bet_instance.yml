@@ -272,6 +272,7 @@ jobs:
         name: fsl-bet-${{ inputs.server_name }}
         path: fsl-evidence/
         if-no-files-found: ignore
+        retention-days: 7
 
     - name: Stop JupyterHub Server
       if: always()

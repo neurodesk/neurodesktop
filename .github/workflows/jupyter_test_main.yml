@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: jupyter-test-main
+  cancel-in-progress: false
+
 jobs:
   test-play-eu:
     name: test-jupyterhub (play-eu)
