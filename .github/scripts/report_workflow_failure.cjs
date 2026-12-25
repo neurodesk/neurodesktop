@@ -31,6 +31,12 @@ const BOT = "github-actions[bot]";
 const DISPATCH_RECEIPT = "<!-- neurodesktop-workflow-failure-dispatched:";
 // Image check logs reach 6.8 MB. The log is untrusted, so no part of the diagnosis may take quadratic time.
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
+// Without step times the whole log is diagnosed. A large log holds the output of too many steps for that.
+const MAX_UNTIMED_LOG_BYTES = 1024 * 1024;
+// The only output that can come between a report and the exit line. After any other output, the step can have failed
+// for another reason. validate_image_runtime.sh prints this group.
+const CONTAINER_LOG_GROUP = "##[group]Image test container log tail";
+const TRIVY_NOTICE_RE = /^(?:📣 Notices:|  - Version \S+ of Trivy is now available, current version is \S+|To suppress version checks, run Trivy scans with the --skip-version-check flag)?$/;
 const CVMFS_WORKFLOW = "Test cvmfs";
 const CVMFS_MOUNT_ERROR_RE = /^##\[error\]Cannot read a mounted CVMFS repository at \/cvmfs\/(\S+); inventory comparison was not run\.$/;
 const CVMFS_CLIENT_FAILURE_RE = /\bcvmfs2(?:\[\d+\])?: \((\S+)\) (failed to [\s\S]+)/i;
@@ -304,11 +310,13 @@ function pytestSections(lines) {
   const summary = lines.findIndex((line, index) => index > start && /^=+ short test summary info =+$/.test(line));
   const end = lines.findIndex((line, index) => index > summary && line.endsWith("=") && /^=+ .*\b(?:failed|errors?)\b/.test(line));
   if (start < 0 || summary < 0 || end < 0) return null;
-  // A complete report lists as many failures as it counts. A second report could hold a different failure.
+  // A complete report lists as many failures as it counts. Pytest exits with 1 or 2 after failures.
   const listed = lines.slice(summary, end).filter((line) => /^(?:FAILED|SUBFAILED|ERROR)\b/.test(line)).length;
   const counted = [...lines[end].matchAll(/ (\d+) (?:failed|errors?)\b/g)].reduce((sum, [, count]) => sum + Number(count), 0);
-  const second = lines.slice(end).some((line) => /^=+ (?:FAILURES|ERRORS|short test summary info) =+$/.test(line));
-  if (!counted || counted !== listed || second) return null;
+  const after = lines.slice(end + 1).filter((line) => line.trim());
+  const [exit = "", ...later] = after.slice(after[0] === CONTAINER_LOG_GROUP ? after.indexOf("##[endgroup]") + 1 : 0);
+  if (!counted || counted !== listed || !/^(?:##\[error\]Process completed with exit code [12]\.)?$/.test(exit) ||
+    later.some((line) => line.startsWith("##[end-action "))) return null;
   // test_slurm_multiuser.py gives its accounts a new random name in every run.
   return lines.slice(start, end).join("\n").trim().replace(/\bndenv[0-9a-f]{12}\b/g, "ndenv<random>");
 }
@@ -364,8 +372,10 @@ function meaningfulDiagnosis(text, run, stepName = null) {
     /^\s*##\[error\]\S+ is missing from https?:\/\//.test(line));
   const isObjectStorageStep = run?.name === "Test Objectstorage" || isObjectStorageFragment;
   if (text.includes("Report Summary")) {
-    if (isObjectStorageStep || exit < 0) return null;
+    // The workflows set Trivy to exit with 1 if it finds anything.
+    if (isObjectStorageStep || lines[exit] !== "##[error]Process completed with exit code 1.") return null;
     const sections = [];
+    let last = 0;
     for (let index = 0; index < exit; index++) {
       const total = lines[index].match(/^Total: (\d+) \(/);
       if (!total) continue;
@@ -386,8 +396,9 @@ function meaningfulDiagnosis(text, run, stepName = null) {
       const count = rows.filter((cells) => /^(?:CVE-\d{4}-\d+|GHSA-[\w-]+)$/.test(cells[1]) || (cells[0] && cells[4])).length;
       if (count !== Number(total[1])) return null;
       sections.push({target, total: Number(total[1]), rows});
+      last = index;
     }
-    if (!sections.length) return null;
+    if (!sections.length || !lines.slice(last + 1, exit).every((line) => TRIVY_NOTICE_RE.test(line))) return null;
     const errors = lines.filter((line) => line.startsWith("##[error]") && !line.includes("Process completed with exit code"));
     return {trivy: sections, errors};
   }
@@ -524,7 +535,7 @@ function jobDiagnosis(log, job, run) {
       // Notebook diagnosis finds and validates its own step headers.
       selected = run?.name === NOTEBOOK_WORKFLOW ? lines.filter((line) => isDuring(step, line)) : completeOutput(ownLines.get(step) || [], step);
       if (!selected) return null;
-    } else if (sections.length > 1) return null;
+    } else if (sections.length > 1 || Buffer.byteLength(log) > MAX_UNTIMED_LOG_BYTES) return null;
     const text = selected.map((line) => line.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s?/, "")).join("\n").trim();
     const diagnosis = meaningfulDiagnosis(text, run, step?.name || null);
     if (!diagnosis) return null;

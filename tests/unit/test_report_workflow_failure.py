@@ -652,7 +652,8 @@ def test_exit_code_of_a_wrapped_process_is_not_a_diagnosis(message, issues):
     assert len(run_reporter(runs=runs)["issues"]) == issues
 
 
-def test_pytest_report_with_failed_subtests_and_teardown_errors_groups_repeats():
+@pytest.mark.parametrize("tail,issues", [("", 1), ("\npublish: error {}\n", 2)])
+def test_pytest_report_with_failed_subtests_and_teardown_errors_groups_repeats(tail, issues):
     report = (
         "===== ERRORS =====\n_____ ERROR at teardown of test_both _____\nE   RuntimeError: teardown\n"
         "===== FAILURES =====\n_____ test_sub [i=1] _____\nE   assert 1 != 1\n"
@@ -663,8 +664,22 @@ def test_pytest_report_with_failed_subtests_and_teardown_errors_groups_repeats()
     )
     runs = [incident_run(), incident_run(1235, 11)]
     for run in runs:
-        run["logs"] = dict.fromkeys(run["logs"], report)
-    assert len(run_reporter(runs=runs)["issues"]) == 1
+        run["logs"] = dict.fromkeys(run["logs"], report + tail.format(run["id"]))
+    assert len(run_reporter(runs=runs)["issues"]) == issues
+
+
+@pytest.mark.parametrize("line,code,issues", [
+    ("  - Version {} of Trivy is now available, current version is 0.70.0", 1, 1),
+    ("  - Version {} of Trivy is now available, current version is 0.70.0", 126, 2),
+    ("publish: error {}", 1, 2),
+])
+def test_only_a_version_notice_and_exit_code_1_can_follow_a_trivy_report(line, code, issues):
+    diagnosis = repo_path("tests/fixtures/workflow-failures/trivy-arm64.log").read_text()
+    runs = [incident_run(), incident_run(1235, 11)]
+    for run in runs:
+        notice = f"\n📣 Notices:\n{line.format(run['id'])}\n##[error]Process completed with exit code {code}."
+        run["logs"] = dict.fromkeys(run["logs"], diagnosis.replace(EXIT, notice))
+    assert len(run_reporter(runs=runs)["issues"]) == issues
 
 
 @pytest.mark.parametrize("same_error", [True, False])
@@ -747,10 +762,21 @@ def _image_check_run(number, hour, edits=()):
     return run
 
 
-def test_large_image_check_log_groups_repeats_of_the_failed_step():
-    first = _image_check_run(1234, 10)
+def _before_exit(*lines):
+    return _swap(_stamped(BUSY, EXIT), _stamped(BUSY, *lines, EXIT))
+
+
+CONTAINER_LOG = "##[group]Image test container log tail"
+
+
+@pytest.mark.parametrize("first,later", [
+    ([], []),
+    ([_before_exit(CONTAINER_LOG, "Server start", "##[endgroup]")], [_before_exit(CONTAINER_LOG, "Slow start", "##[endgroup]")]),
+], ids=["report", "container-log"])
+def test_large_image_check_log_groups_repeats_of_the_failed_step(first, later):
+    first = _image_check_run(1234, 10, first)
     assert len(first["logs"]["12340"]) > 1024 * 1024
-    output = run_reporter(runs=[first, _image_check_run(1235, 11, [_swap("ndenv8608ab958d17", "ndenv0123456789ab")])])
+    output = run_reporter(runs=[first, _image_check_run(1235, 11, [_swap("ndenv8608ab958d17", "ndenv0123456789ab"), *later])])
     assert len(output["issues"]) == 1
     assert "opaque:" not in output["issues"][0]["body"]
 
@@ -801,6 +827,13 @@ UNCLEAR_LOGS = {
     "end-with-earlier-line": [_swap(f"{EXIT}\n", f"{EXIT}\n" + _stamped("10:00:05.1000000", "Unpacking"))],
     "second-report": [_insert(SLURM_HEADER, *_pytest_failure("alpha"))],
     "captured-report": [_insert("=================== FAILURES ===================", *_pytest_failure("alpha")[3:])],
+    # The step ignores the failed tests and then fails for another reason.
+    "failure-after-report": [_before_exit("publish: No space left on device")],
+    "silent-failure-after-report": [_swap(EXIT, "##[error]Process completed with exit code 126.")],
+    "failure-after-report-in-composite": [
+        _insert(SLURM_HEADER, "##[start-action display=Test;id=x]"),
+        _swap(f"{EXIT}\n", f"{EXIT}\n" + _stamped(BUSY, "##[end-action id=x;outcome=failure;conclusion=success]", "publish: No space left", EXIT))],
+    "unclosed-container-log": [_before_exit(CONTAINER_LOG, "publish: No space left on device")],
     "unlisted-failure": [_swap(_stamped(BUSY, "FAILED test_slurm_multiuser.py::test_login_environments"), "")],
     "uncounted-failure": [_swap("= 1 failed in", "= failed in"), _swap("FAILED test_slurm", "test_slurm")],
     "extra-header": [_insert(SLURM_HEADER, *_pytest_failure("alpha"), EXIT, "##[group]Run diagnostics")],
@@ -833,9 +866,25 @@ def test_oversized_or_unclear_image_check_log_stays_opaque_and_never_groups(edit
     assert all("opaque:" in issue["body"] for issue in output["issues"])
 
 
+@pytest.mark.parametrize("change", [
+    lambda job: job.pop("steps"), lambda job: job.update(steps=[]),
+    lambda job: next(step for step in job["steps"] if step["conclusion"] == "failure").update(completed_at=None),
+], ids=["no-steps", "empty-steps", "no-end"])
+def test_large_log_without_step_times_stays_opaque_and_never_groups(change):
+    edits = [_swap("Report Summary", "No findings")]
+    runs = [_image_check_run(1234, 10, edits), _image_check_run(1235, 11, edits)]
+    for run in runs:
+        change(run["jobs"][0])
+    output = run_reporter(runs=runs)
+    assert len(output["issues"]) == 2
+    assert all("opaque:" in issue["body"] for issue in output["issues"])
+
+
 def test_tolerated_failure_of_a_job_without_a_failed_step_stays_opaque():
-    no_scan_report = [_swap("Report Summary", "No findings")]
-    runs = [_image_check_run(1234, 10, no_scan_report), _image_check_run(1235, 11, no_scan_report)]
+    # A small log without a scan report, so that only the missing failed step keeps it opaque.
+    edits = [_swap("Report Summary", "No findings"),
+             _swap(_stamped("10:00:05.1000000", "#33 84.57 Unpacking a package of the image build"), "")]
+    runs = [_image_check_run(1234, 10, edits), _image_check_run(1235, 11, edits)]
     for run in runs:
         for step in run["jobs"][0]["steps"]:
             step["conclusion"] = step["conclusion"].replace("failure", "success")
@@ -1336,7 +1385,7 @@ def test_grouped_cvmfs_outage_recovers_only_past_every_failed_revision(relations
     ("Unit tests", "=" * 512 * 1024),
     ("Unit tests", "= FAILURES =\n= short test summary info =\n= " + "failed " * 100_000 + "x"),
     ("Unit tests", "ERROR: " + "process " * 100_000 + "x"),
-    ("Test cvmfs", _cvmfs_log("failed to " + "cvmfs2: (a) failed to " * 50_000 + "\rx")),
+    ("Test cvmfs", _cvmfs_log("failed to " + "cvmfs2: (a) failed to " * 40_000 + "\rx")),
     ("Test Objectstorage", "##[group]Run /bin/bash .github/workflows/test_objectstorage.sh\n"
      f"shell: /{'a' * 512 * 1024}\rx\n##[error]Process completed with exit code 2."),
     ("JupyterHub Notebook Testing (All instances)",
@@ -1346,7 +1395,7 @@ def test_hostile_log_is_diagnosed_in_bounded_time(workflow, log):
     run = incident_run(name=workflow)
     run["logs"] = dict.fromkeys(run["logs"], log)
     for job in run["jobs"]:
-        job["steps"] = []  # The reporter then diagnoses the whole log.
+        job["steps"] = []  # The reporter then diagnoses the whole log, up to 1 MiB.
     result = subprocess.run(
         ["node", "-e", HARNESS, str(SCRIPT)],
         input=json.dumps({"runs": [run]}), text=True, capture_output=True, check=True, timeout=30,
