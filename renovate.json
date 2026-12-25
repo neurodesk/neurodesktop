@@ -739,6 +739,18 @@
       "matchStringsStrategy": "recursive"
     },
     {
+      "description": "KasmVNC release and the sha256 of its Ubuntu 26.04 amd64 package, recomputed from the same-named .deb in the new release.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^config/kasm/Dockerfile$/"
+      ],
+      "matchStrings": [
+        "ARG KASMVNC_VERSION=\"(?<currentValue>[^\"]+)\"\\nARG KASMVNC_AMD64_SHA256=\"(?<currentDigest>[0-9a-f]{64})\""
+      ],
+      "depNameTemplate": "kasmtech/KasmVNC",
+      "datasourceTemplate": "github-release-attachments"
+    },
+    {
       "description": "VirtualGL version reported by the installed image.",
       "customType": "regex",
       "managerFilePatterns": [

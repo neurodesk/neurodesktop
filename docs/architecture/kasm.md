@@ -3,14 +3,14 @@ title: Kasm image
 description: Build and run the Neurodesktop image variant for Kasm Workspaces
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-09-21"
+last-reviewed: "2026-12-25"
 ---
 
 # Kasm image
 
 Part of [Architecture](../architecture.md). The separate
-[Kasm Dockerfile](../../config/kasm/Dockerfile) layers Kasm's Ubuntu Noble
-runtime onto an existing Ubuntu 24.04 Neurodesktop image. It targets Kasm
+[Kasm Dockerfile](../../config/kasm/Dockerfile) layers Kasm's startup services
+and VNC server onto an existing Ubuntu 26.04 Neurodesktop image. It targets Kasm
 Workspaces 1.19.0. The root Dockerfile remains the Jupyter-first image.
 
 For release automation, store metadata, and the official catalog proposal, see
@@ -26,9 +26,11 @@ docker build -f config/kasm/Dockerfile \
 	-t neurodesktop:kasm-1.19.0 .
 ```
 
-The Kasm donor image is pinned by digest. The build repackages its installed
-KasmVNC package, installs that package with its dependencies, and copies its
-startup and supporting services. It retains Neurodesktop's LXDE desktop,
+Kasm publishes no Ubuntu 26.04 image for 1.19.0. The build copies the startup and
+supporting services from Kasm's 1.19.0 Ubuntu 24.04 image, pinned by digest, and
+installs Kasm's own Ubuntu 26.04 KasmVNC package, pinned by version and checksum.
+A unit test fails when the root image moves to an Ubuntu version that this
+Dockerfile does not expect. The build retains Neurodesktop's LXDE desktop,
 Conda environment, Apptainer, and scientific software configuration.
 
 ## Run and verify locally

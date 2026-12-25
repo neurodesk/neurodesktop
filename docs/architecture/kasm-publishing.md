@@ -3,7 +3,7 @@ title: Publishing the Kasm workspace
 description: Release artifacts, verification gates, and the official catalog proposal.
 parent: kasm.md
 status: current
-last-reviewed: 2026-09-21
+last-reviewed: 2026-12-25
 ---
 
 # Publishing the Kasm workspace
@@ -21,7 +21,7 @@ The screenshot shows the development image running ITK-SNAP with the FSL MNI152 
 
 ## Prepare a candidate
 
-Use a publicly pullable Neurodesktop Ubuntu 24.04 digest, not a local image ID. The public `amd64` manifest resolved on 2026-09-19 to the digest below. This base has not yet passed the derivative's release workflow.
+Use a publicly pullable Neurodesktop Ubuntu 26.04 digest, not a local image ID. The public `amd64` manifest resolved on 2026-09-19 to the digest below. This base has not yet passed the derivative's release workflow.
 
 ```bash
 python3 scripts/prepare_kasm_submission.py \

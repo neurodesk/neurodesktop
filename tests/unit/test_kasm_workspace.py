@@ -1,6 +1,7 @@
 """Checkout tests for the Kasm image's local Jupyter launcher."""
 
 import os
+import re
 import stat
 import subprocess
 from urllib.parse import parse_qs, urlparse
@@ -130,3 +131,13 @@ def test_custom_startup_hides_the_new_log_from_readers_of_an_earlier_one(tmp_pat
         assert earlier_reader.read() == "earlier session\n"
     assert stat.S_IMODE(log.stat().st_mode) == 0o600
     assert [path.name for path in log.parent.iterdir()] == [log.name]
+
+
+def test_kasm_image_targets_the_root_image_ubuntu_release():
+    """The root image's Ubuntu release and the Kasm build must change together."""
+    root = repo_path("Dockerfile").read_text()
+    kasm = repo_path("config/kasm/Dockerfile").read_text()
+    ubuntu = re.search(r"^ARG CVMFS_VERSION=\S+\+ubuntu([\d.]+)$", root, re.M).group(1)
+    expected = re.search(r'test "\$VERSION_CODENAME" = (\w+)', kasm).group(1)
+    package = re.search(r"/kasmvncserver_ubuntu_([a-z]+)_", kasm).group(1)
+    assert {"26.04": "resolute"}[ubuntu] == expected == package

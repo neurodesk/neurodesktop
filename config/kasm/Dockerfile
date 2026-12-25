@@ -3,17 +3,23 @@ ARG NEURODESKTOP_IMAGE=ghcr.io/neurodesk/neurodesktop:amd64
 ARG KASM_IMAGE=kasmweb/core-ubuntu-noble:1.19.0@sha256:d1d9eccccbbd1995b4eda7ec891e14112860098d85d8c47d78b359db798fcd2c
 FROM ${KASM_IMAGE} AS kasm
 USER root
-RUN /usr/bin/apt-get update && /usr/bin/apt-get install -y --no-install-recommends dpkg-repack \
-    && mkdir /kasm-packages && cd /kasm-packages && dpkg-repack kasmvncserver \
+RUN mkdir /kasm-packages \
     && cp -L /usr/bin/kasm-profile-sync /kasm-packages/kasm-profile-sync \
     && cp -L /usr/bin/kasm-profile-sync-2 /kasm-packages/kasm-profile-sync-2
+# Kasm 1.19.0 has no Ubuntu 26.04 image. Its startup files work on 26.04, but the
+# VNC server links against Ubuntu libraries, so install Kasm's 26.04 package.
+ARG KASMVNC_VERSION="v1.5.2"
+ARG KASMVNC_AMD64_SHA256="caaae8b563570cabed436914187b961f7b563f9e4473e3bb3b09d99e0fd3348d"
+ADD --checksum=sha256:${KASMVNC_AMD64_SHA256} \
+    https://github.com/kasmtech/KasmVNC/releases/download/${KASMVNC_VERSION}/kasmvncserver_ubuntu_resolute_${KASMVNC_VERSION#v}_amd64.deb \
+    /kasm-packages/kasmvncserver.deb
 
 FROM ${NEURODESKTOP_IMAGE}
 ARG NEURODESKTOP_IMAGE
 USER root
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN --mount=from=kasm,source=/kasm-packages,target=/tmp/kasm-packages,ro \
-    . /etc/os-release && test "$VERSION_CODENAME" = noble \
+    . /etc/os-release && test "$VERSION_CODENAME" = resolute \
     && test "$(id -u jovyan)" = 1000 \
     && /usr/bin/apt-get update \
     && /usr/bin/apt-get install -y --no-install-recommends /tmp/kasm-packages/*.deb \
