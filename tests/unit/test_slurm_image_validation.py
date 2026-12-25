@@ -38,6 +38,10 @@ elif "sbatch" in command:
     stage = "held-job" if "--hold" in command else "job"
     submitted = sum("sbatch" in " ".join(call) for call in calls)
     output = 1 if failure == "reused-id" else submitted
+elif "[ ! -e assoc_usage ]" in command:
+    stage = "early-state"
+elif "[ -e assoc_usage ]" in command:
+    stage = "complete-state"
 elif "squeue" in args:
     stage = "queue"
     output = "" if failure == "lost-queue" else "PENDING"
@@ -85,8 +89,8 @@ def test_slurm_image_validation_restarts_before_the_suites_and_cleans_up(validat
                    "-e", "NEURODESKTOP_SLURM_ENABLE=1", "-e", "NEURODESKTOP_SLURM_MODE=local",
                    "--entrypoint", "/bin/bash", "candidate:slurm", "-c", "sleep infinity"]
     assert stages == [
-        "run", "setup", "job",
-        "kill", "start", "restarted-setup", "accounting 1", "job", "held-job",
+        "run", "setup", "job", "early-state",
+        "kill", "start", "restarted-setup", "accounting 1", "job", "held-job", "complete-state",
         "stop", "start", "restarted-setup", "accounting 1 2", "queue", "job",
         "tests", "tests", "cleanup",
     ]
@@ -101,6 +105,8 @@ def test_slurm_image_validation_restarts_before_the_suites_and_cleans_up(validat
     ("run", 37, "run"),
     ("setup", 37, "setup"),
     ("job", 37, "job"),
+    ("early-state", 1, "early-state"),
+    ("complete-state", 1, "complete-state"),
     ("restarted-setup", 37, "restarted-setup"),
     ("accounting", 37, "accounting 1"),
     ("reused-id", 1, "job"),

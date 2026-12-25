@@ -27,7 +27,7 @@ docker exec "$slurm_container" /opt/neurodesktop/setup_and_start_slurm.sh
 # Print the ID of a finished job once accounting has recorded it.
 record_job() {
     docker exec --user jovyan "$slurm_container" bash -c '
-        job=$(sbatch --parsable --wait --output=/dev/null --wrap=true) || exit 1
+        job=$(timeout 120 sbatch --parsable --wait --output=/dev/null --wrap=true) || exit 1
         for _ in {1..30}; do
             if [ "$(sacct -n -X -P -j "$job" -o State)" = COMPLETED ]; then
                 echo "$job"
@@ -60,12 +60,23 @@ restart_and_check_accounting() {
         done' check-accounting "$@"
 }
 
+# Each restart must start from the state it is meant to test. Run the given test
+# in the controller's state directory and stop with the message if it fails.
+require_state() {
+    if ! docker exec --workdir /var/spool/slurmctld "$slurm_container" bash -c "$1"; then
+        echo "$2" >&2
+        exit 1
+    fi
+}
+
 # The first stop is forced, and comes before the first five-minute checkpoint of
 # slurmctld: the MariaDB socket is stale and the controller state incomplete.
 # slurmctld saves its queue up to five seconds late, so wait for the first save.
 first_job=$(record_job)
 docker exec "$slurm_container" timeout 30 bash -c \
     'until [ -e /var/spool/slurmctld/job_state ]; do sleep 0.5; done'
+require_state '[ -S /run/mysqld/mysqld.sock ] && [ -e clustername ] && [ ! -e assoc_usage ]' \
+    'Slurm already saved its complete state, so an early stop cannot be tested.'
 restart_and_check_accounting kill "$first_job"
 second_job=$(record_job)
 if [ "$second_job" -le "$first_job" ]; then
@@ -80,6 +91,8 @@ held_job=$(docker exec --user jovyan "$slurm_container" \
 docker exec "$slurm_container" pkill -x slurmctld
 docker exec "$slurm_container" timeout 30 bash -c \
     'while pgrep -x slurmctld >/dev/null; do sleep 0.5; done'
+require_state '[ -e clustername ] && [ -e assoc_usage ] && [ -e job_state ]' \
+    'slurmctld did not save its complete state on a clean exit.'
 restart_and_check_accounting stop "$first_job" "$second_job"
 held_state=$(docker exec "$slurm_container" squeue -h -j "$held_job" -o %T)
 if [ "$held_state" != PENDING ]; then
