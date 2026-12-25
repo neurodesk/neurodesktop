@@ -387,11 +387,35 @@ initialize_mysql_data_dir() {
     "${init_cmd[@]}" --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1
 }
 
-start_mariadb() {
-    local _i mariadb_log mariadb_pid
+# Ask the server itself. An unclean stop leaves the socket file behind, and a
+# running process may still be recovering its data.
+wait_for_mariadb() {
+    local mariadb_pid="$1" mariadb_log="$2" deadline=$((SECONDS + 15))
 
-    if pgrep -x mariadbd >/dev/null 2>&1 || pgrep -x mysqld >/dev/null 2>&1; then
-        return 0
+    while [ "${SECONDS}" -lt "${deadline}" ]; do
+        # The client catches SIGTERM and keeps waiting for a server that never answers.
+        if timeout -s KILL 5 mariadb-admin --no-defaults --socket=/run/mysqld/mysqld.sock --user=root ping >/dev/null 2>&1; then
+            return 0
+        fi
+        if ! kill -0 "${mariadb_pid}" >/dev/null 2>&1; then
+            echo "[WARN] MariaDB exited before accepting connections. Recent log output:"
+            tail -n 20 "${mariadb_log}" 2>/dev/null || true
+            return 1
+        fi
+        sleep 0.5
+    done
+    echo "[WARN] MariaDB did not accept connections within 15 seconds."
+    tail -n 20 "${mariadb_log}" 2>/dev/null || true
+    return 1
+}
+
+start_mariadb() {
+    local mariadb_log="/var/log/slurm/mariadbd.log" mariadb_pid
+    local init_marker="/var/lib/mysql/.neurodesktop-initializing" contents
+
+    if mariadb_pid="$(pgrep -o -x mariadbd || pgrep -o -x mysqld)"; then
+        wait_for_mariadb "${mariadb_pid}" "${mariadb_log}"
+        return
     fi
 
     if ! ensure_mysql_user; then
@@ -404,16 +428,32 @@ start_mariadb() {
         return 1
     fi
 
-    # Initialise data directory if empty
+    # The marker is set only on an empty directory and removed once that is
+    # initialized, before MariaDB first starts. A directory that still has it
+    # holds nothing but an interrupted attempt. No other directory is cleared.
+    if [ -e "${init_marker}" ]; then
+        echo "[INFO] Repeating an interrupted MariaDB data directory initialization."
+        find /var/lib/mysql -mindepth 1 ! -path "${init_marker}" -delete || return 1
+    elif [ ! -d /var/lib/mysql/mysql ]; then
+        # A listing that fails prints nothing either, so it must not pass as empty.
+        if ! contents="$(ls -A /var/lib/mysql)"; then
+            echo "[WARN] Could not read the MariaDB data directory."
+            return 1
+        fi
+        if [ -z "${contents}" ]; then
+            touch "${init_marker}" || return 1
+        fi
+    fi
+
     if [ ! -d /var/lib/mysql/mysql ]; then
         if ! initialize_mysql_data_dir; then
             echo "[WARN] MariaDB data directory initialization failed."
             return 1
         fi
+        rm -f "${init_marker}" || return 1
     fi
 
     # Socket-only (no TCP) — no port exposure
-    mariadb_log="/var/log/slurm/mariadbd.log"
     : > "${mariadb_log}" || true
     chown mysql:mysql "${mariadb_log}" >/dev/null 2>&1 || true
 
@@ -422,30 +462,10 @@ start_mariadb() {
         --skip-networking \
         --pid-file=/run/mysqld/mysqld.pid \
         >"${mariadb_log}" 2>&1 &
-    mariadb_pid=$!
-
-    # Wait for socket (up to 15 seconds)
-    for _i in $(seq 1 30); do
-        if [ -S /run/mysqld/mysqld.sock ]; then
-            return 0
-        fi
-        if ! kill -0 "${mariadb_pid}" >/dev/null 2>&1; then
-            echo "[WARN] MariaDB exited before creating its socket. Recent log output:"
-            tail -n 20 "${mariadb_log}" 2>/dev/null || true
-            return 1
-        fi
-        sleep 0.5
-    done
-    echo "[WARN] MariaDB socket did not appear within 15 seconds."
-    tail -n 20 "${mariadb_log}" 2>/dev/null || true
-    return 1
+    wait_for_mariadb "$!" "${mariadb_log}"
 }
 
 setup_slurm_database() {
-    if ! [ -S /run/mysqld/mysqld.sock ]; then
-        return 1
-    fi
-
     mysql --socket=/run/mysqld/mysqld.sock -u root <<'EOSQL'
 CREATE DATABASE IF NOT EXISTS slurm_acct_db;
 CREATE USER IF NOT EXISTS 'slurm'@'localhost' IDENTIFIED VIA unix_socket;
@@ -876,8 +896,49 @@ node_has_bad_state() {
     [[ -z "${state}" || "${state}" == *UNKNOWN* || "${state}" == *NOT_RESPONDING* || "${state}" == *DRAIN* || "${state}" == *DOWN* || "${state}" == *FAIL* ]]
 }
 
+# Make the state that a stopped slurmctld left behind usable again. slurmctld
+# replaces a state file "X" like this: write "X.new", link "X" to "X.old", remove
+# "X", link "X.new" to "X", remove "X.new". A stop can come after any of these steps.
+SLURMCTLD_RECOVERY_ARGS=()
+prepare_slurmctld_state() {
+    local state_dir=/var/spool/slurmctld name state_file
+
+    # Stopped while it first wrote its cluster ID, which slurmdbd supplies again.
+    if [ ! -s "${state_dir}/clustername" ]; then
+        rm -f "${state_dir}/clustername"
+    fi
+
+    # Stopped before the last step. The next save would empty "X" with "X.new".
+    for state_file in "${state_dir}"/*.new; do
+        if [ "${state_file}" -ef "${state_file%.new}" ]; then
+            rm -f "${state_file}"
+        fi
+    done
+
+    for name in assoc_usage fed_mgr_state job_state node_state resv_state trigger_state; do
+        state_file="${state_dir}/${name}"
+        if [ -s "${state_file}" ]; then
+            continue
+        elif [ -s "${state_file}.old" ]; then
+            # slurmctld never reads this copy. Without its queue it refuses to
+            # start, or deletes the files of the jobs that it no longer knows.
+            echo "[INFO] Restoring ${state_file} from its .old copy after an interrupted save."
+            ln -f "${state_file}.old" "${state_file}" || return 1
+        elif [ -e "${state_file}" ] || [ -e "${state_file}.old" ]; then
+            echo "[ERROR] ${state_file} is empty or missing and has no usable copy. Not starting slurmctld without it."
+            return 1
+        elif [ "${USE_SLURMDBD}" -eq 1 ] && [ -e "${state_dir}/clustername" ]; then
+            # Never saved. slurmctld registers with slurmdbd at once, but saves some
+            # of these files only after five minutes or on a clean exit, which
+            # stopping the container does not give it. Once registered it refuses
+            # to start without them, unless told to ignore that (-i).
+            SLURMCTLD_RECOVERY_ARGS=(-i)
+        fi
+    done
+}
+
 start_slurmctld() {
-    if /usr/sbin/slurmctld -f "${SLURM_CONF_PATH}" -L /var/log/slurm/slurmctld.log; then
+    if /usr/sbin/slurmctld "${SLURMCTLD_RECOVERY_ARGS[@]}" -f "${SLURM_CONF_PATH}" -L /var/log/slurm/slurmctld.log; then
         return 0
     fi
     echo "[ERROR] Failed to start slurmctld. Recent log output:"
@@ -952,6 +1013,7 @@ fi
 if pgrep -x slurmctld >/dev/null 2>&1; then
     scontrol reconfigure >/dev/null 2>&1 || true
 else
+    prepare_slurmctld_state
     start_slurmctld
 fi
 

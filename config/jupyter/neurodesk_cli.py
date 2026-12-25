@@ -89,6 +89,15 @@ class Result:
     detail: str
 
 
+@dataclass(frozen=True)
+class HealthCheck:
+    """One named health check and its user-facing description."""
+
+    name: str
+    summary: str
+    handler: Callable[[], Result]
+
+
 def run(argv: Sequence[str], timeout: float) -> subprocess.CompletedProcess[str] | None:
     """Run argv; return None, without waiting for it to exit, after timeout."""
     try:
@@ -204,38 +213,54 @@ def check_t3() -> Result:
     return Result("PASS", "T3 Code and Tailscale are configured")
 
 
-CHECKS: dict[str, Callable[[], Result]] = {
-    "cvmfs": check_cvmfs,
-    "gpu": check_gpu,
-    "slurm": check_slurm,
-    "t3": check_t3,
-}
+CHECKS = (
+    HealthCheck(
+        "cvmfs",
+        "the Neurodesk CVMFS repository is mounted and lists modules",
+        check_cvmfs,
+    ),
+    HealthCheck(
+        "gpu",
+        "an NVIDIA GPU is visible; in a desktop terminal, it renders OpenGL",
+        check_gpu,
+    ),
+    HealthCheck("slurm", "the Slurm controller answers and lists partitions", check_slurm),
+    HealthCheck(
+        "t3", "T3 Code remote access through Tailscale is configured", check_t3
+    ),
+)
 
-CHECK_HELP = f"""usage: neurodesk check [{' | '.join(CHECKS)}] ...
+
+def check_help() -> str:
+    """Render help from the same registry used to dispatch health checks."""
+    choices = " | ".join(check.name for check in CHECKS)
+    width = max(len(check.name) for check in CHECKS) + 2
+    descriptions = "\n".join(
+        f"  {check.name:<{width}}{check.summary}" for check in CHECKS
+    )
+    return f"""usage: neurodesk check [{choices}] ...
 
 Run read-only health checks; with no names, run all of them.
 Each check prints PASS, FAIL or SKIP. The exit status is 1 when a check fails.
 
-  cvmfs  the Neurodesk CVMFS repository is mounted and lists modules
-  gpu    an NVIDIA GPU is visible; in a desktop terminal, it renders OpenGL
-  slurm  the Slurm controller answers and lists partitions
-  t3     T3 Code remote access through Tailscale is configured
+{descriptions}
 """
 
 
 def command_check(args: Sequence[str], _execv: Exec = os.execv) -> int:
     if any(arg in {"-h", "--help"} for arg in args):
-        print(CHECK_HELP, end="")
+        print(check_help(), end="")
         return 0
-    unknown_names = [name for name in args if name not in CHECKS]
+    checks = {check.name: check for check in CHECKS}
+    unknown_names = [name for name in args if name not in checks]
     if unknown_names:
         print(f"neurodesk check: unknown check '{unknown_names[0]}'. "
-              f"Choose from: {', '.join(CHECKS)}.", file=sys.stderr)
+              f"Choose from: {', '.join(checks)}.", file=sys.stderr)
         return 2
-    names = list(dict.fromkeys(args)) or list(CHECKS)
+    names = list(dict.fromkeys(args)) or list(checks)
     failed = False
     for name in names:
-        result = CHECKS[name]()
+        result = checks[name].handler()
         failed |= result.status == "FAIL"
         print(f"[{result.status}] {name:<6} {result.detail}", flush=True)
     return 1 if failed else 0

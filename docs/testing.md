@@ -730,6 +730,7 @@ non-obvious tiers protect.
 | Notebook Intelligence / MyST and standalone RISE | `pytest tests/unit/test_nbi_settings_patch.py tests/unit/test_nbi_refresh_policy.py tests/unit/test_myst_build_workaround.py tests/unit/test_jupyterlab_myst_patch.py tests/unit/test_jupyterlab_rise_patch.py` | `pytest /opt/tests/test_nbi_labextension_patch.py /opt/tests/test_rise_slides_image.py /opt/tests/test_myst_notebook_image.py` |
 | Launcher extension, workspace link routing | `pytest tests/unit/test_workspace_link_routing.py tests/unit/test_jupyterlab_url.py` | `pytest /opt/tests/test_workspace_link_routing_image.py` |
 | Slurm dashboard launcher and user identity | `pytest tests/unit/test_launcher_webapps.py tests/unit/test_slurm_user_identity.py tests/unit/test_jupyterlab_slurm_build.py` | `pytest /opt/tests/test_slurm.py /opt/tests/test_workspace_link_routing_image.py` |
+| Local Slurm after a container restart | `pytest tests/unit/test_slurm_restart.py tests/unit/test_slurm_image_validation.py` | `bash scripts/verify_slurm_image.sh IMAGE` |
 | Slurm private-worker source fetch and build | `pytest tests/unit/test_slurm_env_compat.py` (needs GNU `sha256sum`) | `bash scripts/verify_slurm_image.sh IMAGE` |
 | Subscription agent workflows and failure reporting | `pytest tests/unit/test_agentic_*.py tests/unit/test_report_workflow_failure.py` | Worker Docker sandbox probe |
 
@@ -1365,8 +1366,21 @@ smaller test nodes use their configured limits. Run it in a Docker container
 without `CAP_SYS_ADMIN` under the default seccomp policy to cover the denied
 PID-namespace path. Privileged image checks alone cannot exercise that denial.
 `bash scripts/verify_slurm_image.sh IMAGE` creates a disposable container with
-default Docker permissions, bootstraps local Slurm as root, runs the Slurm tests
-as the notebook user, then runs `test_slurm_multiuser.py` as root. That test creates
+default Docker permissions and bootstraps local Slurm as root. It then restarts the
+container twice, runs the Slurm tests as the notebook user, and runs
+`test_slurm_multiuser.py` as root.
+
+The first restart follows `docker kill` before the first `slurmctld` checkpoint, so
+the MariaDB socket is stale and the controller state is incomplete. The second
+follows a clean controller exit and `docker stop`, so the controller state is
+complete. After each one, accounting must be on, every earlier job must still be in
+`sacct`, and a new job must be recorded. A held job must survive the second restart.
+[Restarting the container](../config/slurm/README.md#restarting-the-container)
+describes the behavior. `tests/unit/test_slurm_restart.py` covers it with daemon
+stand-ins, including interrupted database creation, a database that cannot start,
+an interrupted queue save, and data that must never be cleared.
+
+The multi-user test creates
 two temporary users with distinct login profiles, checks all export modes and
 submitted-value precedence, verifies the compatibility library stays out of job
 processes, and repeats after a real worker reconfiguration. A failing login profile
@@ -1604,8 +1618,9 @@ pytest tests/unit/test_start_notebook.py tests/unit/test_startup_batching.py tes
 
 These tests cover workspace quarantine in a single Python invocation, default
 restoration and ownership repair, SSH permission inheritance, NBI boot setup
-without live refresh, custom Jupyter ports and base paths, and independent
-CVMFS and Slurm execution. The restoration tests exercise `.bashrc_append`
+without live refresh, custom Jupyter ports and base paths, independent
+CVMFS and Slurm execution, and the deferred worker's lock after a stop during
+startup and while another worker runs. The restoration tests exercise `.bashrc_append`
 against existing and dangling links, checking target contents and metadata
 without permitting sudo, touch, or tee calls. They also cover ordinary files,
 repeat runs, a symlinked `HOME`, and the permission fallback.
