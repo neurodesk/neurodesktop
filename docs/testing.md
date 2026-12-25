@@ -683,6 +683,8 @@ in, and is installed next to the container tier at `/opt/tests/testlib.py`
 - `run_cmd_streams(cmd, cwd=, env=, timeout=)` — shell out and return
   `(exit_code, stdout, stderr)` when stdout is itself the value under test and
   diagnostics must remain separate. `env` overlays the caller's environment.
+- `process_running(pid)` — whether a process is still running. It counts a
+  zombie as exited, and a process that is reaped during the check as exited.
 
 ## Focused tests by area
 

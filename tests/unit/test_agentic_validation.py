@@ -2,7 +2,6 @@
 
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import signal
@@ -12,7 +11,7 @@ import time
 
 import pytest
 
-from testlib import load_source_module, repo_path
+from testlib import load_source_module, process_running, repo_path
 
 
 VALIDATOR = repo_path("config/agentic/validate.py")
@@ -25,15 +24,9 @@ def validator():
 
 def assert_process_exited(pid):
     deadline = time.monotonic() + 1
-    while time.monotonic() < deadline:
-        try:
-            state = Path(f"/proc/{pid}/stat").read_text().split()[2]
-        except (FileNotFoundError, ProcessLookupError):
-            return
-        if state == "Z":
-            return
+    while process_running(pid):
+        assert time.monotonic() < deadline, f"Stage descendant {pid} is still running"
         time.sleep(0.01)
-    pytest.fail(f"Stage descendant {pid} is still running")
 
 
 def write_baseline(root):
