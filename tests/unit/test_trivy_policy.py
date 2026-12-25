@@ -66,9 +66,12 @@ def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
         "CVE-2026-99306",
         "CVE-2026-99310",
     }
-    resolute_48_cves = {
+    fixed_in_56_cves = {
         "CVE-2026-99590",
         "CVE-2026-99676",
+        "CVE-2026-139281",
+    }
+    still_in_56_cves = {
         "CVE-2026-139096",
         "CVE-2026-139103",
         "CVE-2026-139112",
@@ -76,7 +79,6 @@ def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
         "CVE-2026-139115",
         "CVE-2026-139150",
         "CVE-2026-139159",
-        "CVE-2026-139281",
         "CVE-2026-139316",
         "CVE-2026-139565",
         "CVE-2026-139590",
@@ -95,6 +97,13 @@ def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
         "CVE-2026-146177",
         "CVE-2026-146221",
     }
+    first_seen_in_48_cves = {
+        "CVE-2026-146259",
+        "CVE-2026-146271",
+        "CVE-2026-146371",
+        "CVE-2026-157425",
+        "CVE-2026-157469",
+    }
     for finding in load_policy()["vulnerabilities"]:
         purls = finding["purls"]
         if not any(_purl_package_name(purl) == "linux-libc-dev" for purl in purls):
@@ -104,10 +113,21 @@ def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
                 "pkg:deb/ubuntu/linux-libc-dev@7.0.0-43.43",
                 "pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44",
             ], finding["id"]
-        elif finding["id"] in resolute_48_cves:
+        elif finding["id"] in fixed_in_56_cves:
             assert purls == [
                 "pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44",
                 "pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48",
+            ], finding["id"]
+        elif finding["id"] in still_in_56_cves:
+            assert purls == [
+                "pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44",
+                "pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48",
+                "pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56",
+            ], finding["id"]
+        elif finding["id"] in first_seen_in_48_cves:
+            assert purls == [
+                "pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48",
+                "pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56",
             ], finding["id"]
         else:
             assert purls == [

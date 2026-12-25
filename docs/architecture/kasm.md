@@ -3,14 +3,14 @@ title: Kasm image
 description: Build and run the Neurodesktop image variant for Kasm Workspaces
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-09-21"
+last-reviewed: "2026-12-25"
 ---
 
 # Kasm image
 
 Part of [Architecture](../architecture.md). The separate
-[Kasm Dockerfile](../../config/kasm/Dockerfile) layers Kasm's Ubuntu Noble
-runtime onto an existing Ubuntu 24.04 Neurodesktop image. It targets Kasm
+[Kasm Dockerfile](../../config/kasm/Dockerfile) layers Kasm's startup services
+and VNC server onto an existing Ubuntu 26.04 Neurodesktop image. It targets Kasm
 Workspaces 1.19.0. The root Dockerfile remains the Jupyter-first image.
 
 For release automation, store metadata, and the official catalog proposal, see
@@ -26,9 +26,11 @@ docker build -f config/kasm/Dockerfile \
 	-t neurodesktop:kasm-1.19.0 .
 ```
 
-The Kasm donor image is pinned by digest. The build repackages its installed
-KasmVNC package, installs that package with its dependencies, and copies its
-startup and supporting services. It retains Neurodesktop's LXDE desktop,
+Kasm publishes no Ubuntu 26.04 image for 1.19.0. The build copies the startup and
+supporting services from Kasm's 1.19.0 Ubuntu 24.04 image, pinned by digest, and
+installs Kasm's own Ubuntu 26.04 KasmVNC package, pinned by version and checksum.
+A unit test fails when the root image moves to an Ubuntu version that this
+Dockerfile does not expect. The build retains Neurodesktop's LXDE desktop,
 Conda environment, Apptainer, and scientific software configuration.
 
 ## Run and verify locally
@@ -114,7 +116,8 @@ image's package-only sudo policy remains unchanged.
 Kasm's custom startup hook launches LXDE and JupyterLab. Jupyter listens only
 on container loopback port 8888 and retains token authentication. Its log,
 `~/.jupyter/kasm-jupyter.log`, contains the access token, so each start replaces
-the file with a new one that only the session user can read. The desktop's
+the file with a new one that only the session user can read. The user therefore
+needs a writable `~/.jupyter`; without one the session stops. The desktop's
 JupyterLab shortcut opens the current token URL inside Firefox. The Jupyter
 launcher entries for the alternate VNC and RDP desktops are removed in this
 variant so Kasm owns the desktop session.
@@ -143,6 +146,11 @@ built on the public Neurodesktop digest, passed both runtime test modes and
 persistent-home recreation, generated an SBOM, passed the critical vulnerability
 scan with the repository exception policy, and published to GHCR with anonymous
 manifest access verified.
+
+On 2026-12-25, a [release dry run](https://github.com/neurodesk/neurodesktop/actions/runs/51742079022)
+built on the public Ubuntu 26.04 Neurodesktop digest and passed both runtime test
+modes, persistent-home recreation, and the critical vulnerability scan with the
+repository exception policy. It did not publish an image.
 
 Kasm Workspaces control-plane integration, GPU support, and arm64 remain
 unverified. The standalone smoke test does not establish those capabilities.

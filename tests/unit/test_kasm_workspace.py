@@ -88,8 +88,8 @@ def run_custom_startup(tmp_path, home):
         command.write_text(
             "#!/bin/bash\n"
             f"echo '{name} started'\n"
-            f"touch '{started / name}'\n"
-            f"for ((i = 0; i < 400; i++)); do [ -e '{started / other}' ] && exit; sleep 0.05; done\n"
+            f"umask > '{started / name}'\n"
+            f"for ((i = 0; i < 400; i++)); do [ -s '{started / other}' ] && exit; sleep 0.05; done\n"
             "exit 1\n"
         )
         command.chmod(0o755)
@@ -107,7 +107,10 @@ def run_custom_startup(tmp_path, home):
         env={"HOME": str(home), "PATH": f"{bindir}:{os.environ['PATH']}"},
     )
     assert result.returncode == 0, result.stderr
-    assert sorted(path.name for path in started.iterdir()) == ["jupyter", "startlxde"]
+    # Both ran, and making the log private did not change their umask.
+    assert {path.name: path.read_text() for path in started.iterdir()} == {
+        "jupyter": "0022\n", "startlxde": "0022\n",
+    }
     log = home / ".jupyter/kasm-jupyter.log"
     assert log.read_text() == "jupyter started\n"
     return log
