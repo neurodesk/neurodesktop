@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from testlib import repo_path
+from testlib import process_running, repo_path
 
 
 PACKAGE_ROOT = repo_path("extensions/t3-code-server")
@@ -1000,15 +1000,9 @@ def test_unexpected_failure_parks_so_retry_recovers_after_repair(tmp_path, monke
 def _assert_exited(pid):
     """Probe a process that may be a reparented zombie awaiting reaping by init."""
     deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        try:
-            with open(f"/proc/{pid}/stat", encoding="utf-8") as stat_file:
-                if stat_file.read().rsplit(")", 1)[1].split()[0] == "Z":
-                    return
-        except FileNotFoundError:
-            return
+    while process_running(pid):
+        assert time.monotonic() < deadline, f"process {pid} is still running"
         time.sleep(0.05)
-    raise AssertionError(f"process {pid} is still running")
 
 
 def test_retry_at_the_first_parked_instant_really_restarts(tmp_path, monkeypatch):
