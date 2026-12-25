@@ -164,8 +164,8 @@ function notebookDiagnosis(rawLines, stepName) {
   return null;
 }
 
-// The client blames the "host" only for the mirror's side of a transfer; DNS,
-// proxy, URL, and data errors can come from this repository and stay opaque.
+// A "host" error groups repeats of one symptom. It does not prove an external
+// cause: a wrong port in the mirror list also returns an HTTP error.
 function cvmfsMountDiagnosis(lines) {
   const errors = lines.filter((line) => line.startsWith("##[error]"));
   const repository = errors[0]?.match(CVMFS_MOUNT_ERROR_RE)?.[1];
@@ -204,8 +204,8 @@ function digest(value) {
   return createHash("sha256").update(value).digest("hex");
 }
 
-// A "remote:" diagnosis blames an external host, so the revision that observed
-// it is evidence rather than identity.
+// Repeats of a "remote:" diagnosis match across commits, so the revision is
+// evidence rather than identity.
 function revisionBound(bundle) {
   return !bundle.failures.every((failure) => failure.diagnosis.startsWith("remote:"));
 }

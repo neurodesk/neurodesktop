@@ -43,9 +43,13 @@ consistently reports one failure on the mirror's side of the manifest download,
 such as `host serving data too slowly`, the diagnosis is marked `remote:`. If
 every failed job in a run has that mark, later runs with the same bundle join
 the same issue even after `main` moves. Each occurrence keeps its own SHA and
-still dispatches repair, and recovery must descend from all of them. DNS, proxy,
-URL, corrupt-data, and mixed causes can come from this repository, so they stay
-specific to the run. Inventory mismatches also stay specific to the run.
+still enters the normal repair dispatch, and recovery must descend from all of
+them. DNS, proxy, URL, corrupt-data, mixed, and inventory failures stay specific
+to the run.
+
+The `remote:` mark groups repeats of one symptom. It does not prove an external
+cause: a wrong port or path in the mirror list can also produce
+`host returned HTTP error`.
 
 Bot-authored first-line run markers and reserved versioned records establish
 ownership. Each episode retains its origin and failure observations, with
