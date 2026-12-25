@@ -839,8 +839,9 @@ def _slow_t3(tmp_path, monkeypatch, *, slow_start, failing):
 
 def test_startup_timeout_lets_a_slow_server_finish_its_first_start(tmp_path, monkeypatch):
     """A loaded host can take longer than the old fixed 20 second deadline."""
+    # Too slow to answer during the short limit, even if this process stalls.
     supervisor, environment, _flag, spawn_log = _slow_t3(
-        tmp_path, monkeypatch, slow_start=1.0, failing=False
+        tmp_path, monkeypatch, slow_start=60, failing=False
     )
 
     async def start(timeout):
@@ -873,6 +874,7 @@ def test_startup_timeout_lets_a_slow_server_finish_its_first_start(tmp_path, mon
         for pid in line.split()[1:]:
             _assert_exited(int(pid))
     spawn_log.unlink()
+    monkeypatch.setenv("SLOW_START", "1")
     assert asyncio.run(start("10")) is supervisor.ServiceState.READY
     assert spawn_log.read_text().count("spawn") == 1
 
