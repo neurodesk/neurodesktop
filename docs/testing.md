@@ -1386,13 +1386,17 @@ the MariaDB socket is stale and the controller state is incomplete. The second
 follows a clean controller exit and `docker stop`, so the controller state is
 complete. After each one, accounting must be on, every earlier job must still be in
 `sacct`, and a new job must be recorded. A held job must survive the second restart.
+Before bootstrap, the script also requires the untouched image not to contain
+`/etc/munge/munge.key`, then verifies that startup creates a `munge:munge` mode
+`0400` key that stays unchanged across both restarts.
 Before the first start, the script writes a notebook-user `~/.my.cnf` with unknown
 options to confirm root-run MariaDB commands ignore user option files across first
 start and restarts.
 [Restarting the container](../config/slurm/README.md#restarting-the-container)
 describes the behavior. `tests/unit/test_slurm_restart.py` covers it with daemon
-stand-ins, including interrupted database creation, a database that cannot start,
-an interrupted queue save, data that must never be cleared, and option-file
+stand-ins, including atomic MUNGE key creation, interrupted key creation, existing
+key preservation, interrupted database creation, a database that cannot start, an
+interrupted queue save, data that must never be cleared, and option-file
 isolation across `mariadb-install-db`/`mysql_install_db`, `mariadbd`,
 `mariadb-admin`, and `mysql`.
 

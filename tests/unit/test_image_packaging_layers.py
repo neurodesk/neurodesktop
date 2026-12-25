@@ -76,3 +76,12 @@ def test_myst_has_one_rebuilt_copy():
     layer = instruction_containing("cp -a /tmp/myst/jupyterlab_myst/labextension")
     assert 'ln -s "${MYST_LABEXT_DIR}" "${APP_MYST_DIR}"' in layer
     assert 'cp -a "${MYST_LABEXT_DIR}" "${APP_MYST_DIR}"' not in layer
+
+
+def test_munge_key_is_removed_in_its_install_layer():
+    """Remove the package-generated MUNGE key before its install layer commits."""
+    layer = instruction_containing("slurm-client")
+    removal = "&& rm -f /etc/munge/munge.key"
+    assert removal in layer
+    before_removal = layer.split(removal, 1)[0]
+    assert re.search(r"(?:^|\s)munge(?:\s|\\|$)", before_removal)

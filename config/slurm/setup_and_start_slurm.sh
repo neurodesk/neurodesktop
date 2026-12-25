@@ -330,13 +330,21 @@ chown root:root /var/log/munge/munged.log
 chmod 0600 /var/log/munge/munged.log
 
 if [ ! -s /etc/munge/munge.key ]; then
-    if command -v create-munge-key >/dev/null 2>&1; then
-        create-munge-key >/dev/null 2>&1 || create-munge-key -f >/dev/null 2>&1
-    elif command -v mungekey >/dev/null 2>&1; then
-        mungekey --create >/dev/null
+    MUNGE_KEY_TMP=/etc/munge/.munge.key.new
+    rm -f "${MUNGE_KEY_TMP}"
+    if command -v mungekey >/dev/null 2>&1; then
+        mungekey --create --keyfile="${MUNGE_KEY_TMP}" >/dev/null || rm -f "${MUNGE_KEY_TMP}"
     else
-        dd if=/dev/urandom of=/etc/munge/munge.key bs=1 count=1024 status=none
+        (umask 077 && dd if=/dev/urandom of="${MUNGE_KEY_TMP}" bs=1 count=1024 status=none) || rm -f "${MUNGE_KEY_TMP}"
     fi
+    if [ ! -s "${MUNGE_KEY_TMP}" ]; then
+        rm -f "${MUNGE_KEY_TMP}"
+        echo "[ERROR] Failed to create /etc/munge/munge.key." >&2
+        exit 1
+    fi
+    chown munge:munge "${MUNGE_KEY_TMP}"
+    chmod 0400 "${MUNGE_KEY_TMP}"
+    mv -f "${MUNGE_KEY_TMP}" /etc/munge/munge.key
 fi
 
 chown munge:munge /etc/munge/munge.key

@@ -212,6 +212,28 @@ for name in {STATE_FILES!r}:
 '''
 
 
+# Like mungekey 0.5.16, refuses to overwrite a file and creates it with mode 0600.
+MUNGEKEY = '''
+import os, sys, time
+with open("mungekey-calls", "a") as stream:
+    stream.write(" ".join(sys.argv[1:]) + "\\n")
+keyfile = next((arg.partition("=")[2] for arg in sys.argv if arg.startswith("--keyfile=")),
+               "etc/munge/munge.key")
+mode = os.environ.get("MUNGEKEY")
+with os.fdopen(os.open(keyfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+    if mode == "empty":
+        sys.exit(0)
+    stream.write(os.urandom(8))
+    stream.flush()
+    if mode == "fails":
+        sys.exit("mungekey: Failed to create key")
+    if mode == "interrupted":
+        open("interrupt-now", "w").close()
+        time.sleep(60)
+    stream.write(os.urandom(120))
+'''
+
+
 class Container:
     """The files and commands of a stopped container that setup starts again."""
 
@@ -219,17 +241,19 @@ class Container:
         self.root = root
         self.data = root / "var/lib/mysql"
         self.state = root / "var/spool/slurmctld"
+        self.munge = root / "etc/munge"
         self.home = root / "home"
         self.system_cnf = root / "etc/mysql/my.cnf"
         for directory in (
-            "bin", "etc/mysql", "home", "run/mysqld", "var/lib", "var/log/slurm", "var/spool/slurmctld",
+            "bin", "etc/munge", "etc/mysql", "home", "run/mysqld", "var/lib", "var/log/slurm",
+            "var/spool/slurmctld",
         ):
             (root / directory).mkdir(parents=True)
         self.system_cnf.write_text("[mysqld]\nexpire_logs_days=10\n")
         (root / "bin/mariadb_options.py").write_text(MARIADB_OPTIONS)
         for name, body in {"mariadbd": MARIADBD, "mariadb-admin": MARIADB_ADMIN,
                            "mariadb-install-db": INSTALL_DB, "mysql": MYSQL,
-                           "slurmctld": SLURMCTLD}.items():
+                           "slurmctld": SLURMCTLD, "mungekey": MUNGEKEY}.items():
             self.command(name, f"#!{sys.executable}\n{body}")
         self.command("chown", "#!/bin/sh\nexit 0\n")
         self.command("pgrep", "#!/bin/sh\nexit 1\n")
@@ -247,7 +271,10 @@ class Container:
         script = repo_path("config/slurm/setup_and_start_slurm.sh").read_text()
         first = script.index(start)
         text = script[first:script.index(end, first)].replace("/usr/sbin/", "bin/")
-        for path in ("/etc/mysql", "/var/lib/mysql", "/var/log/slurm", "/var/spool/slurmctld", "/run/mysqld"):
+        for path in (
+            "/etc/munge", "/etc/mysql", "/var/lib/mysql", "/var/log/slurm", "/var/spool/slurmctld",
+            "/run/mysqld",
+        ):
             text = text.replace(path, path[1:])
         return text
 
@@ -272,6 +299,12 @@ class Container:
             finally:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
+
+    def munge_key_script(self):
+        return self.section("if [ ! -s /etc/munge/munge.key ]; then", "MUNGE_NUM_THREADS=")
+
+    def ensure_munge_key(self, **env):
+        return self.finish(self.munge_key_script(), **env)
 
     def mariadb_script(self, before="", setup_db=False):
         end = "generate_slurmdbd_conf() {" if setup_db else "setup_slurm_database() {"
@@ -529,6 +562,69 @@ def test_controller_still_refuses_to_start_on_a_foreign_registration(container):
     assert status != 0
     assert "CLUSTER ID MISMATCH" in output
     assert saved_state(container, "job_state") == {"job_state": "saved job_state"}
+
+
+def test_munge_key_is_created_per_container_with_private_permissions(tmp_path):
+    first = Container(tmp_path / "first")
+    second = Container(tmp_path / "second")
+
+    for instance in (first, second):
+        status, output = instance.ensure_munge_key()
+        assert status == 0, output
+        key = instance.munge / "munge.key"
+        assert key.is_file()
+        assert len(key.read_bytes()) == 128
+        assert key.stat().st_mode & 0o777 == 0o400
+        assert not (instance.munge / ".munge.key.new").exists()
+
+    assert (first.munge / "munge.key").read_bytes() != (second.munge / "munge.key").read_bytes()
+
+
+def test_empty_munge_key_is_replaced_cleanly(container):
+    key = container.munge / "munge.key"
+    key.write_bytes(b"")
+    status, output = container.ensure_munge_key()
+    assert status == 0, output
+    assert len(key.read_bytes()) == 128
+    assert key.stat().st_mode & 0o777 == 0o400
+    assert not (container.munge / ".munge.key.new").exists()
+
+
+def test_interrupted_munge_key_creation_leaves_no_partial_key_and_recovers(container):
+    with container.process(container.munge_key_script(), MUNGEKEY="interrupted"):
+        wait_for(container.root / "interrupt-now")
+    key = container.munge / "munge.key"
+    temp = container.munge / ".munge.key.new"
+    assert not key.exists(), "interrupted creation must not leave a partial key at the final path"
+    assert temp.exists(), "expected a leftover temporary key file"
+
+    status, output = container.ensure_munge_key()
+    assert status == 0, output
+    assert len(key.read_bytes()) == 128
+    assert key.stat().st_mode & 0o777 == 0o400
+    assert not temp.exists()
+
+
+def test_existing_munge_key_is_kept(container):
+    key = container.munge / "munge.key"
+    key.write_bytes(b"existing-container-key")
+    key.chmod(0o644)
+
+    for _ in range(2):
+        status, output = container.ensure_munge_key()
+        assert status == 0, output
+        assert key.read_bytes() == b"existing-container-key"
+        assert key.stat().st_mode & 0o777 == 0o400
+        assert container.lines("mungekey-calls") == []
+
+
+@pytest.mark.parametrize("mode", ["fails", "empty"])
+def test_failed_munge_key_creation_stops_with_error_and_leaves_no_key(container, mode):
+    status, output = container.ensure_munge_key(MUNGEKEY=mode)
+    assert status != 0, output
+    assert "[ERROR] Failed to create " in output
+    assert not (container.munge / "munge.key").exists()
+    assert not (container.munge / ".munge.key.new").exists()
 
 
 USER_OPTION_FILE = (

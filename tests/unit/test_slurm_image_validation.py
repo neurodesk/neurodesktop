@@ -29,6 +29,10 @@ if args[0] in ("run", "kill", "start", "stop"):
     stage = args[0]
 elif args[0] == "rm":
     stage = "cleanup"
+elif "[ -e /etc/munge/munge.key ]" in command:
+    stage = "no-image-key"
+elif "check-munge-key" in args:
+    stage = "munge-key-" + args[args.index("check-munge-key") + 1]
 elif args[-1] == "/opt/neurodesktop/setup_and_start_slurm.sh":
     restarted = any(call[0] == "start" for call in calls)
     stage = "restarted-setup" if restarted else "setup"
@@ -89,9 +93,11 @@ def test_slurm_image_validation_restarts_before_the_suites_and_cleans_up(validat
                    "-e", "NEURODESKTOP_SLURM_ENABLE=1", "-e", "NEURODESKTOP_SLURM_MODE=local",
                    "--entrypoint", "/bin/bash", "candidate:slurm", "-c", "sleep infinity"]
     assert stages == [
-        "run", "setup", "job", "early-state",
-        "kill", "start", "restarted-setup", "accounting 1", "job", "held-job", "complete-state",
-        "stop", "start", "restarted-setup", "accounting 1 2", "queue", "job",
+        "run", "no-image-key", "setup", "munge-key-cp", "job", "early-state",
+        "kill", "start", "restarted-setup", "munge-key-cmp", "accounting 1",
+        "job", "held-job", "complete-state",
+        "stop", "start", "restarted-setup", "munge-key-cmp", "accounting 1 2",
+        "queue", "job",
         "tests", "tests", "cleanup",
     ]
     assert calls[-3:] == [
@@ -103,11 +109,14 @@ def test_slurm_image_validation_restarts_before_the_suites_and_cleans_up(validat
 
 @pytest.mark.parametrize("failure, status, last", [
     ("run", 37, "run"),
+    ("no-image-key", 37, "no-image-key"),
     ("setup", 37, "setup"),
+    ("munge-key-cp", 37, "munge-key-cp"),
     ("job", 37, "job"),
     ("early-state", 1, "early-state"),
     ("complete-state", 1, "complete-state"),
     ("restarted-setup", 37, "restarted-setup"),
+    ("munge-key-cmp", 37, "munge-key-cmp"),
     ("accounting", 37, "accounting 1"),
     ("reused-id", 1, "job"),
     ("lost-queue", 1, "queue"),
