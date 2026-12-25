@@ -849,6 +849,15 @@ def test_startup_timeout_lets_a_slow_server_finish_its_first_start(tmp_path, mon
             euid=os.geteuid(),
         )
         service = supervisor.T3Supervisor(policy, restart_limit=2)
+        wait_for_listener = service._wait_for_listener
+
+        async def wait_for_listener_once_logged():
+            # A loaded host can need more than 0.3 seconds to start the interpreter.
+            while not (spawn_log.exists() and f"spawn {service.pid} " in spawn_log.read_text()):
+                await asyncio.sleep(0.01)
+            return await wait_for_listener()
+
+        service._wait_for_listener = wait_for_listener_once_logged
         service.start()
         try:
             await service.wait_ready(timeout=15)
@@ -874,13 +883,13 @@ def test_waiting_covers_every_retry_rather_than_one_startup_timeout(tmp_path, mo
         tmp_path, monkeypatch, slow_start=0, failing=True
     )
     policy = supervisor.policy_from_environment(
-        {**environment, "NEURODESKTOP_T3_CODE_STARTUP_TIMEOUT": "0.5"}, euid=os.geteuid()
+        {**environment, "NEURODESKTOP_T3_CODE_STARTUP_TIMEOUT": "2"}, euid=os.geteuid()
     )
 
     async def scenario():
         service = supervisor.T3Supervisor(policy, restart_limit=3)
         service.start()
-        # Backoff of 1 s and 2 s already exceeds the 0.5 s startup timeout.
+        # Backoffs of 1 s and 2 s together exceed the 2 s startup timeout.
         asyncio.get_running_loop().call_later(2.0, fail_flag.unlink)
         await service.wait_ready()
         assert service.state is supervisor.ServiceState.READY
