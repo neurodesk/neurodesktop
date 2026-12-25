@@ -4,7 +4,7 @@ description: The `neurodesk` dispatcher for the Neurodesktop helper commands,
   its built-in check, test and info commands, and the older command names
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-11-28"
+last-reviewed: "2026-12-25"
 ---
 
 # Neurodesk command
@@ -62,7 +62,9 @@ because kernels and scripts would show it on every launch.
 
 `neurodesk check [cvmfs|gpu|slurm|t3 ...]` runs every check when no name is
 given. Each check prints `PASS`, `FAIL` or `SKIP`. The command exits with
-status 1 when any check fails; a skipped check does not fail.
+status 1 when any check fails; a skipped check does not fail. Each check's
+registry entry owns its name, help summary, and handler, so dispatch and the
+generated help list cannot drift apart.
 
 - `cvmfs` lists `neurodesk-modules` and reads the `user.host` extended
   attribute of `/cvmfs/neurodesk.ardc.edu.au` in a child process with a

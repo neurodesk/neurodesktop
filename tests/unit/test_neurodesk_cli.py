@@ -235,6 +235,30 @@ def test_unknown_check_is_rejected(neurodesk):
     assert "unknown check 'network'" in result.stderr
 
 
+def test_registered_check_owns_its_help_and_execution(monkeypatch, capsys):
+    cli = load_cli()
+    calls = []
+
+    def inspect_network():
+        calls.append("network")
+        return cli.Result("PASS", "connected")
+
+    check = cli.HealthCheck(
+        "network", "the configured network is reachable", inspect_network
+    )
+    monkeypatch.setattr(cli, "CHECKS", (check,))
+
+    assert cli.command_check(["--help"]) == 0
+    help_output = capsys.readouterr().out
+    assert "usage: neurodesk check [network] ..." in help_output
+    assert "network  the configured network is reachable" in help_output
+
+    # Repeated names still execute once, as they do for the built-in checks.
+    assert cli.command_check(["network", "network"]) == 0
+    assert capsys.readouterr().out == "[PASS] network connected\n"
+    assert calls == ["network"]
+
+
 # --- info ----------------------------------------------------------------
 
 
