@@ -102,6 +102,9 @@ that a service is ready or that its data is complete:
   `slurmctld` does not read that copy, so startup restores the file from it.
   If a file is empty or missing and its copy is unusable, startup reports an
   error and does not start `slurmctld`.
+- **`slurmd` log fallback checks:** Startup records the size of
+  `/var/log/slurm/slurmd.log` before each `slurmd` attempt and inspects only
+  the bytes appended by that attempt, keeping older log content for debugging.
 
 Finished jobs stay in `sacct`, and queued jobs stay in the queue. `slurmctld`
 saves the queue up to five seconds late, so a forced stop can lose the latest

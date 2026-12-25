@@ -1378,7 +1378,8 @@ complete. After each one, accounting must be on, every earlier job must still be
 [Restarting the container](../config/slurm/README.md#restarting-the-container)
 describes the behavior. `tests/unit/test_slurm_restart.py` covers it with daemon
 stand-ins, including interrupted database creation, a database that cannot start,
-an interrupted queue save, and data that must never be cleared.
+an interrupted queue save, data that must never be cleared, and per-attempt
+`slurmd` log fallback checks.
 
 The multi-user test creates
 two temporary users with distinct login profiles, checks all export modes and
