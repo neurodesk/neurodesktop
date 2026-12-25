@@ -1,6 +1,7 @@
 """Checkout tests for the Kasm image's local Jupyter launcher."""
 
 import os
+import stat
 import subprocess
 from urllib.parse import parse_qs, urlparse
 
@@ -74,45 +75,55 @@ def test_image_refuses_an_unset_session_password():
     assert "Set VNC_PW" in result.stderr
 
 
-def test_custom_startup_creates_jupyter_log_directory_for_persisted_home(tmp_path):
+def run_custom_startup(tmp_path, home):
+    """Run the hook with stand-ins for Jupyter and LXDE; return the Jupyter log."""
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    desktop_marker = tmp_path / "desktop-started"
-
-    jupyter = bindir / "jupyter"
-    jupyter.write_text("#!/bin/bash\nprintf 'jupyter started\\n'\nsleep 0.2\n")
-    jupyter.chmod(0o755)
-
-    startlxde = bindir / "startlxde"
-    startlxde.write_text(
-        "#!/bin/bash\nprintf 'started\\n' > \"$DESKTOP_MARKER\"\nsleep 0.2\n"
-    )
-    startlxde.chmod(0o755)
-
-    home = tmp_path / "persisted-home"
-    home.mkdir()
-    env = os.environ.copy()
-    env.update({
-        "DESKTOP_MARKER": str(desktop_marker),
-        "HOME": str(home),
-        "PATH": f"{bindir}:{env['PATH']}",
-    })
+    started = tmp_path / "started"
+    started.mkdir()
+    # The hook exits when either program does, so each stand-in stays up until
+    # the other has started. The limit stops them if the hook never starts both.
+    for name, other in (("jupyter", "startlxde"), ("startlxde", "jupyter")):
+        command = bindir / name
+        command.write_text(
+            "#!/bin/bash\n"
+            f"echo '{name} started'\n"
+            f"touch '{started / name}'\n"
+            f"for ((i = 0; i < 400; i++)); do [ -e '{started / other}' ] && exit; sleep 0.05; done\n"
+            "exit 1\n"
+        )
+        command.chmod(0o755)
     result = subprocess.run(
         [
             "bash",
             "-c",
-            'source() { :; }; export -f source; exec bash "$1"',
+            'source() { :; }; export -f source; umask 022; exec bash "$1"',
             "kasm-startup-test",
             str(STARTUP),
         ],
         capture_output=True,
         text=True,
-        timeout=5,
-        env=env,
+        timeout=30,
+        env={"HOME": str(home), "PATH": f"{bindir}:{os.environ['PATH']}"},
     )
-
     assert result.returncode == 0, result.stderr
-    assert desktop_marker.read_text() == "started\n"
-    assert (home / ".jupyter/kasm-jupyter.log").read_text() == (
-        "jupyter started\n"
-    )
+    assert sorted(path.name for path in started.iterdir()) == ["jupyter", "startlxde"]
+    log = home / ".jupyter/kasm-jupyter.log"
+    assert log.read_text() == "jupyter started\n"
+    return log
+
+
+def test_custom_startup_launches_both_programs_from_an_empty_home(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    log = run_custom_startup(tmp_path, home)
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+
+
+def test_custom_startup_makes_an_existing_readable_jupyter_log_private(tmp_path):
+    log = tmp_path / "home/.jupyter/kasm-jupyter.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("http://127.0.0.1:8888/lab?token=earlier-session\n")
+    log.chmod(0o644)
+    assert run_custom_startup(tmp_path, tmp_path / "home") == log
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
