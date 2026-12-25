@@ -662,41 +662,50 @@ def _stamped(clock, *lines):
     return "".join(f"2026-10-20T{clock}Z {line}\n" for line in lines)
 
 
+def _pytest_failure(error, duration="0.12s"):
+    return [
+        "=================== FAILURES ===================", "_________ test_login_environments _________",
+        f"E   {error}", "=========== short test summary info ============",
+        "FAILED test_slurm_multiuser.py::test_login_environments", f"============== 1 failed in {duration} ==============",
+    ]
+
+
+EXIT = "##[error]Process completed with exit code 1."
+SCAN_REPORT = ["Report Summary", "", "│ candidate (ubuntu 26.04) │ ubuntu │ 0 │ - │"]
+
+
 def _image_check_run(number, hour, *, user="ndenv8608ab958d17", error="returned non-zero exit status 1",
-                     build_bytes=2 * 1024 * 1024, step_output=(), exit_line=True):
-    """A Slurm image check that fails in the second in which the previous step reports its scan."""
+                     build_bytes=2 * 1024 * 1024, build_output=(), scan_output=SCAN_REPORT, step_output=(),
+                     exit_lines=(EXIT,), cleanup=(), extra_step=()):
+    """A Slurm image check that fails right after the scan step, whose report ends in the same second."""
     build_line = _stamped("10:00:30.1000000", "#33 84.57 Unpacking a package of the image build")
-    failure = f"E   CalledProcessError: Command 'sacctmgr delete user name={user}' {error}."
+    failure = _pytest_failure(f"CalledProcessError: Command 'sacctmgr delete user name={user}' {error}.", f"{hour}.39s")
     log = "".join([
         _stamped("10:00:05.1000000", "##[group]Run docker/build-push-action@v6"),
-        build_line * (build_bytes // len(build_line)),
-        _stamped("10:05:00.1000000", "Report Summary", "", "│ candidate (ubuntu 26.04) │ ubuntu │ 0 │ - │",
-                 "##[group]Run rm -f trivy_envs.txt", "##[endgroup]"),
+        build_line * (build_bytes // len(build_line)), _stamped("10:03:00.1000000", *build_output),
+        _stamped("10:04:00.1000000", "##[group]Run aquasecurity/trivy-action@v0",
+                 "##[start-action display=Run Trivy;id=trivy]", "##[group]Run entrypoint.sh"),
+        _stamped("10:05:00.1000000", *scan_output, "##[end-action id=trivy;outcome=success]"),
         _stamped("10:05:00.2000000", '##[group]Run exec bash scripts/verify_slurm_image.sh "$IMAGE_REF"',
-                 "shell: /usr/bin/bash -e {0}", "##[endgroup]", *step_output),
-        _stamped("10:07:00.1000000", "=================== FAILURES ===================",
-                 "_________ test_login_environments _________", failure,
-                 "=========== short test summary info ============",
-                 "FAILED test_slurm_multiuser.py::test_login_environments",
-                 f"============== 1 failed in {hour}.39s =============="),
-        _stamped("10:07:00.2000000", *["##[error]Process completed with exit code 1."] * exit_line,
-                 '##[group]Run docker image rm "$IMAGE_REF" || true', "##[endgroup]"),
+                 "shell: /usr/bin/bash -e {0}", "##[endgroup]", *step_output, *failure, *exit_lines),
+        _stamped("10:05:00.3000000", '##[group]Run docker image rm "$IMAGE_REF"', "##[endgroup]", *cleanup),
     ])
     run = incident_run(number, hour, name="PR image acceptance")
     run["jobs"] = run["jobs"][:1]
     run["jobs"][0].update(name="Installed image (arm64)", steps=[
-        {"name": "Scan local candidate", "conclusion": "success",
-         "started_at": "2026-10-20T10:04:00Z", "completed_at": "2026-10-20T10:05:00Z"},
-        {"name": "Validate Slurm under default Docker permissions", "conclusion": "failure",
-         "started_at": "2026-10-20T10:05:00Z", "completed_at": "2026-10-20T10:07:00Z"},
-        {"name": "Remove candidate", "conclusion": "success",
-         "started_at": "2026-10-20T10:07:00Z", "completed_at": "2026-10-20T10:07:05Z"},
+        {"name": name, "conclusion": conclusion, "started_at": f"2026-10-20T{start}Z", "completed_at": f"2026-10-20T{end}Z"}
+        for name, conclusion, start, end in [
+            ("Set up job", "success", "10:00:00", "10:00:05"),
+            ("Build local candidate", "success", "10:00:05", "10:04:00"),
+            ("Scan local candidate", "success", "10:04:00", "10:05:00"),
+            ("Set up Docker Buildx", "skipped", "10:05:00", "10:05:00"),
+            ("Validate Slurm under default Docker permissions", "failure", "10:05:00", "10:05:00"),
+            ("Remove candidate", "failure" if cleanup else "success", "10:05:00", "10:05:00"),
+            *extra_step,
+        ]
     ])
     run["logs"] = {str(run["jobs"][0]["id"]): log}
     return run
-
-
-UNGROUPABLE = "Complete diagnostic identity is unavailable"
 
 
 def test_large_image_check_log_groups_repeats_of_the_failed_step():
@@ -704,44 +713,38 @@ def test_large_image_check_log_groups_repeats_of_the_failed_step():
     assert len(first["logs"]["12340"]) > 1024 * 1024
     output = run_reporter(runs=[first, _image_check_run(1235, 11, user="ndenv0123456789ab")])
     assert len(output["issues"]) == 1
-    assert not any(UNGROUPABLE in comment["body"] for comment in output["comments"])
+    assert "opaque:" not in output["issues"][0]["body"]
 
 
-@pytest.mark.parametrize("change", [
-    {"error": "timed out after 90 seconds"},
-    {"user": "jovyan"},
+@pytest.mark.parametrize("first,later", [
+    ({}, {"error": "timed out after 90 seconds"}),
+    ({}, {"user": "jovyan"}),
     # A composite action prints its own Run headers after output that still belongs to the step.
-    {"step_output": ["= FAILURES =", "E   AssertionError: earlier failure", "= short test summary info =",
-                     "= 1 failed in 0.01s =", "##[start-action display=Clean up;id=cleanup]", "##[group]Run rm -f report"]},
+    tuple({"step_output": [*_pytest_failure(error), "##[start-action display=Clean up;id=x]", "##[group]Run rm -f report"]}
+          for error in ("alpha", "beta")),
+    # Two steps fail in the same second.
+    tuple({"cleanup": [*_pytest_failure(error), EXIT]} for error in ("alpha", "beta")),
 ])
-def test_large_image_check_log_keeps_different_failures_apart(change):
-    output = run_reporter(runs=[_image_check_run(1234, 10), _image_check_run(1235, 11, **change)])
+def test_large_image_check_log_keeps_different_failures_apart(first, later):
+    output = run_reporter(runs=[_image_check_run(1234, 10, **first), _image_check_run(1235, 11, **later)])
     assert len(output["issues"]) == 2
-    assert not any(UNGROUPABLE in comment["body"] for comment in output["comments"])
+    assert all("opaque:" not in issue["body"] for issue in output["issues"])
 
 
 @pytest.mark.parametrize("unusable", [
     {"build_bytes": 17 * 1024 * 1024},
-    {"exit_line": False},
-    {"step_output": ["Report Summary"]},
+    # Only the next step, which fails in the same second, has an exit line.
+    {"exit_lines": [], "cleanup": [*_pytest_failure("alpha"), EXIT]},
+    # The step prints lines that look like the end of one step and the header of another.
+    {"step_output": [*_pytest_failure("alpha"), EXIT, "##[group]Run diagnostics"]},
+    # Such a header and a step without one cancel out, so the scan's output looks like the failed step's.
+    {"build_output": ["##[group]Run diagnostics"], "scan_output": [*_pytest_failure("alpha"), EXIT],
+     "extra_step": [("Headerless step", "success", "10:05:00", "10:05:00")]},
 ])
 def test_oversized_or_unclear_image_check_log_stays_opaque_and_never_groups(unusable):
     output = run_reporter(runs=[_image_check_run(1234, 10, **unusable), _image_check_run(1235, 11, **unusable)])
     assert len(output["issues"]) == 2
-    assert all(UNGROUPABLE in comment["body"] for comment in output["comments"] if "failed or timed-out" in comment["body"])
-
-
-@pytest.mark.parametrize("hostile", [
-    ["=" * 512 * 1024],
-    ["= FAILURES =", "= short test summary info =", "= " + "failed " * 150_000 + "x"],
-])
-def test_hostile_step_output_is_read_in_bounded_time(hostile):
-    run = _image_check_run(1234, 10, build_bytes=0, step_output=hostile)
-    result = subprocess.run(
-        ["node", "-e", HARNESS, str(SCRIPT)],
-        input=json.dumps({"runs": [run]}), text=True, capture_output=True, check=True, timeout=30,
-    )
-    assert len(json.loads(result.stdout)["issues"]) == 1
+    assert all("opaque:" in issue["body"] for issue in output["issues"])
 
 
 def _object_storage_log(missing, total=790, server="https://object-store.rc.nectar.org.au/v1/AUTH_test/neurodesk/",
@@ -1203,3 +1206,19 @@ def test_grouped_cvmfs_outage_recovers_only_past_every_failed_revision(relations
         _cvmfs_run(1236, 12, conclusion="success", sha="c"),
     ], relations={sha * 40: relation for sha, relation in relations.items()})
     assert [issue["state"] for issue in output["issues"]] == [state]
+
+
+@pytest.mark.parametrize("workflow,log", [
+    ("Unit tests", "=" * 512 * 1024),
+    ("Unit tests", "= FAILURES =\n= short test summary info =\n= " + "failed " * 100_000 + "x"),
+    ("Unit tests", "ERROR: " + "process " * 100_000 + "x"),
+    ("Test cvmfs", _cvmfs_log("failed to " + "cvmfs2: (a) failed to " * 50_000 + "\rx")),
+], ids=["separator", "pytest-summary", "message", "cvmfs-client"])
+def test_hostile_log_is_diagnosed_in_bounded_time(workflow, log):
+    run = incident_run(name=workflow)
+    run["logs"] = dict.fromkeys(run["logs"], log)
+    result = subprocess.run(
+        ["node", "-e", HARNESS, str(SCRIPT)],
+        input=json.dumps({"runs": [run]}), text=True, capture_output=True, check=True, timeout=30,
+    )
+    assert len(json.loads(result.stdout)["issues"]) == 1

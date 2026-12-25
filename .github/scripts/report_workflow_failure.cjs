@@ -32,7 +32,7 @@ const BOT = "github-actions[bot]";
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const CVMFS_WORKFLOW = "Test cvmfs";
 const CVMFS_MOUNT_ERROR_RE = /^##\[error\]Cannot read a mounted CVMFS repository at \/cvmfs\/(\S+); inventory comparison was not run\.$/;
-const CVMFS_CLIENT_FAILURE_RE = /\bcvmfs2(?:\[\d+\])?: \((\S+)\) (failed to .+)$/i;
+const CVMFS_CLIENT_FAILURE_RE = /\bcvmfs2(?:\[\d+\])?: \((\S+)\) (failed to [\s\S]+)$/i;
 const CVMFS_HOST_FAILURE_RE = /^failed to download repository manifest \(\d+ - host [^()]+\)$/;
 const NOTEBOOK_WORKFLOW = "JupyterHub Notebook Testing (All instances)";
 const NOTEBOOK_EXECUTION_STEP = "Create and Execute FSL Notebook";
@@ -307,15 +307,17 @@ function pytestSections(lines) {
   return lines.slice(start, end).join("\n").trim().replace(/\bndenv[0-9a-f]{12}\b/g, "ndenv<random>");
 }
 
-// Step times are whole seconds, so a step's first second can also hold the end of the previous step.
-// The step's own output starts at the last command header in that second, before its first exit.
-// A header right after a start-action line belongs to a command inside a composite action.
-function dropPreviousStep(lines, start) {
-  const isHeader = (line, index) => /^\S+Z ##\[group\]Run /.test(line) && !/^\S+Z ##\[start-action /.test(lines[index - 1]);
-  const firstHeader = lines.findIndex(isHeader);
-  const exit = lines.findIndex((line, index) => index > firstHeader && /^\S+Z ##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line));
-  const ownHeader = lines.findLastIndex((line, index) => index < exit && isHeader(line, index) && Date.parse(line.split(" ", 1)[0]) < start + 1000);
-  return lines.slice(Math.max(ownHeader, 0));
+// GitHub reports step times in whole seconds, so a time window also holds output of the steps around it.
+// Every step that ran prints one top-level Run header, so the n-th of these steps owns the n-th header.
+// If the counts differ, no boundary is certain. The runner's own steps print no header, and a header
+// right after a start-action line belongs to a command inside a composite action.
+function stepSections(lines, steps) {
+  const ran = steps.filter((step) => step.conclusion !== "skipped" &&
+    !/^(?:Set up job|Initialize containers|Stop containers|Complete job|(?:Pre|Post) .+|(?:Build|Pull) \S+\/\S+)$/.test(step.name));
+  const headers = lines.flatMap((line, index) =>
+    /^\S+Z ##\[group\]Run /.test(line) && !/^\S+Z ##\[start-action /.test(lines[index - 1]) ? [index] : []);
+  return new Map(ran.length === headers.length
+    ? ran.map((step, index) => [step, lines.slice(headers[index], headers[index + 1])]) : []);
 }
 
 function meaningfulDiagnosis(text, run, stepName = null) {
@@ -467,7 +469,8 @@ function meaningfulDiagnosis(text, run, stepName = null) {
   const nonempty = lines.filter((line) => line.trim());
   if (nonempty.length && nonempty.every((line) =>
     /^(?:CVE-\d{4}-\d+ |GHSA-[\w-]+ |FAILED .+ - .+|E +.+|(?:\w*Error|Exception|ERROR|FATAL): .+)/.test(line) &&
-    !/Process completed with exit code|process .*failed with exit code/i.test(line))) return {messages: nonempty};
+    !/Process completed with exit code/i.test(line) &&
+    !/^process .*failed with exit code/i.test(line.slice(line.search(/process /i))))) return {messages: nonempty};
   return null;
 }
 
@@ -476,16 +479,24 @@ function jobDiagnosis(log, job, run) {
   const lines = log.replace(/\x1b\[[0-9;]*m/g, "").split("\n");
   const steps = (job.steps || []).filter((step) => FAILED.has(step.conclusion));
   const sections = steps.length ? steps : [null];
+  const ownLines = stepSections(lines, job.steps || []);
   const diagnostics = [];
   for (const step of sections) {
     let selected = lines;
     if (step?.started_at && step?.completed_at) {
       const start = Date.parse(step.started_at), end = Date.parse(step.completed_at) + 1000;
       if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
-      selected = dropPreviousStep(lines.filter((line) => {
+      const inTime = (line) => {
         const timestamp = line.match(/^\d{4}-\d\d-\d\dT[\d:.]+Z/);
         return timestamp && Date.parse(timestamp[0]) >= start && Date.parse(timestamp[0]) < end;
-      }), start);
+      };
+      // Notebook diagnosis finds and validates its own step headers.
+      if (run?.name !== NOTEBOOK_WORKFLOW) {
+        selected = ownLines.get(step);
+        if (!selected || !inTime(selected[0]) ||
+            !selected.some((line) => /^\S+Z ##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line))) return null;
+      }
+      selected = selected.filter(inTime);
     } else if (sections.length > 1) return null;
     const text = selected.map((line) => line.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s?/, "")).join("\n").trim();
     const diagnosis = meaningfulDiagnosis(text, run, step?.name || null);
