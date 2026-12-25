@@ -394,7 +394,7 @@ initialize_mysql_data_dir() {
     fi
 
     defaults_opt="$(mariadb_server_defaults_option)"
-    "${init_cmd[@]}" "${defaults_opt}" --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1
+    "${init_cmd[@]}" "${defaults_opt}" --basedir=/usr --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1
 }
 
 mariadb_server_defaults_option() {

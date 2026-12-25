@@ -143,6 +143,12 @@ mariadb_options.load_options(
     os.path.basename(sys.argv[0]),
     ("mysqld", "mariadbd", "server", "client-server", "mariadb-install-db", "mysql_install_db"),
 )
+if len(sys.argv) < 3 or sys.argv[2] != "--basedir=/usr":
+    sys.exit(
+        f"{os.path.basename(sys.argv[0])}: expected --basedir=/usr immediately after defaults option"
+    )
+with open("install-args", "a") as stream:
+    stream.write(" ".join(sys.argv[1:]) + "\\n")
 data = next(arg.partition("=")[2] for arg in sys.argv if arg.startswith("--datadir="))
 with open("initializations", "a") as stream:
     stream.write("init\\n")
@@ -882,6 +888,9 @@ def test_mariadb_setup_ignores_user_option_files_and_keeps_system_config(contain
     assert container.lines("db-setups") == ["setup"]
 
     loads = parse_option_loads(container)
+    assert container.lines("install-args") == [
+        "--defaults-file=etc/mysql/my.cnf --basedir=/usr --user=mysql --datadir=var/lib/mysql"
+    ]
     for program in ("mariadb-install-db", "mariadbd"):
         assert loads[program] == [{
             "first": "--defaults-file=etc/mysql/my.cnf",
@@ -905,6 +914,9 @@ def test_mariadb_setup_falls_back_to_no_defaults_when_system_config_is_missing(c
     assert container.lines("db-setups") == ["setup"]
 
     loads = parse_option_loads(container)
+    assert container.lines("install-args") == [
+        "--no-defaults --basedir=/usr --user=mysql --datadir=var/lib/mysql"
+    ]
     for program in ("mariadb-install-db", "mariadbd", "mariadb-admin", "mysql"):
         assert loads[program]
         assert all(
@@ -926,6 +938,9 @@ def test_mysql_install_db_fallback_also_ignores_user_option_files(container):
 
     loads = parse_option_loads(container)
     assert "mariadb-install-db" not in loads
+    assert container.lines("install-args") == [
+        "--defaults-file=etc/mysql/my.cnf --basedir=/usr --user=mysql --datadir=var/lib/mysql"
+    ]
     assert loads["mysql_install_db"] == [{
         "first": "--defaults-file=etc/mysql/my.cnf",
         "files": "etc/mysql/my.cnf",
