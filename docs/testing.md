@@ -13,7 +13,9 @@ The optional [Kasm image](architecture/kasm.md) has a separate runtime smoke
 test: `bash scripts/verify_kasm_image.sh IMAGE`. It starts a desktop, runs
 `tests/container/test_kasm_workspace.py`, and recreates the container to check
 home persistence. Its checkout tests run with
-`pytest tests/unit/test_kasm_workspace.py`. The ordinary smoke test disables
+`pytest tests/unit/test_kasm_workspace.py`; they also execute the custom startup
+hook against an empty persisted home and require it to launch both the Jupyter
+and LXDE commands. The ordinary smoke test disables
 CVMFS. The explicit `--science` option launches a privileged container and
 also runs `tests/container/test_kasm_science.py`, which checks CVMFS-backed FSL
 arithmetic through nested Apptainer. Kasm platform lifecycle checks still
