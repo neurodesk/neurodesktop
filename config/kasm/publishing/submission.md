@@ -8,7 +8,7 @@ Proposed distribution: `ghcr.io/neurodesk/neurodesktop-kasm`, Linux amd64, Kasm 
 
 ## Integration for review
 
-The image derives from Neurodesktop on Ubuntu 24.04. It copies Kasm startup components and the installed KasmVNC package from the digest-pinned `kasmweb/core-ubuntu-noble:1.19.0` donor in the Dockerfile. It runs as UID 1000, serves the desktop on HTTPS port 6901, and keeps Jupyter on loopback inside the session. Persistent profiles use `/home/kasm-user`.
+The image derives from Neurodesktop on Ubuntu 26.04. It copies Kasm startup components from the digest-pinned `kasmweb/core-ubuntu-noble:1.19.0` donor in the Dockerfile and installs the checksum-pinned KasmVNC package that Kasm publishes for Ubuntu 26.04. It runs as UID 1000, serves the desktop on HTTPS port 6901, and keeps Jupyter on loopback inside the session. Persistent profiles use `/home/kasm-user`.
 
 The source bundle contains the actual Dockerfile, startup scripts, license, and runtime tests. Run `source/build.sh` to build its candidate. This differs from workspaces-images' usual Kasm-core final base. Maintainer feedback is requested on accepting an externally maintained image or adapting this source into the upstream build pipeline. No generated upstream CI entry is included because its base assumptions would be incorrect for this derivative.
 

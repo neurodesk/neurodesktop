@@ -3,7 +3,7 @@ title: Publishing the Kasm workspace
 description: Release artifacts, verification gates, and the official catalog proposal.
 parent: kasm.md
 status: current
-last-reviewed: 2026-09-21
+last-reviewed: 2026-12-25
 ---
 
 # Publishing the Kasm workspace
@@ -21,12 +21,14 @@ The screenshot shows the development image running ITK-SNAP with the FSL MNI152 
 
 ## Prepare a candidate
 
-Use a publicly pullable Neurodesktop Ubuntu 24.04 digest, not a local image ID. The public `amd64` manifest resolved on 2026-09-19 to the digest below. This base has not yet passed the derivative's release workflow.
+Use a publicly pullable Neurodesktop Ubuntu 26.04 digest, not a local image ID. The Kasm build refuses any other Ubuntu release, so images from before 2026-10-16 no longer work. The first command below resolves the current public `amd64` image.
 
 ```bash
+digest=$(docker buildx imagetools inspect \
+  ghcr.io/neurodesk/neurodesktop:amd64 --format '{{.Manifest.Digest}}')
 python3 scripts/prepare_kasm_submission.py \
-  --image ghcr.io/neurodesk/neurodesktop-kasm:1.19.0-20260919.1 \
-  --base-image ghcr.io/neurodesk/neurodesktop@sha256:80417277ff8062aba9029df7553ce406ab0719ffd8e154f90f5248052a7b743d \
+  --image "ghcr.io/neurodesk/neurodesktop-kasm:1.19.0-$(date -u +%Y%m%d).1" \
+  --base-image "ghcr.io/neurodesk/neurodesktop@$digest" \
   --uncompressed-size-mb 11330 \
   --output /tmp/neurodesktop-kasm-submission
 cd /tmp/neurodesktop-kasm-submission

@@ -19,10 +19,15 @@ These settings apply to the separate [Kasm image](architecture/kasm.md):
 
 - `NEURODESKTOP_IMAGE`: build argument selecting the existing Neurodesktop
   base image. Pass a release tag or digest explicitly for reproducible builds.
-- `KASM_IMAGE`: build argument selecting the Kasm runtime donor. The Kasm
-  Dockerfile pins the tested Ubuntu Noble 1.19.0 image by digest.
+- `KASM_IMAGE`: build argument selecting the image that supplies Kasm's startup
+  services. The Kasm Dockerfile pins the tested 1.19.0 image by digest.
+- `KASMVNC_VERSION` and `KASMVNC_AMD64_SHA256`: build arguments selecting the
+  KasmVNC release and the checksum of its Ubuntu 26.04 amd64 package. Change
+  them together.
 - `VNC_PW`: required session password, supplied by Kasm Workspaces or by the
   user when running standalone. There is no image default password.
+- `VNC_VIEW_ONLY_PW`: has no effect. Kasm's 1.19.0 startup script gives the
+  read-only `kasm_viewer` account the same password as `VNC_PW`.
 - `VNC_RESOLUTION`: initial desktop size, default `1280x800`.
 - `NO_VNC_PORT`: KasmVNC HTTPS port, default `6901`.
 - `KASM_SVC_*`: upstream Kasm service switches. Printer, smartcard, gamepad,
