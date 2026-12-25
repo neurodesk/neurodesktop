@@ -1476,3 +1476,227 @@ def test_hostile_log_is_diagnosed_in_bounded_time(workflow, log):
         input=json.dumps({"runs": [run]}), text=True, capture_output=True, check=True, timeout=30,
     )
     assert len(json.loads(result.stdout)["issues"]) == 1
+
+
+SELF_REPORT_HARNESS = r"""
+const fs = require('node:fs');
+const { reportOperationalRunFailure, reportWorkflowFailure } = require(process.argv[1]);
+const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+const issues = input.issues || [];
+const comments = input.comments || [];
+const calls = [];
+const warnings = [];
+const bot = { login: 'github-actions[bot]' };
+const run = {
+  id: 51825647750,
+  run_attempt: 1,
+  status: 'in_progress',
+  conclusion: null,
+  workflow_id: 999,
+  run_started_at: '2026-12-25T17:59:01Z',
+  updated_at: '2026-12-25T18:03:55Z',
+  name: 'Agentic issue repair',
+  repository: { full_name: 'NeuroDesk/neurodesktop' },
+  event: 'workflow_dispatch',
+  head_branch: 'main',
+  head_sha: 'a'.repeat(40),
+  head_repository: { full_name: 'NeuroDesk/neurodesktop' },
+  pull_requests: [],
+  ...(input.run || {}),
+};
+const jobs = input.jobs || [
+  {
+    id: 1, name: 'repair / prepare', status: 'completed', conclusion: 'success',
+    started_at: '2026-12-25T18:01:37Z', completed_at: '2026-12-25T18:01:53Z', steps: [],
+  },
+  {
+    id: 2, name: 'repair / candidate', status: 'completed', conclusion: 'failure',
+    started_at: '2026-12-25T18:01:57Z', completed_at: '2026-12-25T18:03:54Z',
+    steps: [{ name: 'Verify container mounts and Codex sandbox without credentials', conclusion: 'failure' }],
+  },
+  {
+    id: 3, name: 'repair / publish', status: 'completed', conclusion: 'skipped',
+    started_at: '2026-12-25T18:03:55Z', completed_at: '2026-12-25T18:03:54Z', steps: [],
+  },
+  {
+    id: 4, name: 'repair / report_failure', status: 'in_progress', conclusion: null,
+    started_at: '2026-12-25T18:03:55Z', completed_at: null, steps: [],
+  },
+];
+const rest = {
+  actions: {
+    listJobsForWorkflowRunAttempt() {},
+    async getWorkflowRun(params) {
+      calls.push({ type: 'run', ...params });
+      return { data: run };
+    },
+    async getWorkflowRunAttempt(params) {
+      calls.push({ type: 'attempt', ...params });
+      return { data: run };
+    },
+    async listWorkflowRuns(params) {
+      calls.push({ type: 'history', ...params });
+      return { data: { total_count: 0, workflow_runs: [] } };
+    },
+    async downloadJobLogsForWorkflowRun(params) {
+      calls.push({ type: 'log', ...params });
+      return { data: 'subprocess.TimeoutExpired' };
+    },
+    async createWorkflowDispatch(params) {
+      calls.push({ type: 'dispatch', ...params });
+    },
+  },
+  repos: {
+    async get(params) {
+      calls.push({ type: 'repo', ...params });
+      return { data: { default_branch: 'main' } };
+    },
+    async compareCommitsWithBasehead(params) {
+      calls.push({ type: 'compare', ...params });
+      return { data: { status: 'diverged' } };
+    },
+  },
+  pulls: { list() {} },
+  issues: {
+    listForRepo() {},
+    listComments() {},
+    async get(params) {
+      calls.push({ type: 'issue-get', ...params });
+      if (input.targetError) throw new Error(input.targetError);
+      const found = issues.find(issue => issue.number === params.issue_number);
+      if (!found) throw new Error('Not Found');
+      return { data: found };
+    },
+    async create(params) {
+      calls.push({ type: 'issue', ...params });
+      const issue = { number: issues.length + 100, state: 'open', user: bot, ...params };
+      issues.push(issue);
+      return { data: issue };
+    },
+    async update(params) {
+      calls.push({ type: 'update', ...params });
+      Object.assign(issues.find(issue => issue.number === params.issue_number), params);
+    },
+    async createComment(params) {
+      calls.push({ type: 'comment', ...params });
+      const comment = { id: comments.length + 1, user: bot, ...params };
+      comments.push(comment);
+      return { data: comment };
+    },
+  },
+};
+const github = {
+  rest,
+  async paginate(method, params) {
+    calls.push({ type: 'read', ...params });
+    if (method === rest.actions.listJobsForWorkflowRunAttempt) return jobs;
+    if (method === rest.pulls.list) return [];
+    if (method === rest.issues.listForRepo) return issues;
+    if (method === rest.issues.listComments) return comments.filter(c => c.issue_number === params.issue_number);
+    throw new Error('Unexpected API method');
+  },
+};
+const core = {
+  info() {},
+  warning(message) { warnings.push(message); },
+};
+(async () => {
+  const results = [];
+  const context = {
+    repo: { owner: 'NeuroDesk', repo: 'neurodesktop' },
+    serverUrl: 'https://github.com',
+    runId: run.id,
+    payload: { repository: { default_branch: 'main' } },
+  };
+  for (let index = 0; index < (input.repeat || 1); index++) {
+    results.push(await reportOperationalRunFailure({
+      github, context, core, kind: input.kind ?? 'issue', subject: input.subject ?? '1576', runAttempt: run.run_attempt,
+    }));
+  }
+  if (input.alsoRunCompletedReporter) {
+    results.push(await reportWorkflowFailure({
+      github,
+      context: {
+        ...context,
+        payload: {
+          repository: { default_branch: 'main' },
+          workflow_run: { ...run, status: 'completed', conclusion: 'failure' },
+        },
+      },
+      core,
+      repairEnabled: true,
+    }));
+  }
+  process.stdout.write(JSON.stringify({ issues, comments, calls, results, warnings }));
+})();
+"""
+
+
+def run_self_reporter(**scenario):
+    result = subprocess.run(
+        ["node", "-e", SELF_REPORT_HARNESS, str(SCRIPT)],
+        input=json.dumps(scenario), text=True, capture_output=True, check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def test_bot_dispatched_operational_failure_reports_incident_and_notifies_issue_idempotently():
+    target = {
+        "number": 1576, "state": "open", "user": {"login": "github-actions[bot]"},
+        "labels": [{"name": "bug"}], "body": "CVMFS outage",
+    }
+    output = run_self_reporter(issues=[target], repeat=2, alsoRunCompletedReporter=True)
+
+    ops_issues = [issue for issue in output["issues"] if issue["number"] != 1576]
+    assert len(ops_issues) == 1
+    ops = ops_issues[0]
+    assert ops["title"] == "Agent operation failure - Agentic issue repair - run 51825647750"
+    assert ops["labels"] == ["agentic-operations"]
+    assert "<!-- neurodesktop-workflow-failure: run=51825647750 -->" in ops["body"]
+    assert "<!-- neurodesktop-agentic-operations -->" in ops["body"]
+    # The in-progress report_failure job is excluded so completedAt stays finite.
+    incident_line = ops["body"].split("\n")[1]
+    prefix = "<!-- neurodesktop-incident:v1 "
+    record = json.loads(incident_line[len(prefix):-4])
+    assert record["observations"][0]["completedAt"] is not None
+    assert record["bundle"]["failures"][0]["check"] == {
+        "jobName": "repair / candidate",
+        "failedStepNames": ["Verify container mounts and Codex sandbox without credentials"],
+    }
+    assert not calls_of(output, "dispatch")
+
+    ops_comments = [comment for comment in output["comments"] if comment["issue_number"] == ops["number"]]
+    assert len(ops_comments) == 1
+    assert "Verify container mounts and Codex sandbox without credentials" in ops_comments[0]["body"]
+
+    target_comments = [comment for comment in output["comments"] if comment["issue_number"] == 1576]
+    assert len(target_comments) == 1
+    assert target_comments[0]["body"].startswith("<!-- neurodesktop-agentic-failure: run=51825647750 attempt=1 -->")
+    assert f"Operational failure tracked in #{ops['number']}." in target_comments[0]["body"]
+    assert "/actions/runs/51825647750/attempts/1" in target_comments[0]["body"]
+    assert output["results"][0]["notifiedIssue"] == 1576
+    assert output["results"][-1]["dispatched"] is False
+
+
+def test_bot_dispatched_operational_failure_skips_non_operational_workflow():
+    output = run_self_reporter(run={"name": "Unit tests"})
+    assert output["results"] == [{"skipped": True}]
+    assert output["issues"] == []
+    assert output["comments"] == []
+
+
+@pytest.mark.parametrize("target", [
+    {"number": 1576, "state": "closed", "labels": [{"name": "bug"}]},
+    {"number": 1576, "state": "open", "pull_request": {}, "labels": []},
+    {"number": 1576, "state": "open", "labels": [{"name": "agentic-operations"}]},
+], ids=["closed", "pull-request", "operational"])
+def test_bot_dispatched_operational_failure_only_notifies_open_product_issues(target):
+    output = run_self_reporter(issues=[target])
+    assert len([issue for issue in output["issues"] if issue["number"] != 1576]) == 1
+    assert not [comment for comment in output["comments"] if comment["issue_number"] == 1576]
+
+
+def test_bot_dispatched_operational_failure_warns_without_failing_if_target_lookup_fails():
+    output = run_self_reporter(targetError="target lookup failed")
+    assert len(output["issues"]) == 1
+    assert any("Could not notify issue #1576" in message for message in output["warnings"])

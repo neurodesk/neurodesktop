@@ -26,6 +26,11 @@ default branch. It still records feature-branch failures and related pull
 requests, but the issue worker must not edit the default branch for those
 failures. Agent operational failures are classified separately so they do not
 recursively launch agents to repair their own unavailable authentication or runner.
+Because GitHub Actions suppresses downstream `workflow_run` events for runs
+dispatched with `GITHUB_TOKEN`, [`agentic-worker.yml`](../../.github/workflows/agentic-worker.yml)
+also runs a hosted `report_failure` job when a bot-dispatched `workflow_dispatch`
+run fails. That job reuses the same operational incident markers without secrets
+and posts a non-recursive failure notice on the target open product issue.
 
 The reporter groups unresolved failures only when the workflow ID, head
 repository, exact branch or PR scope, source SHA, and complete failure bundle
@@ -217,7 +222,10 @@ It receives no GitHub publication token or Docker socket. The named Codex
 `worker` permissions profile denies model-tool access to `/codex`, `/proc`,
 and `/output`, denies tool networking, and makes Git metadata read-only.
 Hooks are disabled. Before each model run, a credential-free Docker probe
-checks those restrictions using the actual image. The controller reconstructs
+checks those restrictions using the actual image, allowing 120 seconds per
+attempt with one retry on timeout (never on non-zero exit or credential
+modification) and recording container state and bounded output tails on
+timeout. The controller reconstructs
 the candidate from its exact patch in a clean checkout. A second container
 validates that checkout with no account credentials and no network. Its
 default-branch test suite was snapshotted before the model ran and is mounted
