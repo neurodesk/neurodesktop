@@ -857,11 +857,12 @@ def test_refused_push_names_the_secret_without_exposing_git_output(
         worker.git("push", "origin", f"HEAD:refs/heads/{task['branch']}", cwd=repo)
     if push == "workflow base":
         propose_workflow_change()
-        monkeypatch.setenv("AGENTIC_PUSH_TOKEN", "private-AGENTIC_PUSH_TOKEN")
     monkeypatch.delenv("GIT_ASKPASS", raising=False)
     monkeypatch.delenv("SSH_ASKPASS", raising=False)
-    monkeypatch.setenv("GH_TOKEN", "private-GH_TOKEN")
-    monkeypatch.setenv(secret, f"private-{secret}")
+    for name in ("AGENTIC_PUSH_TOKEN", "AGENTIC_CI_TOKEN", "GH_TOKEN"):
+        monkeypatch.setenv(name, f"private-{name}")
+    if (push, secret) == ("patch", "GH_TOKEN"):
+        monkeypatch.delenv("AGENTIC_PUSH_TOKEN")
     original, headers = worker.command, []
 
     def command(args, **kwargs):
