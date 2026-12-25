@@ -456,6 +456,7 @@ def incident_record(issue):
         bundle = record["bundle"]
         scope = bundle["scope"]
         observations = record["observations"]
+        remote = all(str(failure["diagnosis"]).startswith("remote:") for failure in bundle["failures"])
         if (not re.fullmatch(r"[a-f0-9]{64}", record["key"])
                 or origin["runId"] != int(match[1]) or type(origin["attempt"]) is not int or origin["attempt"] < 1
                 or not re.fullmatch(r"[a-f0-9]{40}", bundle["sourceSHA"])
@@ -467,7 +468,8 @@ def incident_record(issue):
                             and scope["prNumbers"] and all(type(number) is int and number > 0 for number in scope["prNumbers"])))
                 or not observations or not all(type(item["runId"]) is int and item["runId"] > 0
                     and type(item["attempt"]) is int and item["attempt"] > 0
-                    and item["sha"] == bundle["sourceSHA"] for item in observations)
+                    and re.fullmatch(r"[a-f0-9]{40}", item["sha"])
+                    and (remote or item["sha"] == bundle["sourceSHA"]) for item in observations)
                 or not any(item["runId"] == origin["runId"] and item["attempt"] == origin["attempt"] for item in observations)
                 or not bundle["failures"]
                 or not all(isinstance(failure["check"]["jobName"], str)
