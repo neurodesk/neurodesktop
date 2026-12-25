@@ -28,6 +28,7 @@ const WORKFLOWS = new Set([
 
 const FAILED = new Set(["failure", "timed_out"]);
 const BOT = "github-actions[bot]";
+const DISPATCH_RECEIPT = "<!-- neurodesktop-workflow-failure-dispatched:";
 // Image check logs reach 6.8 MB. The log is untrusted, so no part of the diagnosis may take quadratic time.
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const CVMFS_WORKFLOW = "Test cvmfs";
@@ -762,7 +763,7 @@ async function reportWorkflowFailure({ github, context, core, repairEnabled = tr
   if (operational) repairNote = "Agent infrastructure needs attention. Automatic repair is disabled for this report to prevent recursive agent runs.";
   const issueMarker = `<!-- neurodesktop-workflow-failure: run=${run.id} -->`;
   const attemptMarker = `<!-- neurodesktop-workflow-failure-attempt: run=${run.id} attempt=${run.run_attempt} -->`;
-  const dispatchMarker = `<!-- neurodesktop-workflow-failure-dispatched: run=${run.id} attempt=${run.run_attempt} -->`;
+  const dispatchMarker = `${DISPATCH_RECEIPT} run=${run.id} attempt=${run.run_attempt} -->`;
   const runUrl = `${context.serverUrl || "https://github.com"}/${repository}/actions/runs/${run.id}`;
   const bundle = await failureBundle(github, params, run, failedJobs);
   const key = bundle && episodeKey(bundle);
@@ -856,7 +857,11 @@ async function reportWorkflowFailure({ github, context, core, repairEnabled = tr
   const pulls = await github.paginate(github.rest.pulls.list, {...params, state: "open", per_page: 100});
   if (pulls.some((pr) => coveringPull(pr, issue, repository, episode))) return {issue: issue.number, dispatched: false};
 
-  if (operational || cancelledWithoutSteps || !repairEnabled || !trustedHead || !defaultBranchRun || comments.some((comment) => ownsMarker(comment, dispatchMarker))) {
+  // Another agent would only repeat the investigation of a "remote:" symptom.
+  const repairOnce = episode && !revisionBound(episode.bundle);
+  const alreadyDispatched = comments.some((comment) => ownsMarker(comment, dispatchMarker) ||
+    (repairOnce && comment.user?.login === BOT && comment.body?.startsWith(DISPATCH_RECEIPT)));
+  if (operational || cancelledWithoutSteps || !repairEnabled || !trustedHead || !defaultBranchRun || alreadyDispatched) {
     return { issue: issue.number, dispatched: false, operational };
   }
 

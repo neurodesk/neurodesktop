@@ -1172,7 +1172,7 @@ def _cvmfs_run(number, hour, *logs, conclusion="failure", sha="a", mirrors=("mel
     return run
 
 
-def test_cvmfs_host_outage_groups_across_revisions_and_still_dispatches_each_run():
+def test_cvmfs_host_outage_groups_across_revisions_and_starts_one_repair():
     output = run_reporter(runs=[
         _cvmfs_run(1234, 10), _cvmfs_run(1235, 11, sha="b"), _cvmfs_run(1236, 12, sha="c"),
     ])
@@ -1180,7 +1180,33 @@ def test_cvmfs_host_outage_groups_across_revisions_and_still_dispatches_each_run
     comments = "\n".join(comment["body"] for comment in output["comments"])
     assert all(f"/runs/{number}/attempts/1" in comments for number in (1234, 1235, 1236))
     assert "cannot be grouped" not in comments
-    assert len(calls_of(output, "dispatch")) == 3
+    assert [result["dispatched"] for result in output["results"]] == [True, False, False]
+    assert len(calls_of(output, "dispatch")) == 1
+
+
+@pytest.mark.parametrize("first,scenario", [
+    ({}, {"dispatchFailures": 1}), ({"repairEnabled": False}, {}),
+], ids=["dispatch-failed", "repair-disabled"])
+def test_next_failure_of_a_cvmfs_outage_starts_the_repair_that_never_started(first, scenario):
+    output = run_reporter(runs=[
+        {**_cvmfs_run(1234, 10), **first}, _cvmfs_run(1235, 11, sha="b"), _cvmfs_run(1236, 12, sha="c"),
+    ], **scenario)
+    assert len(output["issues"]) == 1
+    assert [result.get("dispatched", False) for result in output["results"]] == [False, True, False]
+
+
+def test_new_cvmfs_outage_after_recovery_starts_its_own_repair():
+    output = run_reporter(runs=[
+        _cvmfs_run(1234, 10), _cvmfs_run(1235, 11, conclusion="success"), _cvmfs_run(1236, 12),
+    ])
+    assert [issue["state"] for issue in output["issues"]] == ["closed", "open"]
+    assert [call["inputs"]["issue-number"] for call in calls_of(output, "dispatch")] == ["100", "101"]
+
+
+def test_untrusted_receipt_cannot_suppress_the_repair_of_a_cvmfs_outage():
+    output = run_reporter(comments=[marker_comment("dispatched", user="contributor", issue=100)],
+                          runs=[_cvmfs_run(1235, 11)])
+    assert output["results"][0] == {"issue": 100, "dispatched": True, "operational": False}
 
 
 def test_cvmfs_outage_longer_than_the_history_bound_stays_one_issue_until_recovery():
@@ -1208,6 +1234,7 @@ def test_repair_worker_accepts_every_occurrence_of_a_grouped_cvmfs_outage():
 def test_changed_cvmfs_outage_opens_its_own_incident(later):
     output = run_reporter(runs=[_cvmfs_run(1234, 10), later])
     assert len(output["issues"]) == 2
+    assert len(calls_of(output, "dispatch")) == 2
     assert all("opaque:" not in issue["body"] for issue in output["issues"])
 
 
