@@ -22,6 +22,8 @@ STATE_FILES = (
     "assoc_usage", "fed_mgr_state", "job_state", "node_state", "resv_state", "trigger_state",
 )
 
+REGISTRATION = "neurodesktop|42"
+
 # Like MariaDB, replaces a leftover socket file only once it is ready to listen.
 MARIADBD = '''
 import os, socket, sys, time
@@ -79,20 +81,29 @@ if os.environ.get("INSTALL") == "fails":
 open(data + "/mysql/complete", "w").close()
 '''
 
-# Slurm 25.11 calls fatal() for a missing state file only if slurmdbd confirmed
+# Slurm 25.11 gets its cluster ID from slurmdbd, which rejects any other, or invents
+# one without it. It calls fatal() for a missing state file only if slurmdbd confirmed
 # the registration. Otherwise it starts without that state, and saves it as empty.
 SLURMCTLD = f'''
 import os, sys
+if os.environ.get("CONTROLLER") == "stopped":
+    sys.exit("stopped before it registered")
 state = "var/spool/slurmctld"
-registered = os.path.exists(state + "/clustername")
+accounting = os.environ["USE_SLURMDBD"] == "1"
+try:
+    registration = open(state + "/clustername").read()
+except FileNotFoundError:
+    registration = None
+if accounting and registration not in (None, "{REGISTRATION}"):
+    sys.exit("fatal: CLUSTER ID MISMATCH")
 missing = [name for name in {STATE_FILES!r} if not os.path.exists(state + "/" + name)]
-if registered and missing and os.environ["USE_SLURMDBD"] == "1":
+if accounting and registration and missing:
     sys.exit("fatal: No " + missing[0] + " file to recover")
 for name in missing:
     open(state + "/" + name, "w").close()
-if not registered:
+if not registration:
     with open(state + "/clustername", "w") as stream:
-        stream.write("neurodesktop|1370")
+        stream.write("{REGISTRATION}" if accounting else "neurodesktop|1370")
 '''
 
 
@@ -154,12 +165,12 @@ class Container:
         """Return 0 when the server answers, 3 when setup gave up on it."""
         return self.finish(self.mariadb_script(before), **env)
 
-    def start_slurmctld(self, use_slurmdbd=1):
+    def start_slurmctld(self, use_slurmdbd=1, **env):
         functions = self.section("node_has_bad_state() {", "start_slurmd() {")
         launch = self.section("if pgrep -x slurmctld >/dev/null 2>&1; then\n    scontrol",
                               "if pgrep -x slurmd ")
         return self.finish(f"SLURM_CONF_PATH=slurm.conf\n{functions}\n{launch}",
-                           USE_SLURMDBD=str(use_slurmdbd))
+                           USE_SLURMDBD=str(use_slurmdbd), **env)
 
     def finish(self, script, **env):
         # The status file outlives the shell, which keeps running so that its
@@ -306,7 +317,7 @@ def test_unreadable_directory_is_not_taken_for_an_empty_one(container, recorded_
 def write_state(container, *names):
     for name in names:
         (container.state / name).write_text(f"saved {name}")
-    (container.state / "clustername").write_text("neurodesktop|42")
+    (container.state / "clustername").write_text(REGISTRATION)
 
 
 @pytest.mark.parametrize("saved", [
@@ -328,7 +339,7 @@ def test_controller_keeps_a_complete_state_directory(container):
     assert status == 0, output
     for name in STATE_FILES:
         assert (container.state / name).read_text() == f"saved {name}"
-    assert (container.state / "clustername").read_text() == "neurodesktop|42"
+    assert (container.state / "clustername").read_text() == REGISTRATION
 
 
 @pytest.mark.parametrize("use_slurmdbd", [1, 0])
@@ -359,7 +370,7 @@ def test_controller_does_not_start_without_a_queue_it_could_not_restore(containe
     assert status != 0, output
     assert not (container.state / "job_state").exists()
     assert (container.state / "job_state.old").read_text() == "queued jobs"
-    assert (container.state / "clustername").read_text() == "neurodesktop|42"
+    assert (container.state / "clustername").read_text() == REGISTRATION
 
 
 def test_controller_keeps_the_newer_of_two_saves(container):
@@ -370,9 +381,32 @@ def test_controller_keeps_the_newer_of_two_saves(container):
     assert (container.state / "job_state").read_text() == "saved job_state"
 
 
+def test_controller_keeps_its_cluster_id_when_its_recovery_is_interrupted(container):
+    # Stopped again before it registered, then up without accounting for long
+    # enough to save its complete state, then with accounting again.
+    write_state(container, "node_state")
+    status, output = container.start_slurmctld(CONTROLLER="stopped")
+    assert status != 0, output
+    for use_slurmdbd in (0, 1):
+        status, output = container.start_slurmctld(use_slurmdbd)
+        assert status == 0, output
+        assert (container.state / "clustername").read_text() == REGISTRATION
+
+
+def test_controller_recovery_can_be_interrupted_repeatedly(container):
+    write_state(container, "node_state")
+    for use_slurmdbd in (1, 0, 1, 1, 0):
+        status, output = container.start_slurmctld(use_slurmdbd, CONTROLLER="stopped")
+        assert status != 0, output
+    status, output = container.start_slurmctld()
+    assert status == 0, output
+    assert (container.state / "clustername").read_text() == REGISTRATION
+    assert (container.state / "node_state").read_text() == "saved node_state"
+
+
 def test_controller_keeps_its_cluster_id_without_accounting(container):
     # Without slurmdbd to supply it, Slurm would invent an ID that the database
     # rejects once accounting is back.
     write_state(container, "node_state")
     container.start_slurmctld(use_slurmdbd=0)
-    assert (container.state / "clustername").read_text() == "neurodesktop|42"
+    assert (container.state / "clustername").read_text() == REGISTRATION

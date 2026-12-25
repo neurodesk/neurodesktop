@@ -906,10 +906,13 @@ node_has_bad_state() {
 # slurmctld also writes "clustername" when it first registers with slurmdbd, but
 # some of these files only at its first checkpoint, five minutes later, or on a
 # clean exit, which stopping the container does not give it. It then refuses to
-# start. A file without an ".old" copy was never saved, so nothing is lost. Forget
-# the registration then: slurmdbd supplies the same cluster ID again.
+# start. A file without an ".old" copy was never saved, so nothing is lost. Set the
+# registration aside then: slurmdbd supplies the same cluster ID again. If another
+# stop comes first and accounting is off next time, it is needed again. slurmctld
+# would invent an ID instead, which slurmdbd rejects once it is back.
 prepare_slurmctld_state() {
     local state_dir=/var/spool/slurmctld name state_file never_saved=0
+    local registration="${state_dir}/clustername"
 
     for name in assoc_usage fed_mgr_state job_state node_state resv_state trigger_state; do
         state_file="${state_dir}/${name}"
@@ -923,8 +926,12 @@ prepare_slurmctld_state() {
             never_saved=1
         fi
     done
-    if [ "${never_saved}" -eq 1 ] && [ "${USE_SLURMDBD}" -eq 1 ]; then
-        rm -f "${state_dir}/clustername"
+    if [ "${USE_SLURMDBD}" -eq 1 ]; then
+        if [ "${never_saved}" -eq 1 ] && [ -e "${registration}" ]; then
+            mv -f "${registration}" "${registration}.old"
+        fi
+    elif [ ! -e "${registration}" ] && [ -e "${registration}.old" ]; then
+        mv "${registration}.old" "${registration}"
     fi
 }
 
