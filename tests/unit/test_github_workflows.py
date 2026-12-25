@@ -8,9 +8,9 @@ from pathlib import Path
 from testlib import repo_path
 
 
-JUPYTER_TEST_WORKFLOW = repo_path(".github/workflows/jupyter_test_main.yml")
+JUPYTER_TEST_WORKFLOW = repo_path(".github/workflows/_jupyter_test_instance.yml")
 FSL_TERMINAL_PROBE = repo_path(".github/workflows/run_fsl_terminal_probe.sh")
-NOTEBOOK_TEST_WORKFLOW = repo_path(".github/workflows/notebook_(FSL_bet)_workflow.yml")
+NOTEBOOK_TEST_WORKFLOW = repo_path(".github/workflows/_notebook_fsl_bet_instance.yml")
 CODESPELL_WORKFLOW = repo_path(".github/workflows/codespell.yml")
 
 

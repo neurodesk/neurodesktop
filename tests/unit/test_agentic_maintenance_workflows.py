@@ -129,17 +129,23 @@ def test_review_runs_only_for_coderabbit_on_owned_agent_prs():
 
 
 def test_reporter_catalog_covers_each_top_level_test_deployment_and_agent_workflow():
+    import yaml
+
     reporter = source('report-workflow-failure.yml')
     # self-hosted-runner-test.yml probes the cluster's runner pool; its failures
     # belong to the cluster team, not to a repository repair.
     excluded = {
-        'agentic-worker.yml', 'report-workflow-failure.yml', 'on-opening-issue.yml',
-        'self-hosted-runner-test.yml',
+        'report-workflow-failure.yml', 'on-opening-issue.yml', 'self-hosted-runner-test.yml',
     }
     for path in WORKFLOWS.glob('*.yml'):
         if path.name in excluded:
             continue
-        name = re.search(r'^name: (.+)$', path.read_text(), re.M).group(1).strip('"\'')
+        workflow = path.read_text()
+        # PyYAML reads the `on` key as True. A workflow that is only called has no
+        # run of its own: its failures reach the reporter through its caller's run.
+        if list(yaml.safe_load(workflow)[True]) == ['workflow_call']:
+            continue
+        name = re.search(r'^name: (.+)$', workflow, re.M).group(1).strip('"\'')
         assert f'- {name}\n' in reporter, path.name
 
 
