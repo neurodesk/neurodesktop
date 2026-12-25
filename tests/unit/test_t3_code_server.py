@@ -798,7 +798,7 @@ def test_readiness_waits_for_http_after_tcp_listener_opens(tmp_path):
     asyncio.run(scenario())
 
 
-# Answers only after SLOW_START seconds, and exits at once while FAIL_FLAG exists,
+# Does not answer while HOLD_FLAG exists, and exits at once while FAIL_FLAG exists,
 # standing in for a T3 server that is slow or broken under load.
 SLOW_T3 = """#!/usr/bin/env python3
 import os, signal, socket, subprocess, sys, time
@@ -806,7 +806,8 @@ sys.exit(1) if os.path.exists(os.environ["FAIL_FLAG"]) else None
 helper = subprocess.Popen(["sleep", "60"])
 with open(os.environ["SPAWN_LOG"], "a") as log:
     log.write(f"spawn {os.getpid()} {helper.pid}\\n")
-time.sleep(float(os.environ["SLOW_START"]))
+while os.path.exists(os.environ["HOLD_FLAG"]):
+    time.sleep(0.01)
 host = sys.argv[sys.argv.index("--host") + 1]
 port = int(sys.argv[sys.argv.index("--port") + 1])
 sock = socket.socket()
@@ -822,7 +823,7 @@ while True:
 """
 
 
-def _slow_t3(tmp_path, monkeypatch, *, slow_start, failing):
+def _slow_t3(tmp_path, monkeypatch, *, failing):
     supervisor = _supervisor_module()
     executable = tmp_path / "slow-t3"
     executable.write_text(SLOW_T3, encoding="utf-8")
@@ -832,17 +833,18 @@ def _slow_t3(tmp_path, monkeypatch, *, slow_start, failing):
         fail_flag.touch()
     monkeypatch.setenv("FAIL_FLAG", str(fail_flag))
     monkeypatch.setenv("SPAWN_LOG", str(spawn_log))
-    monkeypatch.setenv("SLOW_START", str(slow_start))
+    monkeypatch.setenv("HOLD_FLAG", str(tmp_path / "hold"))
     environment = _policy_environment(tmp_path, executable)
     return supervisor, environment, fail_flag, spawn_log
 
 
 def test_startup_timeout_lets_a_slow_server_finish_its_first_start(tmp_path, monkeypatch):
     """A loaded host can take longer than the old fixed 20 second deadline."""
-    # Too slow to answer during the short limit, even if this process stalls.
     supervisor, environment, _flag, spawn_log = _slow_t3(
-        tmp_path, monkeypatch, slow_start=60, failing=False
+        tmp_path, monkeypatch, failing=False
     )
+    hold_flag = tmp_path / "hold"
+    hold_flag.touch()
 
     async def start(timeout):
         policy = supervisor.policy_from_environment(
@@ -852,13 +854,23 @@ def test_startup_timeout_lets_a_slow_server_finish_its_first_start(tmp_path, mon
         service = supervisor.T3Supervisor(policy, restart_limit=2)
         wait_for_listener = service._wait_for_listener
 
-        async def wait_for_listener_once_logged():
+        async def answer_after_one_second():
+            await asyncio.sleep(1)
+            hold_flag.unlink()
+
+        async def wait_for_slow_listener():
             # A loaded host can need more than 0.3 seconds to start the interpreter.
             while not (spawn_log.exists() and f"spawn {service.pid} " in spawn_log.read_text()):
                 await asyncio.sleep(0.01)
-            return await wait_for_listener()
+            # This task first runs when the supervisor waits, after its own clock has started.
+            answer = asyncio.create_task(answer_after_one_second())
+            try:
+                return await wait_for_listener()
+            finally:
+                answer.cancel()
+                hold_flag.touch()
 
-        service._wait_for_listener = wait_for_listener_once_logged
+        service._wait_for_listener = wait_for_slow_listener
         service.start()
         try:
             await service.wait_ready(timeout=15)
@@ -874,7 +886,6 @@ def test_startup_timeout_lets_a_slow_server_finish_its_first_start(tmp_path, mon
         for pid in line.split()[1:]:
             _assert_exited(int(pid))
     spawn_log.unlink()
-    monkeypatch.setenv("SLOW_START", "1")
     assert asyncio.run(start("10")) is supervisor.ServiceState.READY
     assert spawn_log.read_text().count("spawn") == 1
 
@@ -882,7 +893,7 @@ def test_startup_timeout_lets_a_slow_server_finish_its_first_start(tmp_path, mon
 def test_waiting_covers_every_retry_rather_than_one_startup_timeout(tmp_path, monkeypatch):
     """Readiness waiters must see the final outcome after backoff, not give up early."""
     supervisor, environment, fail_flag, _log = _slow_t3(
-        tmp_path, monkeypatch, slow_start=0, failing=True
+        tmp_path, monkeypatch, failing=True
     )
     policy = supervisor.policy_from_environment(
         {**environment, "NEURODESKTOP_T3_CODE_STARTUP_TIMEOUT": "2"}, euid=os.geteuid()
@@ -905,7 +916,7 @@ def test_parked_sidecar_restarts_without_touching_other_processes(tmp_path, monk
     import subprocess
 
     supervisor, environment, fail_flag, _log = _slow_t3(
-        tmp_path, monkeypatch, slow_start=0, failing=True
+        tmp_path, monkeypatch, failing=True
     )
     policy = supervisor.policy_from_environment(environment, euid=os.geteuid())
     kernel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -937,7 +948,7 @@ def test_waiters_follow_a_restart_after_a_ready_server_exits(tmp_path, monkeypat
     import signal
 
     supervisor, environment, _flag, _log = _slow_t3(
-        tmp_path, monkeypatch, slow_start=0, failing=False
+        tmp_path, monkeypatch, failing=False
     )
     policy = supervisor.policy_from_environment(environment, euid=os.geteuid())
 
@@ -979,7 +990,7 @@ def test_unusable_state_directory_parks_instead_of_hanging_waiters(tmp_path):
 def test_unexpected_failure_parks_so_retry_recovers_after_repair(tmp_path, monkeypatch):
     """A RecursionError from deeply nested settings must not need a Jupyter restart."""
     supervisor, environment, _flag, _log = _slow_t3(
-        tmp_path, monkeypatch, slow_start=0, failing=False
+        tmp_path, monkeypatch, failing=False
     )
     policy = supervisor.policy_from_environment(environment, euid=os.geteuid())
     prepare = supervisor.prepare_startup_settings
@@ -1019,7 +1030,7 @@ def _assert_exited(pid):
 def test_retry_at_the_first_parked_instant_really_restarts(tmp_path, monkeypatch):
     """PARKED must not be visible while the failed task is still cleaning up."""
     supervisor, environment, _flag, _log = _slow_t3(
-        tmp_path, monkeypatch, slow_start=0, failing=False
+        tmp_path, monkeypatch, failing=False
     )
     policy = supervisor.policy_from_environment(environment, euid=os.geteuid())
 
