@@ -32,7 +32,7 @@ const BOT = "github-actions[bot]";
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const CVMFS_WORKFLOW = "Test cvmfs";
 const CVMFS_MOUNT_ERROR_RE = /^##\[error\]Cannot read a mounted CVMFS repository at \/cvmfs\/(\S+); inventory comparison was not run\.$/;
-const CVMFS_CLIENT_FAILURE_RE = /\bcvmfs2(?:\[\d+\])?: \((\S+)\) (failed to [\s\S]+)$/i;
+const CVMFS_CLIENT_FAILURE_RE = /\bcvmfs2(?:\[\d+\])?: \((\S+)\) (failed to [\s\S]+)/i;
 const CVMFS_HOST_FAILURE_RE = /^failed to download repository manifest \(\d+ - host [^()]+\)$/;
 const NOTEBOOK_WORKFLOW = "JupyterHub Notebook Testing (All instances)";
 const NOTEBOOK_EXECUTION_STEP = "Create and Execute FSL Notebook";
@@ -49,7 +49,7 @@ const NOTEBOOK_DIAGNOSTIC_PATTERNS = [
 ];
 
 function extractNotebookStepBody(lines, headerStartPattern) {
-  const headerShellPattern = /^shell: \/\S+.*$/;
+  const headerShellPattern = /^shell: \/\S.*$/;
   const headerEnvEntryPattern = /^  [A-Za-z_][A-Za-z0-9_]*:.*$/;
   const headerForbiddenEnvPattern = /^  (?:ERROR|FATAL):/;
   const matches = [];
@@ -307,17 +307,35 @@ function pytestSections(lines) {
   return lines.slice(start, end).join("\n").trim().replace(/\bndenv[0-9a-f]{12}\b/g, "ndenv<random>");
 }
 
+function isDuring(step, line) {
+  const at = Date.parse(line.match(/^\d{4}-\d\d-\d\dT[\d:.]+Z/)?.[0]);
+  return at >= Date.parse(step.started_at) && at < Date.parse(step.completed_at) + 1000;
+}
+
 // GitHub reports step times in whole seconds, so a time window also holds output of the steps around it.
 // Every step that ran prints one top-level Run header, so the n-th of these steps owns the n-th header.
-// If the counts differ, no boundary is certain. The runner's own steps print no header, and a header
-// right after a start-action line belongs to a command inside a composite action.
+// The runner's own steps print none, and composite actions print theirs between start and end markers.
+// If the counts or times disagree, no boundary is certain.
 function stepSections(lines, steps) {
-  const ran = steps.filter((step) => step.conclusion !== "skipped" &&
-    !/^(?:Set up job|Initialize containers|Stop containers|Complete job|(?:Pre|Post) .+|(?:Build|Pull) \S+\/\S+)$/.test(step.name));
-  const headers = lines.flatMap((line, index) =>
-    /^\S+Z ##\[group\]Run /.test(line) && !/^\S+Z ##\[start-action /.test(lines[index - 1]) ? [index] : []);
-  return new Map(ran.length === headers.length
-    ? ran.map((step, index) => [step, lines.slice(headers[index], headers[index + 1])]) : []);
+  const ran = steps.filter(({conclusion, name}) => conclusion !== "skipped" &&
+    !/^(?:Set up job|Initialize containers|Stop containers|Complete job|(?:Pre|Post) .+|(?:Build|Pull) [^\s/]+\/\S+)$/.test(name));
+  const headers = [];
+  let depth = 0;
+  lines.forEach((line, index) => {
+    if (/^\S+Z ##\[start-action /.test(line)) depth++;
+    else if (/^\S+Z ##\[end-action /.test(line)) depth--;
+    else if (depth === 0 && /^\S+Z ##\[group\]Run /.test(line)) headers.push(index);
+  });
+  if (ran.length !== headers.length || !ran.every((step, index) => isDuring(step, lines[headers[index]]))) return new Map();
+  return new Map(ran.map((step, index) => [step, lines.slice(headers[index], headers[index + 1])]));
+}
+
+// A step's output is complete if it has an exit line and no text without a time from the step.
+// Output of the runner's own steps can follow that of the last step.
+function completeOutput(section, step) {
+  const output = section.slice(0, section.findLastIndex((line) => isDuring(step, line)) + 1).filter((line) => line.trim());
+  return output.every((line) => isDuring(step, line)) &&
+    output.some((line) => /^\S+Z ##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line)) ? output : null;
 }
 
 function meaningfulDiagnosis(text, run, stepName = null) {
@@ -363,7 +381,7 @@ function meaningfulDiagnosis(text, run, stepName = null) {
     if (exit < 0 || lines[exit] !== "##[error]Process completed with exit code 2.") return null;
     const headerStartPattern = /^##\[group\]Run \/bin\/bash \.github\/workflows\/test_objectstorage\.sh(?:\s+https?:\/\/\S+)?$/;
     const headerCommandPattern = /^\/bin\/bash \.github\/workflows\/test_objectstorage\.sh(?:\s+https?:\/\/\S+)?$/;
-    const headerShellPattern = /^shell: \/\S+.*$/;
+    const headerShellPattern = /^shell: \/\S.*$/;
     const headerEnvEntryPattern = /^  [A-Z][A-Z0-9_]*:.*$/;
     const headerForbiddenEnvPattern = /^  (?:ERROR|FATAL):/;
     const debugPattern = /^\[DEBUG\] \S+\.simg exists in https?:\/\/\S+$/;
@@ -470,13 +488,14 @@ function meaningfulDiagnosis(text, run, stepName = null) {
   if (nonempty.length && nonempty.every((line) =>
     /^(?:CVE-\d{4}-\d+ |GHSA-[\w-]+ |FAILED .+ - .+|E +.+|(?:\w*Error|Exception|ERROR|FATAL): .+)/.test(line) &&
     !/Process completed with exit code/i.test(line) &&
-    !/^process .*failed with exit code/i.test(line.slice(line.search(/process /i))))) return {messages: nonempty};
+    !/process /i.test(line.split(/failed with exit code/i).slice(0, -1).join("\n")))) return {messages: nonempty};
   return null;
 }
 
 function jobDiagnosis(log, job, run) {
   if (Buffer.byteLength(log) > MAX_LOG_BYTES) return null;
-  const lines = log.replace(/\x1b\[[0-9;]*m/g, "").split("\n");
+  // GitHub joins large logs from parts that each start with a byte order mark.
+  const lines = log.replace(/^\ufeff|\x1b\[[0-9;]*m/gm, "").split("\n");
   const steps = (job.steps || []).filter((step) => FAILED.has(step.conclusion));
   const sections = steps.length ? steps : [null];
   const ownLines = stepSections(lines, job.steps || []);
@@ -486,17 +505,9 @@ function jobDiagnosis(log, job, run) {
     if (step?.started_at && step?.completed_at) {
       const start = Date.parse(step.started_at), end = Date.parse(step.completed_at) + 1000;
       if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
-      const inTime = (line) => {
-        const timestamp = line.match(/^\d{4}-\d\d-\d\dT[\d:.]+Z/);
-        return timestamp && Date.parse(timestamp[0]) >= start && Date.parse(timestamp[0]) < end;
-      };
       // Notebook diagnosis finds and validates its own step headers.
-      if (run?.name !== NOTEBOOK_WORKFLOW) {
-        selected = ownLines.get(step);
-        if (!selected || !inTime(selected[0]) ||
-            !selected.some((line) => /^\S+Z ##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line))) return null;
-      }
-      selected = selected.filter(inTime);
+      selected = run?.name === NOTEBOOK_WORKFLOW ? lines.filter((line) => isDuring(step, line)) : completeOutput(ownLines.get(step) || [], step);
+      if (!selected) return null;
     } else if (sections.length > 1) return null;
     const text = selected.map((line) => line.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s?/, "")).join("\n").trim();
     const diagnosis = meaningfulDiagnosis(text, run, step?.name || null);
