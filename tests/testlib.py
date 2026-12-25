@@ -152,6 +152,17 @@ def run_cmd_streams(cmd, cwd=None, env=None, timeout=None):
     return process.returncode, process.stdout.strip(), process.stderr.strip()
 
 
+def process_running(pid):
+    """Return whether *pid* is running. A dead (X) or zombie (Z) process has exited."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as stat:
+            fields = stat.read().rsplit(")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        # A process reaped after the open makes the read raise ProcessLookupError.
+        return False
+    return fields[0] not in ("X", "Z")
+
+
 @contextmanager
 def reserved_tcp_ports(count):
     """Hold distinct loopback ports until callers close them or the scope exits."""
