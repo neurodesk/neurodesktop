@@ -34,9 +34,17 @@ Complete Trivy finding tables, pytest failure sections, exit-2
 object-storage missing-entry reports, and structured JupyterHub FSL notebook
 execution and report failures supply diagnostic identity (still scoped
 to the same source SHA and failure bundle). Successful setup output, runner IDs, and run-specific image tags do
-not define a failure. Missing, oversized, incomplete, or unrecognized diagnostics
+not define a failure. The random `ndenv` account names of the multiuser Slurm
+check are ignored too. Missing, oversized, incomplete, or unrecognized diagnostics
 remain specific to the run and attempt. A different SHA or failure bundle can
 create a separate incident even when a human later identifies a shared cause.
+
+Diagnosis reads only the output of the failed steps, from job logs of up to
+16 MiB. Image check logs reach 6.8 MB because they include the image build. A
+larger log counts as oversized. The log is untrusted, so the parser must take
+time proportional to its size. GitHub reports step times in whole seconds, so
+the first second of a failed step can also hold the end of the previous step.
+The reporter starts at the last top-level `Run` header in that second.
 
 A CVMFS mount failure is the one exception to the SHA rule. When the client
 consistently reports one failure on the mirror's side of the manifest download,

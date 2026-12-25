@@ -28,6 +28,8 @@ const WORKFLOWS = new Set([
 
 const FAILED = new Set(["failure", "timed_out"]);
 const BOT = "github-actions[bot]";
+// Image check logs reach 6.8 MB. The log is untrusted, so diagnosis must stay linear in its size.
+const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const CVMFS_WORKFLOW = "Test cvmfs";
 const CVMFS_MOUNT_ERROR_RE = /^##\[error\]Cannot read a mounted CVMFS repository at \/cvmfs\/(\S+); inventory comparison was not run\.$/;
 const CVMFS_CLIENT_FAILURE_RE = /\bcvmfs2(?:\[\d+\])?: \((\S+)\) (failed to .+)$/i;
@@ -295,6 +297,27 @@ function observationOf(run, jobs) {
   };
 }
 
+// Scans by line because one expression over the whole text takes quadratic time on hostile output.
+function pytestSections(lines) {
+  const start = lines.findIndex((line) => /^=+ (?:FAILURES|ERRORS) =+$/.test(line));
+  const summary = lines.findIndex((line, index) => index > start && /^=+ short test summary info =+$/.test(line));
+  const end = lines.findIndex((line, index) => index > summary && line.endsWith("=") && /^=+ .*\b(?:failed|errors?)\b/.test(line));
+  if (start < 0 || summary < 0 || end < 0) return null;
+  // test_slurm_multiuser.py gives its accounts a new random name in every run.
+  return lines.slice(start, end).join("\n").trim().replace(/\bndenv[0-9a-f]{12}\b/g, "ndenv<random>");
+}
+
+// Step times are whole seconds, so a step's first second can also hold the end of the previous step.
+// The step's own output starts at the last command header in that second, before its first exit.
+// A header right after a start-action line belongs to a command inside a composite action.
+function dropPreviousStep(lines, start) {
+  const isHeader = (line, index) => /^\S+Z ##\[group\]Run /.test(line) && !/^\S+Z ##\[start-action /.test(lines[index - 1]);
+  const firstHeader = lines.findIndex(isHeader);
+  const exit = lines.findIndex((line, index) => index > firstHeader && /^\S+Z ##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line));
+  const ownHeader = lines.findLastIndex((line, index) => index < exit && isHeader(line, index) && Date.parse(line.split(" ", 1)[0]) < start + 1000);
+  return lines.slice(Math.max(ownHeader, 0));
+}
+
 function meaningfulDiagnosis(text, run, stepName = null) {
   const lines = text.split("\n");
   if (run?.name === NOTEBOOK_WORKFLOW) {
@@ -439,8 +462,8 @@ function meaningfulDiagnosis(text, run, stepName = null) {
     }
     return null;
   }
-  const pytest = text.match(/=+ (?:FAILURES|ERRORS) =+\n[\s\S]*?=+ short test summary info =+\n[\s\S]*?(?=^=+ .*\b(?:failed|errors?)\b.*=+$)/m);
-  if (pytest) return {pytest: pytest[0].trim()};
+  const pytest = pytestSections(lines);
+  if (pytest) return {pytest};
   const nonempty = lines.filter((line) => line.trim());
   if (nonempty.length && nonempty.every((line) =>
     /^(?:CVE-\d{4}-\d+ |GHSA-[\w-]+ |FAILED .+ - .+|E +.+|(?:\w*Error|Exception|ERROR|FATAL): .+)/.test(line) &&
@@ -449,7 +472,7 @@ function meaningfulDiagnosis(text, run, stepName = null) {
 }
 
 function jobDiagnosis(log, job, run) {
-  if (Buffer.byteLength(log) > 1024 * 1024) return null;
+  if (Buffer.byteLength(log) > MAX_LOG_BYTES) return null;
   const lines = log.replace(/\x1b\[[0-9;]*m/g, "").split("\n");
   const steps = (job.steps || []).filter((step) => FAILED.has(step.conclusion));
   const sections = steps.length ? steps : [null];
@@ -459,10 +482,10 @@ function jobDiagnosis(log, job, run) {
     if (step?.started_at && step?.completed_at) {
       const start = Date.parse(step.started_at), end = Date.parse(step.completed_at) + 1000;
       if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
-      selected = lines.filter((line) => {
+      selected = dropPreviousStep(lines.filter((line) => {
         const timestamp = line.match(/^\d{4}-\d\d-\d\dT[\d:.]+Z/);
         return timestamp && Date.parse(timestamp[0]) >= start && Date.parse(timestamp[0]) < end;
-      });
+      }), start);
     } else if (sections.length > 1) return null;
     const text = selected.map((line) => line.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z\s?/, "")).join("\n").trim();
     const diagnosis = meaningfulDiagnosis(text, run, step?.name || null);
