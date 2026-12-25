@@ -1,6 +1,7 @@
 """Packaging contract for image-scan exceptions."""
 
 from datetime import date, timedelta
+import re
 
 import yaml
 
@@ -8,6 +9,10 @@ from testlib import repo_path
 
 # Longest interval an exception may run before it must be reassessed.
 MAX_EXCEPTION_DAYS = 90
+
+# Packages that a reviewed exception may name. Add one only with evidence that
+# the image does not ship or run the affected code.
+REVIEWED_PACKAGES = {"linux-libc-dev"}
 
 
 def load_policy():
@@ -31,7 +36,11 @@ def test_every_exception_is_scoped_to_packages_and_expires():
     latest_expiry = today + timedelta(days=MAX_EXCEPTION_DAYS)
     for finding in findings:
         assert finding["purls"], finding["id"]
-        assert all("@" in purl for purl in finding["purls"]), finding["id"]
+        for purl in finding["purls"]:
+            package, version = _purl_package(purl)
+            assert package in REVIEWED_PACKAGES, (finding["id"], purl)
+            # Trivy treats an empty version as every version of the package.
+            assert re.fullmatch(r"[0-9A-Za-z.+~:-]+", version), (finding["id"], purl)
         assert isinstance(finding["expired_at"], date), finding["id"]
         assert today <= finding["expired_at"] <= latest_expiry, finding["id"]
         assert finding["statement"].strip(), finding["id"]
@@ -52,11 +61,11 @@ def test_resolved_kernel_header_exceptions_are_not_reintroduced():
     assert not excepted & resolved
 
 
-def _purl_package_name(purl: str) -> str:
-    body = purl.split(":", maxsplit=1)[1] if ":" in purl else purl
-    body = body.lstrip("/").split("?", maxsplit=1)[0].split("#", maxsplit=1)[0]
-    name_part = body.rsplit("@", maxsplit=1)[0]
-    return name_part.rsplit("/", maxsplit=1)[-1]
+def _purl_package(purl: str) -> tuple[str, str]:
+    """Return the package name and version, which is empty when it is missing."""
+    body = purl.split("?", maxsplit=1)[0].split("#", maxsplit=1)[0]
+    package, _, version = body.rsplit("/", maxsplit=1)[-1].partition("@")
+    return package, version
 
 
 def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
@@ -106,8 +115,6 @@ def test_unfixed_kernel_header_findings_are_scoped_to_the_affected_headers():
     }
     for finding in load_policy()["vulnerabilities"]:
         purls = finding["purls"]
-        if not any(_purl_package_name(purl) == "linux-libc-dev" for purl in purls):
-            continue
         if finding["id"] in initial_two_version_cves:
             assert purls == [
                 "pkg:deb/ubuntu/linux-libc-dev@7.0.0-43.43",

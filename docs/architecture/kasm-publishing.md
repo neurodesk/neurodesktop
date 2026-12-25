@@ -29,13 +29,13 @@ digest=$(docker buildx imagetools inspect \
 python3 scripts/prepare_kasm_submission.py \
   --image "ghcr.io/neurodesk/neurodesktop-kasm:1.19.0-$(date -u +%Y%m%d).1" \
   --base-image "ghcr.io/neurodesk/neurodesktop@$digest" \
-  --uncompressed-size-mb 11330 \
+  --uncompressed-size-mb 9003 \
   --output /tmp/neurodesktop-kasm-submission
 cd /tmp/neurodesktop-kasm-submission
 sha256sum -c SHA256SUMS
 ```
 
-The 11,330 MB value is a conservative development-image estimate from Docker disk usage. The workflow replaces it with the candidate's exported root filesystem size, rounded up to decimal MB. Do not use compressed `.Size` from Docker's containerd image store as an uncompressed-size measurement.
+The 9,003 MB value is the exported root filesystem size of the image built on 2026-12-25 (`docker export CONTAINER | wc -c`, rounded up to decimal MB). The workflow measures each candidate the same way. Do not use compressed `.Size` from Docker's containerd image store as an uncompressed-size measurement.
 
 The generator requires a new output directory, a versioned `1.19.0-YYYYMMDD.N` tag, and a public base digest. It copies only an explicit set of source files. No session password, host proxy configuration, or local runtime environment file belongs in the package. `release.json` always describes a review candidate; publication proof is recorded separately in workflow evidence.
 
