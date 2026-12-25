@@ -120,10 +120,13 @@ def test_custom_startup_launches_both_programs_from_an_empty_home(tmp_path):
     assert stat.S_IMODE(log.stat().st_mode) == 0o600
 
 
-def test_custom_startup_makes_an_existing_readable_jupyter_log_private(tmp_path):
+def test_custom_startup_hides_the_new_log_from_readers_of_an_earlier_one(tmp_path):
     log = tmp_path / "home/.jupyter/kasm-jupyter.log"
     log.parent.mkdir(parents=True)
-    log.write_text("http://127.0.0.1:8888/lab?token=earlier-session\n")
+    log.write_text("earlier session\n")
     log.chmod(0o644)
-    assert run_custom_startup(tmp_path, tmp_path / "home") == log
+    with log.open() as earlier_reader:
+        assert run_custom_startup(tmp_path, tmp_path / "home") == log
+        assert earlier_reader.read() == "earlier session\n"
     assert stat.S_IMODE(log.stat().st_mode) == 0o600
+    assert [path.name for path in log.parent.iterdir()] == [log.name]

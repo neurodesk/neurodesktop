@@ -51,4 +51,5 @@ docker stop -t 15 "$name" >/dev/null
 docker rm "$name" >/dev/null
 start_session
 docker exec "$name" test -f /home/kasm-user/kasm-persistence-check
+docker exec "$name" python -m pytest -q /opt/tests/test_kasm_workspace.py -k jupyter_log
 echo 'Kasm desktop, authentication, Jupyter, and home persistence checks passed.'

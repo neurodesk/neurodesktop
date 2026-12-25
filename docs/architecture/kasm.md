@@ -113,8 +113,8 @@ image's package-only sudo policy remains unchanged.
 
 Kasm's custom startup hook launches LXDE and JupyterLab. Jupyter listens only
 on container loopback port 8888 and retains token authentication. Its log,
-`~/.jupyter/kasm-jupyter.log`, contains the access token, so the hook makes the
-file readable by the session user only. The desktop's
+`~/.jupyter/kasm-jupyter.log`, contains the access token, so each start replaces
+the file with a new one that only the session user can read. The desktop's
 JupyterLab shortcut opens the current token URL inside Firefox. The Jupyter
 launcher entries for the alternate VNC and RDP desktops are removed in this
 variant so Kasm owns the desktop session.

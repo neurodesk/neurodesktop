@@ -6,10 +6,10 @@ set -e
 source /opt/neurodesktop/environment_variables.sh
 mkdir -p "$HOME/.jupyter"
 jupyter_log="$HOME/.jupyter/kasm-jupyter.log"
-# Jupyter logs its access token. A persisted home can hold an older, readable
-# log, so set the mode as well as creating a new file privately.
-(umask 077 && : > "$jupyter_log")
-chmod 600 "$jupyter_log"
+# Jupyter logs its access token. Replace any earlier log with a new private file:
+# changing its mode would not stop a reader who already has it open.
+new_log=$(mktemp "$jupyter_log.XXXXXX")
+mv -fT "$new_log" "$jupyter_log"
 jupyter lab --ip=127.0.0.1 --port=8888 --no-browser > "$jupyter_log" 2>&1 &
 jupyter_pid=$!
 startlxde &
