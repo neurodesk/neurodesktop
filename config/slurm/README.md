@@ -85,7 +85,7 @@ gives `slurmctld` no clean exit, because it runs outside the process group that
 receives the signal. Startup therefore does not treat a leftover file as a sign
 that a service is ready or that its data is complete:
 
-- **MariaDB socket:** startup waits up to 15 seconds for the server to answer a
+- **MariaDB socket:** startup waits about 15 seconds for the server to answer a
   client. The socket file alone can be left over from the previous run.
 - **MariaDB data directory:** startup puts `.neurodesktop-initializing` in an
   empty `/var/lib/mysql` before it creates the database files, and removes it
@@ -94,9 +94,11 @@ that a service is ready or that its data is complete:
   without the marker is never cleared, even if MariaDB cannot start on it.
 - **Controller state:** `slurmctld` records its cluster registration at once,
   but writes some state files only at its first checkpoint after five minutes.
-  Without them it refuses to start. If such a file was never written, startup
+  Without them it refuses to start. If such a file was never saved, startup
   removes only the registration file, `/var/spool/slurmctld/clustername`, and
-  `slurmdbd` supplies the same cluster ID again. All other state is kept.
+  `slurmdbd` supplies the same cluster ID again. All other state is kept. If a
+  missing file still has an `.old` copy, startup changes nothing and warns,
+  because the queue may be recoverable from it.
 
 Finished jobs stay in `sacct`, and queued jobs stay in the queue. `slurmctld`
 saves the queue up to five seconds late, so a forced stop can lose the latest

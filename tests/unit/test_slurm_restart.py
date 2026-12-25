@@ -266,6 +266,22 @@ def test_files_from_before_the_initialization_are_never_cleared(container):
     assert (container.data / "backup.sql").read_text() == "not ours"
 
 
+def test_unreadable_directory_is_not_taken_for_an_empty_one(container, recorded_jobs):
+    container.command("ls", "#!/bin/sh\necho 'Input/output error' >&2\nexit 2\n")
+    for _ in range(2):
+        container.start_mariadb()
+        assert recorded_jobs.read_text() == "recorded jobs"
+        assert not (container.data / ".neurodesktop-initializing").exists()
+    # Without system tables the listing decides, and it must not claim the directory.
+    (container.data / "mysql/complete").unlink()
+    (container.data / "mysql").rmdir()
+    status, output = container.start_mariadb()
+    assert status == 3, output
+    assert "Could not read the MariaDB data directory" in output
+    assert not (container.data / ".neurodesktop-initializing").exists()
+    assert recorded_jobs.read_text() == "recorded jobs"
+
+
 def write_state(container, *names):
     for name in names:
         (container.state / name).write_text(f"saved {name}")
@@ -294,14 +310,20 @@ def test_controller_keeps_a_complete_state_directory(container):
     assert (container.state / "clustername").read_text() == "neurodesktop|42"
 
 
-def test_controller_does_not_discard_state_that_has_a_backup(container):
+@pytest.mark.parametrize("saved", [
+    pytest.param(tuple(name for name in STATE_FILES if name != "job_state"),
+                 id="after-the-first-checkpoint"),
+    pytest.param(("node_state",), id="before-the-first-checkpoint"),
+])
+def test_controller_does_not_discard_state_that_has_a_backup(container, saved):
     # Slurm replaces a file in two steps. A stop between them leaves only ".old",
     # and starting without it would lose the queue.
-    write_state(container, *(name for name in STATE_FILES if name != "job_state"))
+    write_state(container, *saved)
     (container.state / "job_state.old").write_text("queued jobs")
     status, output = container.start_slurmctld()
     assert status != 0
-    assert "No job_state file to recover" in output
+    assert "fatal: No " in output
+    assert "job_state.old may hold its contents" in output
     assert (container.state / "job_state.old").read_text() == "queued jobs"
     assert (container.state / "clustername").read_text() == "neurodesktop|42"
 

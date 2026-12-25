@@ -410,7 +410,7 @@ wait_for_mariadb() {
 
 start_mariadb() {
     local mariadb_log="/var/log/slurm/mariadbd.log" mariadb_pid
-    local init_marker="/var/lib/mysql/.neurodesktop-initializing"
+    local init_marker="/var/lib/mysql/.neurodesktop-initializing" contents
 
     if mariadb_pid="$(pgrep -o -x mariadbd || pgrep -o -x mysqld)"; then
         wait_for_mariadb "${mariadb_pid}" "${mariadb_log}"
@@ -433,8 +433,15 @@ start_mariadb() {
     if [ -e "${init_marker}" ]; then
         echo "[INFO] Repeating an interrupted MariaDB data directory initialization."
         find /var/lib/mysql -mindepth 1 ! -path "${init_marker}" -delete || return 1
-    elif [ -z "$(ls -A /var/lib/mysql)" ]; then
-        touch "${init_marker}" || return 1
+    elif [ ! -d /var/lib/mysql/mysql ]; then
+        # A listing that fails prints nothing either, so it must not pass as empty.
+        if ! contents="$(ls -A /var/lib/mysql)"; then
+            echo "[WARN] Could not read the MariaDB data directory."
+            return 1
+        fi
+        if [ -z "${contents}" ]; then
+            touch "${init_marker}" || return 1
+        fi
     fi
 
     if [ ! -d /var/lib/mysql/mysql ]; then
@@ -892,17 +899,26 @@ node_has_bad_state() {
 # of the files below only at its first checkpoint, five minutes later, or on a
 # clean exit, which stopping the container does not give it. Registered but
 # without one of them, it refuses to start. If neither the file nor its ".old"
-# copy exists, it was never written and nothing is lost. Forget the registration
+# copy exists, it was never saved and nothing is lost. Forget the registration
 # then: slurmdbd supplies the same cluster ID again. All other state stays.
+# A missing file that has an ".old" copy was being replaced. Without the
+# registration slurmctld would start with that state empty, so leave it alone.
 forget_registration_without_checkpoint() {
-    local state_dir=/var/spool/slurmctld name
+    local state_dir=/var/spool/slurmctld name never_saved=0
 
     for name in assoc_usage fed_mgr_state job_state node_state resv_state trigger_state; do
-        if [ ! -e "${state_dir}/${name}" ] && [ ! -e "${state_dir}/${name}.old" ]; then
-            rm -f "${state_dir}/clustername"
-            return
+        if [ -e "${state_dir}/${name}" ]; then
+            continue
         fi
+        if [ -e "${state_dir}/${name}.old" ]; then
+            echo "[WARN] ${state_dir}/${name} is missing, but ${name}.old may hold its contents. slurmctld refuses to start until it is restored."
+            return 0
+        fi
+        never_saved=1
     done
+    if [ "${never_saved}" -eq 1 ]; then
+        rm -f "${state_dir}/clustername"
+    fi
 }
 
 start_slurmctld() {
