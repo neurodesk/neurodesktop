@@ -46,8 +46,27 @@ check_munge_key() {
         fi' check-munge-key "$@"
 }
 
+# Root-run MariaDB commands must ignore user option files on first start and restart.
+docker exec --user jovyan "$slurm_container" bash -c '
+    printf "%s\n" \
+        "[client]" "nd-ignored-client-option=1" \
+        "[mysql]" "nd-ignored-mysql-option=1" \
+        "[mariadb]" "nd-ignored-mariadb-option=1" \
+        "[client-server]" "nd-ignored-client-server-option=1" \
+        "[mysqld]" "nd-ignored-mysqld-option=1" \
+        "[mariadbd]" "nd-ignored-mariadbd-option=1" \
+        "[server]" "nd-ignored-server-option=1" \
+        "[mariadb-install-db]" "nd-ignored-install-option=1" \
+        "[mysql_install_db]" "nd-ignored-mysql-install-option=1" \
+        > "$HOME/.my.cnf"'
+
 docker exec "$slurm_container" /opt/neurodesktop/setup_and_start_slurm.sh
 check_munge_key cp
+docker exec "$slurm_container" bash -c '
+    if ! scontrol show config | grep -Eq "^AccountingStorageType += accounting_storage/slurmdbd$"; then
+        echo "Slurm started without its accounting database." >&2
+        exit 1
+    fi'
 
 # Print the ID of a finished job once accounting has recorded it.
 record_job() {

@@ -419,12 +419,21 @@ def test_agentic_worker_workflow_base_never_falls_back_to_review_head_and_filter
 
 
 def test_ci_workflows_enforce_tls_sha_pins_and_minimal_permissions():
-    hub_wf = repo_path(".github/workflows/jupyter_test_main.yml").read_text()
+    hub_wf = repo_path(".github/workflows/_jupyter_test_instance.yml").read_text()
     assert "ws://$clean_api_url" not in hub_wf
     assert "curl -s -k" not in hub_wf
     assert "curl -k -s" not in hub_wf
     assert "/releases/latest/download/websocat" not in hub_wf
     assert "sha256sum --check --strict" in hub_wf
+
+    # Prevent dynamic secrets[...] indexing which exposes all repo secrets to the runner
+    for wf_name in (
+        "jupyter_test_main.yml",
+        "_jupyter_test_instance.yml",
+        "notebook_(FSL_bet)_workflow.yml",
+        "_notebook_fsl_bet_instance.yml",
+    ):
+        assert "secrets[" not in repo_path(f".github/workflows/{wf_name}").read_text(), wf_name
 
     opening = yaml.safe_load(repo_path(".github/workflows/on-opening-issue.yml").read_text())
     assert opening["permissions"] == {}

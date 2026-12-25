@@ -24,9 +24,59 @@ STATE_FILES = (
 
 REGISTRATION = "neurodesktop|42"
 
+# Models MariaDB's option-file rules: --no-defaults and --defaults-file=...
+# apply only as the first argument; otherwise MariaDB reads /etc/mysql/my.cnf,
+# $MARIADB_HOME/my.cnf (or $MYSQL_HOME/my.cnf), and $HOME/.my.cnf.
+MARIADB_OPTIONS = '''
+import configparser, os, sys
+
+KNOWN_OPTIONS = {"expire_logs_days", "bind-address", "socket", "pid-file", "basedir"}
+
+def load_options(program, groups):
+    args = sys.argv[1:]
+    read_files = []
+    loaded = []
+    if args and args[0] == "--no-defaults":
+        files = []
+    elif args and args[0].startswith("--defaults-file="):
+        path = args[0].partition("=")[2]
+        if not os.path.isfile(path):
+            sys.exit(f"Could not open required defaults file: {path}")
+        files = [path]
+    else:
+        files = ["etc/mysql/my.cnf"]
+        env_home = os.environ.get("MARIADB_HOME") or os.environ.get("MYSQL_HOME")
+        if env_home:
+            files.append(os.path.join(env_home, "my.cnf"))
+        if os.environ.get("HOME"):
+            files.append(os.path.join(os.environ["HOME"], ".my.cnf"))
+
+    for path in files:
+        if not os.path.isfile(path):
+            continue
+        read_files.append(path)
+        parser = configparser.ConfigParser(interpolation=None, allow_no_value=True)
+        parser.read(path)
+        for group in groups:
+            if not parser.has_section(group):
+                continue
+            for key, value in parser.items(group):
+                if key not in KNOWN_OPTIONS:
+                    sys.exit(f"{program}: unknown variable '{key}={value}'")
+                loaded.append(f"{key}={value}")
+
+    with open("option-loads", "a") as stream:
+        stream.write(
+            f"{program}|first={args[0] if args else ''}|files={','.join(read_files)}|opts={','.join(loaded)}\\n"
+        )
+    return loaded
+'''
+
 # Like MariaDB, replaces a leftover socket file only once it is ready to listen.
 MARIADBD = '''
 import os, socket, sys, time
+import mariadb_options
+mariadb_options.load_options("mariadbd", ("mysqld", "mariadbd", "server", "client-server"))
 option = {key: value for key, _, value in (arg.partition("=") for arg in sys.argv[1:])}
 with open("server-starts", "a") as stream:
     stream.write("start\\n")
@@ -55,6 +105,8 @@ while True:
 # Like the real client, catches SIGTERM and keeps waiting for the greeting.
 MARIADB_ADMIN = '''
 import signal, socket, sys
+import mariadb_options
+mariadb_options.load_options("mariadb-admin", ("client", "mariadb-admin", "client-server"))
 signal.signal(signal.SIGTERM, lambda *_: None)
 path = next(arg.partition("=")[2] for arg in sys.argv if arg.startswith("--socket="))
 connection = socket.socket(socket.AF_UNIX)
@@ -65,8 +117,31 @@ except OSError as error:
 connection.recv(1)
 '''
 
+MYSQL = '''
+import socket, sys
+import mariadb_options
+mariadb_options.load_options("mysql", ("client", "mysql", "mariadb", "client-server"))
+path = next(arg.partition("=")[2] for arg in sys.argv if arg.startswith("--socket="))
+connection = socket.socket(socket.AF_UNIX)
+try:
+    connection.connect(path)
+except OSError as error:
+    sys.exit(f"Can't connect to local server through socket ({error.errno})")
+connection.recv(1)
+sql = sys.stdin.read()
+if "slurm_acct_db" not in sql:
+    sys.exit("expected slurm_acct_db setup SQL")
+with open("db-setups", "a") as stream:
+    stream.write("setup\\n")
+'''
+
 INSTALL_DB = '''
 import os, sys, time
+import mariadb_options
+mariadb_options.load_options(
+    os.path.basename(sys.argv[0]),
+    ("mysqld", "mariadbd", "server", "client-server", "mariadb-install-db", "mysql_install_db"),
+)
 data = next(arg.partition("=")[2] for arg in sys.argv if arg.startswith("--datadir="))
 with open("initializations", "a") as stream:
     stream.write("init\\n")
@@ -167,13 +242,18 @@ class Container:
         self.data = root / "var/lib/mysql"
         self.state = root / "var/spool/slurmctld"
         self.munge = root / "etc/munge"
+        self.home = root / "home"
+        self.system_cnf = root / "etc/mysql/my.cnf"
         for directory in (
-            "bin", "etc/munge", "run/mysqld", "var/lib", "var/log/slurm", "var/spool/slurmctld",
+            "bin", "etc/munge", "etc/mysql", "home", "run/mysqld", "var/lib", "var/log/slurm",
+            "var/spool/slurmctld",
         ):
             (root / directory).mkdir(parents=True)
+        self.system_cnf.write_text("[mysqld]\nexpire_logs_days=10\n")
+        (root / "bin/mariadb_options.py").write_text(MARIADB_OPTIONS)
         for name, body in {"mariadbd": MARIADBD, "mariadb-admin": MARIADB_ADMIN,
-                           "mariadb-install-db": INSTALL_DB, "slurmctld": SLURMCTLD,
-                           "mungekey": MUNGEKEY}.items():
+                           "mariadb-install-db": INSTALL_DB, "mysql": MYSQL,
+                           "slurmctld": SLURMCTLD, "mungekey": MUNGEKEY}.items():
             self.command(name, f"#!{sys.executable}\n{body}")
         self.command("chown", "#!/bin/sh\nexit 0\n")
         self.command("pgrep", "#!/bin/sh\nexit 1\n")
@@ -192,7 +272,8 @@ class Container:
         first = script.index(start)
         text = script[first:script.index(end, first)].replace("/usr/sbin/", "bin/")
         for path in (
-            "/etc/munge", "/var/lib/mysql", "/var/log/slurm", "/var/spool/slurmctld", "/run/mysqld",
+            "/etc/munge", "/etc/mysql", "/var/lib/mysql", "/var/log/slurm", "/var/spool/slurmctld",
+            "/run/mysqld",
         ):
             text = text.replace(path, path[1:])
         return text
@@ -200,10 +281,17 @@ class Container:
     @contextmanager
     def process(self, script, **env):
         """Run *script*, then kill all it started, as stopping a container does."""
+        process_env = {
+            key: value for key, value in os.environ.items()
+            if key not in {"MYSQL_HOME", "MARIADB_HOME"}
+        }
+        process_env["HOME"] = str(self.home)
+        process_env["PATH"] = f"{self.root}/bin:{os.environ['PATH']}"
+        process_env.update(env)
         with open(self.root / "output", "w") as output:
             process = subprocess.Popen(
                 ["bash", "-c", f"set -euo pipefail\n{script}"], cwd=self.root,
-                env={**os.environ, "PATH": f"{self.root}/bin:{os.environ['PATH']}", **env},
+                env=process_env,
                 stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
             )
             try:
@@ -218,16 +306,19 @@ class Container:
     def ensure_munge_key(self, **env):
         return self.finish(self.munge_key_script(), **env)
 
-    def mariadb_script(self, before=""):
-        functions = self.section("initialize_mysql_data_dir() {", "setup_slurm_database() {")
+    def mariadb_script(self, before="", setup_db=False):
+        end = "generate_slurmdbd_conf() {" if setup_db else "setup_slurm_database() {"
+        functions = self.section("initialize_mysql_data_dir() {", end)
+        tail = "    setup_slurm_database\n" if setup_db else ""
         return (f"ensure_mysql_user() {{ :; }}\n{functions}\n{before}\n"
                 "if start_mariadb; then\n"
-                "    mariadb-admin --socket=run/mysqld/mysqld.sock ping\n"
+                "    mariadb-admin --no-defaults --socket=run/mysqld/mysqld.sock ping\n"
+                f"{tail}"
                 "else\n    exit 3\nfi\n")
 
-    def start_mariadb(self, before="", **env):
+    def start_mariadb(self, before="", setup_db=False, **env):
         """Return 0 when the server answers, 3 when setup gave up on it."""
-        return self.finish(self.mariadb_script(before), **env)
+        return self.finish(self.mariadb_script(before, setup_db=setup_db), **env)
 
     def start_slurmctld(self, use_slurmdbd=1, **env):
         functions = self.section("node_has_bad_state() {", "start_slurmd() {")
@@ -534,3 +625,121 @@ def test_failed_munge_key_creation_stops_with_error_and_leaves_no_key(container,
     assert "[ERROR] Failed to create " in output
     assert not (container.munge / "munge.key").exists()
     assert not (container.munge / ".munge.key.new").exists()
+
+
+USER_OPTION_FILE = (
+    "[client]\nnd-probe-client=1\n"
+    "[mysql]\nnd-probe-mysql=1\n"
+    "[mariadb]\nnd-probe-mariadb=1\n"
+    "[client-server]\nnd-probe-client-server=1\n"
+    "[mysqld]\nnd-probe-mysqld=1\n"
+    "[mariadbd]\nnd-probe-mariadbd=1\n"
+    "[server]\nnd-probe-server=1\n"
+    "[mariadb-admin]\nnd-probe-admin=1\n"
+    "[mariadb-install-db]\nnd-probe-install=1\n"
+    "[mysql_install_db]\nnd-probe-mysql-install=1\n"
+)
+
+
+def parse_option_loads(container):
+    records = {}
+    for line in container.lines("option-loads"):
+        program, *fields = line.split("|")
+        entry = dict(field.split("=", 1) for field in fields)
+        records.setdefault(program, []).append(entry)
+    return records
+
+
+def write_user_option_files(container, content=USER_OPTION_FILE):
+    (container.home / ".my.cnf").write_text(content)
+    mariadb_home = container.root / "user-mariadb-home"
+    mysql_home = container.root / "user-mysql-home"
+    mariadb_home.mkdir(exist_ok=True)
+    mysql_home.mkdir(exist_ok=True)
+    (mariadb_home / "my.cnf").write_text(content)
+    (mysql_home / "my.cnf").write_text(content)
+    return {"MARIADB_HOME": str(mariadb_home), "MYSQL_HOME": str(mysql_home)}
+
+
+@pytest.mark.parametrize("env_mode", ["both", "mysql_home_only"])
+def test_mariadb_setup_ignores_user_option_files_and_keeps_system_config(container, env_mode):
+    env_dirs = write_user_option_files(container)
+    env = env_dirs if env_mode == "both" else {"MYSQL_HOME": env_dirs["MYSQL_HOME"]}
+
+    status, output = container.start_mariadb(setup_db=True, **env)
+    assert status == 0, output
+    assert container.lines("db-setups") == ["setup"]
+
+    loads = parse_option_loads(container)
+    for program in ("mariadb-install-db", "mariadbd"):
+        assert loads[program] == [{
+            "first": "--defaults-file=etc/mysql/my.cnf",
+            "files": "etc/mysql/my.cnf",
+            "opts": "expire_logs_days=10",
+        }]
+    for program in ("mariadb-admin", "mysql"):
+        assert loads[program]
+        assert all(
+            entry == {"first": "--no-defaults", "files": "", "opts": ""}
+            for entry in loads[program]
+        )
+
+
+def test_mariadb_setup_falls_back_to_no_defaults_when_system_config_is_missing(container):
+    container.system_cnf.unlink()
+    env_dirs = write_user_option_files(container)
+
+    status, output = container.start_mariadb(setup_db=True, **env_dirs)
+    assert status == 0, output
+    assert container.lines("db-setups") == ["setup"]
+
+    loads = parse_option_loads(container)
+    for program in ("mariadb-install-db", "mariadbd", "mariadb-admin", "mysql"):
+        assert loads[program]
+        assert all(
+            entry == {"first": "--no-defaults", "files": "", "opts": ""}
+            for entry in loads[program]
+        )
+
+
+def test_mysql_install_db_fallback_also_ignores_user_option_files(container):
+    container.command("mysql_install_db", f"#!{sys.executable}\n{INSTALL_DB}")
+    env_dirs = write_user_option_files(container)
+
+    status, output = container.start_mariadb(
+        before='command() { [ "${2:-}" = mariadb-install-db ] && return 1; builtin command "$@"; }',
+        setup_db=True,
+        **env_dirs,
+    )
+    assert status == 0, output
+
+    loads = parse_option_loads(container)
+    assert "mariadb-install-db" not in loads
+    assert loads["mysql_install_db"] == [{
+        "first": "--defaults-file=etc/mysql/my.cnf",
+        "files": "etc/mysql/my.cnf",
+        "opts": "expire_logs_days=10",
+    }]
+
+
+@pytest.mark.parametrize("user_cnf", [
+    pytest.param(USER_OPTION_FILE, id="all-sections"),
+    pytest.param("[client]\nnd-probe-client=1\n[mysql]\nnd-probe-mysql=1\n", id="client-only"),
+])
+def test_mariadb_restart_ignores_user_option_files_and_keeps_accounting_data(
+        container, recorded_jobs, stale_socket, user_cnf):
+    env_dirs = write_user_option_files(container, content=user_cnf)
+
+    status, output = container.start_mariadb(setup_db=True, **env_dirs)
+    assert status == 0, output
+    assert recorded_jobs.read_text() == "recorded jobs"
+    assert container.lines("initializations") == []
+    assert container.lines("db-setups") == ["setup"]
+
+    loads = parse_option_loads(container)
+    assert loads["mariadbd"] == [{
+        "first": "--defaults-file=etc/mysql/my.cnf",
+        "files": "etc/mysql/my.cnf",
+        "opts": "expire_logs_days=10",
+    }]
+    assert loads["mysql"] == [{"first": "--no-defaults", "files": "", "opts": ""}]

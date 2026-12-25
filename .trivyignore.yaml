@@ -11,6 +11,9 @@
 # 2026-11-24 through 2026-12-15 reported the remaining findings against
 # 7.0.0-44.44, and 2026-12-19 scans against Ubuntu 26.04 headers 7.0.0-48.48
 # still reported 27 of those unfixed header-only findings.
+# On 2026-12-25 the vulnerability database added five more. Ubuntu listed them as
+# "needed" for linux in 26.04, and a scan of headers 7.0.0-56.56, already in
+# resolute-updates, still reported 24 of the 27 and all five new ones.
 # Remove each entry once a rebuild installs fixed headers. Every exception
 # applies only to the listed package versions.
 vulnerabilities:
@@ -184,6 +187,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Use-after-free in kernel dual-stack TCP route lookup failure handling.
@@ -193,6 +197,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Packet buffer leak in the kernel Broadcom bnxt network driver during XDP
@@ -203,6 +208,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Race condition in the kernel RNBD server. linux-libc-dev only installs
@@ -212,6 +218,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Use-after-free in the kernel RNBD server. linux-libc-dev only installs
@@ -221,6 +228,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Double free in the kernel RNBD server. linux-libc-dev only installs
@@ -230,6 +238,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Double reference release in the kernel NVMe/RDMA target. linux-libc-dev
@@ -239,6 +248,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Double free in the kernel NVMe target subsystem. linux-libc-dev only
@@ -248,6 +258,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Unvalidated IPv6 routing header handling in kernel BPF. linux-libc-dev
@@ -257,6 +268,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Out-of-bounds memory access in the kernel Intel ice network driver.
@@ -266,6 +278,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Race condition during connection teardown in the kernel IB/isert iSCSI
@@ -275,6 +288,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Missing nested-guest state validation in kernel KVM nSVM on RSM.
@@ -284,6 +298,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Information disclosure via unencrypted RPC transport assignment in the
@@ -293,6 +308,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Denial of service via use-after-free in kernel Generic Receive Offload.
@@ -302,6 +318,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Denial of service or memory corruption via kernel Generic Receive Offload
@@ -312,6 +329,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Memory corruption via packet misparsing in kernel Generic Receive Offload.
@@ -321,6 +339,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Denial of service via improper packet aggregation in kernel GUE handling.
@@ -330,6 +349,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Denial of service via use-after-free in kernel packet buffer handling.
@@ -339,6 +359,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Memory corruption via improper IPv6 destination header processing in the
@@ -348,6 +369,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Stale flow offload rules in the kernel MediaTek Ethernet driver.
@@ -357,6 +379,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Denial of service via improper RX state management in the kernel stmmac
@@ -375,6 +398,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Denial of service via missing batch size validation in the kernel vhost
@@ -384,6 +408,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Improper config-space access validation in the kernel Xen pciback driver.
@@ -393,6 +418,7 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Denial of service via folio reference count overflow in the kernel
@@ -402,8 +428,55 @@ vulnerabilities:
     purls:
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-44.44
       - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
     expired_at: 2027-01-19
     statement: >-
       Denial of service via memory corruption during BPF SYN cookie handling in
       the kernel. linux-libc-dev only installs kernel headers; containers run
       the host kernel, so the image ships none of the affected BPF code.
+  - id: CVE-2026-146259
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
+    expired_at: 2027-01-19
+    statement: >-
+      Denial of service from an incomplete message after a send error in the
+      kernel SMB Direct transport. linux-libc-dev only installs kernel headers;
+      containers run the host kernel, so the image ships none of the affected
+      transport code.
+  - id: CVE-2026-146271
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
+    expired_at: 2027-01-19
+    statement: >-
+      Information disclosure via nonce reuse in the kernel's encrypted SMB
+      client. linux-libc-dev only installs kernel headers; containers run the
+      host kernel, so the image ships none of the affected client code.
+  - id: CVE-2026-146371
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
+    expired_at: 2027-01-19
+    statement: >-
+      Stale DMA address reuse in the receive path of the kernel MediaTek
+      Ethernet driver. linux-libc-dev only installs kernel headers; containers
+      run the host kernel, so the image ships none of the affected driver code.
+  - id: CVE-2026-157425
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
+    expired_at: 2027-01-19
+    statement: >-
+      Use-after-free in the kernel iSCSI target when a login fails.
+      linux-libc-dev only installs kernel headers; containers run the host
+      kernel, so the image ships none of the affected target code.
+  - id: CVE-2026-157469
+    purls:
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-48.48
+      - pkg:deb/ubuntu/linux-libc-dev@7.0.0-56.56
+    expired_at: 2027-01-19
+    statement: >-
+      Denial of service from UDP segments that stay linked during kernel receive
+      processing. linux-libc-dev only installs kernel headers; containers run
+      the host kernel, so the image ships none of the affected networking code.

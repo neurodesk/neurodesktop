@@ -7,6 +7,10 @@ on:
   workflow_dispatch:
   schedule:
     - cron:  '0 17 * * *'
+
+concurrency:
+  group: test-cvmfs
+  cancel-in-progress: false
     
 jobs:
   # Check the authoritative repository before fanning out to its replicas. If

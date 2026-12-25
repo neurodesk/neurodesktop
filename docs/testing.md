@@ -23,6 +23,8 @@ require an actual Kasm Workspaces deployment.
 
 Kasm submission packaging is covered by `pytest tests/unit/test_kasm_submission.py`.
 Workflow input resolution is covered by `pytest tests/unit/test_kasm_release_workflow.py`.
+`pytest tests/unit/test_kasm_base_release.py` fails when the root image moves to an
+Ubuntu release that the Kasm build does not expect.
 The [publishing guide](architecture/kasm-publishing.md) describes the release
 workflow's runtime tests, SBOM, vulnerability gate, and remaining platform checks.
 
@@ -570,9 +572,9 @@ second attempt still fails the build job and prevents promotion.
 
 `pytest tests/unit/test_trivy_policy.py` checks the packaging contract for
 image-scan exceptions. Every exception must name exact package URLs, expire
-within 90 days, and carry a statement; every remaining `linux-libc-dev`
-exception must stay pinned to the observed `7.0.0-44.44` header version (with
-the initial three also listing `7.0.0-43.43`), and the kernel-header exceptions
+within 90 days, and carry a statement. The policy must match the test's list of
+reviewed findings and their exact packages and versions. Changing a finding ID or
+its package URLs requires updating that list. The kernel-header exceptions
 that Ubuntu has since fixed must not return. The image scans apply the policy
 through Trivy's shared ignore file. The [build reference](architecture/build.md#publication)
 records why the headers remain installed and how exceptions are bounded.
@@ -1378,11 +1380,16 @@ complete. After each one, accounting must be on, every earlier job must still be
 Before bootstrap, the script also requires the untouched image not to contain
 `/etc/munge/munge.key`, then verifies that startup creates a `munge:munge` mode
 `0400` key that stays unchanged across both restarts.
+Before the first start, the script writes a notebook-user `~/.my.cnf` with unknown
+options to confirm root-run MariaDB commands ignore user option files across first
+start and restarts.
 [Restarting the container](../config/slurm/README.md#restarting-the-container)
 describes the behavior. `tests/unit/test_slurm_restart.py` covers it with daemon
 stand-ins, including atomic MUNGE key creation, interrupted key creation, existing
 key preservation, interrupted database creation, a database that cannot start, an
-interrupted queue save, and data that must never be cleared.
+interrupted queue save, data that must never be cleared, and option-file
+isolation across `mariadb-install-db`/`mysql_install_db`, `mariadbd`,
+`mariadb-admin`, and `mysql`.
 
 The multi-user test creates
 two temporary users with distinct login profiles, checks all export modes and

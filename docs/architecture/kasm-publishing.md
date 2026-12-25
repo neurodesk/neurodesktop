@@ -8,7 +8,7 @@ last-reviewed: 2026-12-25
 
 # Publishing the Kasm workspace
 
-The [Kasm image](kasm.md) has a manual release workflow and a reproducible submission bundle. Publication to GHCR and acceptance into the official Kasm catalog are separate steps. The first GHCR release passed runtime checks and vulnerability scanning on 2026-09-21. Official catalog acceptance remains pending.
+The [Kasm image](kasm.md) has a manual release workflow and a reproducible submission bundle. Publication to GHCR and acceptance into the official Kasm catalog are separate steps. The latest GHCR release, `1.19.0-20261225.10`, passed runtime checks and vulnerability scanning on 2026-12-25. Official catalog acceptance remains pending.
 
 ## Release files
 
@@ -21,7 +21,7 @@ The screenshot shows the development image running ITK-SNAP with the FSL MNI152 
 
 ## Prepare a candidate
 
-Use a publicly pullable Neurodesktop Ubuntu 26.04 digest, not a local image ID. The Kasm build refuses any other Ubuntu release, so images from before 2026-10-16 no longer work. The first command below resolves the current public `amd64` image.
+Use a publicly pullable Neurodesktop Ubuntu 26.04 digest, not a local image ID. The Kasm build refuses any other Ubuntu release, so images from before 2026-10-17 no longer work. The first command below resolves the current public `amd64` image.
 
 ```bash
 digest=$(docker buildx imagetools inspect \
@@ -29,13 +29,13 @@ digest=$(docker buildx imagetools inspect \
 python3 scripts/prepare_kasm_submission.py \
   --image "ghcr.io/neurodesk/neurodesktop-kasm:1.19.0-$(date -u +%Y%m%d).1" \
   --base-image "ghcr.io/neurodesk/neurodesktop@$digest" \
-  --uncompressed-size-mb 11330 \
+  --uncompressed-size-mb 9003 \
   --output /tmp/neurodesktop-kasm-submission
 cd /tmp/neurodesktop-kasm-submission
 sha256sum -c SHA256SUMS
 ```
 
-The 11,330 MB value is a conservative development-image estimate from Docker disk usage. The workflow replaces it with the candidate's exported root filesystem size, rounded up to decimal MB. Do not use compressed `.Size` from Docker's containerd image store as an uncompressed-size measurement.
+The 9,003 MB value is the exported root filesystem size of the image built on 2026-12-25 (`docker export CONTAINER | wc -c`, rounded up to decimal MB). The workflow measures each candidate the same way. Do not use compressed `.Size` from Docker's containerd image store as an uncompressed-size measurement.
 
 The generator requires a new output directory, a versioned `1.19.0-YYYYMMDD.N` tag, and a public base digest. It copies only an explicit set of source files. No session password, host proxy configuration, or local runtime environment file belongs in the package. `release.json` always describes a review candidate; publication proof is recorded separately in workflow evidence.
 
@@ -45,7 +45,7 @@ Pushing a Git tag named `kasm-1.19.0-YYYYMMDD.N` also builds, tests, and publish
 
 Commit the reviewed source and open **Actions → Build and publish Kasm image → Run workflow**. Publication is enabled by default; clear `publish` for a build-and-test dry run. Leave the base and tag inputs blank to resolve the current public `amd64` base to a digest and generate `1.19.0-YYYYMMDD.RUN_NUMBER`. Supply an explicit public base digest and unused versioned tag when you need to select them yourself. The image is published to `ghcr.io/OWNER/neurodesktop-kasm:TAG` using the repository’s `GITHUB_TOKEN`; no separate registry secret is needed. The workflow summary includes the pull command. The workflow requires a runner with enough disk for the base, donor, resulting image, and scan cache; use a larger amd64 runner if a standard hosted runner runs out of space. Scientific checks need privileged Docker and outbound CVMFS/software-download access. A failure blocks publication and retains available logs.
 
-Review the resulting `neurodesktop-kasm-TAG` artifact. Its evidence includes build logs, both test modes, image inspection, root filesystem size, SBOM, and vulnerability results. Vulnerability exceptions require the same review as the root image's policy. Do not add blanket ignores to make the gate pass.
+Review the resulting `neurodesktop-kasm-TAG` artifact. Its evidence includes build logs, both test modes, image inspection, root filesystem size, SBOM, and vulnerability results. If the scan finds a critical vulnerability or secret, the `Reject critical findings` step stops the release and lists the findings in the job log. Vulnerability exceptions require the same review as the root image's policy. Do not add blanket ignores to make the gate pass.
 
 After reviewing the candidate, run with `publish=true` to rebuild, retest, and push. The workflow refuses existing tags and serializes all Kasm releases. Protect package writes from other release processes as GHCR does not make tags immutable. A new GHCR package can default to private; set the package visibility to public and verify anonymous access before submission. If the push succeeds but the visibility check fails, preserve that tag and validate its anonymous manifest once visibility is corrected. Do not overwrite it by rerunning publication.
 

@@ -8,6 +8,10 @@ on:
   schedule:
     - cron: '0 17 * * *'
 
+concurrency:
+  group: test-objectstorage
+  cancel-in-progress: false
+
 jobs:
   test_objectstorage:
     runs-on: ubuntu-22.04
