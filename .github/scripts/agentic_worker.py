@@ -32,6 +32,11 @@ MAX_REVIEW_COMMITS = 3
 MAX_FAILURE_EVIDENCE = 40000
 REVIEW_COMMIT = "[agentic-review]"
 GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+# Git output can echo credentials, so a failed push reports only these reasons.
+PUSH_REFUSALS = (
+    ("could not read Username", "the remote asked for other credentials; the token is probably invalid, expired, or revoked"),
+    ("returned error: 403", "the remote returned HTTP 403; the token probably lacks write access"),
+)
 FAILURE_RUN_FIELDS = (
     "id", "name", "path", "html_url", "run_attempt", "event", "status",
     "conclusion", "head_branch", "head_sha", "created_at", "updated_at",
@@ -451,6 +456,7 @@ def incident_record(issue):
         bundle = record["bundle"]
         scope = bundle["scope"]
         observations = record["observations"]
+        remote = all(str(failure["diagnosis"]).startswith("remote:") for failure in bundle["failures"])
         if (not re.fullmatch(r"[a-f0-9]{64}", record["key"])
                 or origin["runId"] != int(match[1]) or type(origin["attempt"]) is not int or origin["attempt"] < 1
                 or not re.fullmatch(r"[a-f0-9]{40}", bundle["sourceSHA"])
@@ -462,7 +468,8 @@ def incident_record(issue):
                             and scope["prNumbers"] and all(type(number) is int and number > 0 for number in scope["prNumbers"])))
                 or not observations or not all(type(item["runId"]) is int and item["runId"] > 0
                     and type(item["attempt"]) is int and item["attempt"] > 0
-                    and item["sha"] == bundle["sourceSHA"] for item in observations)
+                    and re.fullmatch(r"[a-f0-9]{40}", item["sha"])
+                    and (remote or item["sha"] == bundle["sourceSHA"]) for item in observations)
                 or not any(item["runId"] == origin["runId"] and item["attempt"] == origin["attempt"] for item in observations)
                 or not bundle["failures"]
                 or not all(isinstance(failure["check"]["jobName"], str)
@@ -1144,7 +1151,7 @@ def publish(task, output, workspace):
         if workflow_changes and os.environ.get("AGENTIC_PUSH_TOKEN"):
             # Suppress create-event workflows before updating this ref with the
             # token that can publish workflow changes. skip-ci covers only push/PR.
-            git("push", "origin", f"{task['base_sha']}:refs/heads/{task['branch']}", cwd=workspace)
+            push_branch(task["branch"], workspace, secret="GH_TOKEN", revision=task["base_sha"])
         push_branch(task["branch"], workspace)
     if task["kind"] == "review":
         return complete_publication(task, {
@@ -1169,13 +1176,16 @@ def publish(task, output, workspace):
     return complete_publication(task, pr, result, workspace, validation)
 
 
-def push_branch(branch, workspace, token=None):
-    token = token or os.environ.get("AGENTIC_PUSH_TOKEN")
-    if not token:
-        git("push", "origin", f"HEAD:refs/heads/{branch}", cwd=workspace)
-        return
-    command(["git", "-c", "core.hooksPath=/dev/null", "push", "origin", f"HEAD:refs/heads/{branch}"],
-            cwd=workspace, env=git_environment(token))
+def push_branch(branch, workspace, secret="AGENTIC_PUSH_TOKEN", revision="HEAD"):
+    if not os.environ.get(secret):
+        secret = "GH_TOKEN"
+    try:
+        command(["git", "-c", "core.hooksPath=/dev/null", "push", "origin", f"{revision}:refs/heads/{branch}"],
+                cwd=workspace, env=git_environment(os.environ.get(secret)))
+    except CommandFailure as failure:
+        reason = next((reason for text, reason in PUSH_REFUSALS if text in failure.output),
+                      "git failed for an unrecognized reason")
+        raise RuntimeError(f"Could not push {branch} with {secret}: {reason}") from failure
 
 
 def workflow_base(task, workspace):
@@ -1197,8 +1207,7 @@ def workflow_base(task, workspace):
 
 
 def trigger_ci(task, workspace):
-    token = os.environ.get("AGENTIC_CI_TOKEN")
-    if not token:
+    if not os.environ.get("AGENTIC_CI_TOKEN"):
         return
     base = workflow_base(task, workspace)
     message = f"[agentic-ci] Run pull request checks ({task['run_id']})"
@@ -1211,7 +1220,7 @@ def trigger_ci(task, workspace):
     git("config", "user.name", "github-actions[bot]", cwd=workspace)
     git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com", cwd=workspace)
     git("commit", "--allow-empty", "-m", message, cwd=workspace)
-    push_branch(task["branch"], workspace, token=token)
+    push_branch(task["branch"], workspace, secret="AGENTIC_CI_TOKEN")
 
 
 def fetch_revision(workspace, revision):

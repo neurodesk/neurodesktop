@@ -1,5 +1,6 @@
 """The VS Code launcher hides code-server's socket until its routes answer."""
 
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ import time
 
 import pytest
 
-from testlib import load_source_module, repo_path, resolve_source
+from testlib import load_source_module, process_running, repo_path, resolve_source
 
 
 LAUNCHER = resolve_source("/opt/neurodesktop/code_server_ready.py", "config/jupyter/code_server_ready.py")
@@ -72,15 +73,6 @@ def wait_until(condition, timeout=10):
         time.sleep(0.02)
 
 
-def pid_running(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    with open(f"/proc/{pid}/stat") as stat:
-        return stat.read().rsplit(")", 1)[1].split()[0] != "Z"
-
-
 @pytest.fixture
 def launch(tmp_path):
     fake = tmp_path / "code-server"
@@ -105,7 +97,8 @@ def launch(tmp_path):
             process.kill()
             process.wait()
     for pid_file in tmp_path.glob("**/pid"):
-        if pid_running(int(pid_file.read_text())):
+        # A killed launcher takes its code-server with it, possibly just now.
+        with suppress(ProcessLookupError):
             os.kill(int(pid_file.read_text()), signal.SIGKILL)
     shutil.rmtree(socket_dir, ignore_errors=True)
 
@@ -137,7 +130,7 @@ def test_socket_appears_only_after_code_server_routes_answer(launch):
 
     process.send_signal(signal.SIGTERM)
     assert process.wait(timeout=10) == 128 + signal.SIGTERM
-    assert not pid_running(int((state / "pid").read_text()))
+    assert not process_running(int((state / "pid").read_text()))
     assert not endpoint.exists()
 
 
@@ -195,7 +188,7 @@ def test_orphan_from_a_timed_out_launch_keeps_off_the_next_socket(launch):
     first.wait()
     second = start(second_state)
     wait_until(lambda: (second_state / "requests").exists())
-    wait_until(lambda: not pid_running(int((first_state / "pid").read_text())))
+    wait_until(lambda: not process_running(int((first_state / "pid").read_text())))
     (second_state / "routes").touch()
     wait_until(endpoint.exists)
 
@@ -231,7 +224,7 @@ def test_killed_launcher_takes_code_server_with_it(launch):
     process.kill()
     process.wait()
 
-    wait_until(lambda: not pid_running(int((state / "pid").read_text())))
+    wait_until(lambda: not process_running(int((state / "pid").read_text())))
 
 
 @pytest.fixture(scope="module")

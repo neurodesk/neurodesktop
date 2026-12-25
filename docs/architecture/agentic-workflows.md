@@ -38,6 +38,26 @@ not define a failure. Missing, oversized, incomplete, or unrecognized diagnostic
 remain specific to the run and attempt. A different SHA or failure bundle can
 create a separate incident even when a human later identifies a shared cause.
 
+A CVMFS mount failure is the one exception to the SHA rule. When the client
+consistently reports one failure on the mirror's side of the manifest download,
+such as `host serving data too slowly`, the diagnosis is marked `remote:`. If
+every failed job in a run has that mark, later runs with the same bundle join
+the same issue even after `main` moves. Each occurrence keeps its own SHA, and
+recovery must descend from all of them. DNS, proxy, URL, corrupt-data, mixed,
+and inventory failures stay specific to the run.
+
+Such an issue gets one automatic repair. Later failures are recorded on it but
+do not start another agent. If the first dispatch failed or repair was disabled,
+the next failure starts the repair. A different set of failed mirrors, a
+different error, or a new outage after recovery opens a new issue with its own
+repair.
+
+The `remote:` mark groups repeats of one symptom. It does not prove an external
+cause: a wrong port or path in the mirror list can also produce
+`host returned HTTP error`. If the cause changes but the error does not, no new
+agent looks at it. To request another investigation, run the **Agentic issue
+repair** workflow manually with the issue number.
+
 Bot-authored first-line run markers and reserved versioned records establish
 ownership. Each episode retains its origin and failure observations, with
 per-attempt comments linking every affected run. Existing run, attempt, and
@@ -50,11 +70,11 @@ episode or invalidate its dispatch receipt or existing owned proposal.
 
 A successful completion closes an incident only when one exact attempt proves
 that every failed job and step passed. Scope must match, execution must start
-after every covered failure completed, and the revision must be identical or a
-verified descendant. Missing, skipped, cancelled, or ambiguous checks leave the
-incident open. The reporter saves recovery proof before closing, so a retry can
-finish an interrupted close. A later failure starts a new episode. Replayed
-historical attempts retain their original owner.
+after every covered failure completed, and the revision must be identical to or
+a verified descendant of every failed revision. Missing, skipped, cancelled, or
+ambiguous checks leave the incident open. The reporter saves recovery proof
+before closing, so a retry can finish an interrupted close. A later failure
+starts a new episode. Replayed historical attempts retain their original owner.
 
 For delayed delivery, the reporter queries one page of at most 100 completed
 runs for the same workflow and branch since the relevant failure. It also
@@ -98,11 +118,12 @@ grace periods. Removing a temporarily lagging mirror also removes a fallback
 that users could select after it recovers. Proven repository defects remain
 eligible for an ordinary fix.
 
-Reporter dispatch and recovery are unchanged. Every default-branch failure
-still dispatches the worker, and the incident stays open until the original
-checks pass. The worker does not infer an external cause from the share of
-failed matrix jobs. A single lagging mirror and a defect affecting one
-hostname can both fail exactly one job.
+Recovery is unchanged: the incident stays open until the original checks pass.
+Every default-branch failure still dispatches the worker, except a repeat of a
+[grouped CVMFS mount failure](#events-lead-to-a-reviewable-result). The worker
+does not infer an external cause from the share of failed matrix jobs. A single
+lagging mirror and a defect affecting one hostname can both fail exactly one
+job.
 
 [`agentic-maintenance.yml`](../../.github/workflows/agentic-maintenance.yml)
 uses the same worker for five weekly categories: updates, security, dead code,

@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from testlib import repo_path
+from testlib import load_source_module, repo_path
 
 
 SCRIPT = repo_path(".github/scripts/report_workflow_failure.cjs")
@@ -55,7 +55,8 @@ const rest = {
   repos: {
     async compareCommitsWithBasehead(params) {
       calls.push({ type: 'compare', ...params });
-      return { data: { status: input.relation || 'diverged' } };
+      const base = params.basehead.split('...')[0];
+      return { data: { status: input.relations?.[base] || input.relation || 'diverged' } };
     },
   },
   pulls: { list() {} },
@@ -1001,3 +1002,145 @@ def test_notebook_server_start_failure_stays_opaque():
     output = run_reporter(runs=[first, later])
     assert len(output["issues"]) == 2
     assert all("opaque:" in issue["body"] for issue in output["issues"])
+
+
+CVMFS_TIMEOUT = "failed to download repository manifest (15 - host serving data too slowly)"
+CVMFS_MOUNT_ERROR = (
+    "##[error]Cannot read a mounted CVMFS repository at /cvmfs/neurodesk.ardc.edu.au; "
+    "inventory comparison was not run.\n"
+)
+
+
+def _cvmfs_log(*reasons, pid=6850, error=CVMFS_MOUNT_ERROR, trailing=""):
+    client = "".join(
+        f"Dec 24 17:13:39 runner{pid} cvmfs2[{pid}]: (neurodesk.ardc.edu.au) {message}\n"
+        f"2026-12-24T17:13:39.191902+00:00 runner{pid} cvmfs2: (neurodesk.ardc.edu.au) {message}\n"
+        for reason in reasons
+        for message in (reason, "Failed to initialize root file catalog (16 - file catalog failure)")
+    )
+    return (
+        "Setting up cvmfs (2.13.3~1+ubuntu24.04) ...\n"
+        f"[INFO]: CVMFS attempt=2 read_status=2 findmnt_status=not_run elapsed={pid % 100}s remaining=62s\n"
+        f"{error}{client}##[error]Process completed with exit code 1.\n{trailing}"
+    )
+
+
+def _cvmfs_run(number, hour, *logs, conclusion="failure", sha="a", mirrors=("melbourne", "s1melbourne")):
+    run = incident_run(number, hour, name="Test cvmfs", event="schedule", conclusion=conclusion,
+                       head_sha=sha * 40)
+    run["jobs"] = [{
+        "id": number * 10 + index, "name": f"test_cvmfs ({mirror})", "conclusion": conclusion,
+        "status": "completed", "started_at": run["run_started_at"], "completed_at": run["updated_at"],
+        "steps": [{"name": f"check if {mirror} is online and up-to-date", "conclusion": conclusion}],
+    } for index, mirror in enumerate(mirrors)]
+    logs = logs or tuple(_cvmfs_log(CVMFS_TIMEOUT, pid=number + index) for index in range(len(mirrors)))
+    run["logs"] = {str(job["id"]): log for job, log in zip(run["jobs"], logs, strict=True)}
+    return run
+
+
+def test_cvmfs_host_outage_groups_across_revisions_and_starts_one_repair():
+    output = run_reporter(runs=[
+        _cvmfs_run(1234, 10), _cvmfs_run(1235, 11, sha="b"), _cvmfs_run(1236, 12, sha="c"),
+    ])
+    assert len(output["issues"]) == 1
+    comments = "\n".join(comment["body"] for comment in output["comments"])
+    assert all(f"/runs/{number}/attempts/1" in comments for number in (1234, 1235, 1236))
+    assert "cannot be grouped" not in comments
+    assert [result["dispatched"] for result in output["results"]] == [True, False, False]
+    assert len(calls_of(output, "dispatch")) == 1
+
+
+@pytest.mark.parametrize("first,scenario", [
+    ({}, {"dispatchFailures": 1}), ({"repairEnabled": False}, {}),
+], ids=["dispatch-failed", "repair-disabled"])
+def test_next_failure_of_a_cvmfs_outage_starts_the_repair_that_never_started(first, scenario):
+    output = run_reporter(runs=[
+        {**_cvmfs_run(1234, 10), **first}, _cvmfs_run(1235, 11, sha="b"), _cvmfs_run(1236, 12, sha="c"),
+    ], **scenario)
+    assert len(output["issues"]) == 1
+    assert [result.get("dispatched", False) for result in output["results"]] == [False, True, False]
+
+
+def test_new_cvmfs_outage_after_recovery_starts_its_own_repair():
+    output = run_reporter(runs=[
+        _cvmfs_run(1234, 10), _cvmfs_run(1235, 11, conclusion="success"), _cvmfs_run(1236, 12),
+    ])
+    assert [issue["state"] for issue in output["issues"]] == ["closed", "open"]
+    assert [call["inputs"]["issue-number"] for call in calls_of(output, "dispatch")] == ["100", "101"]
+
+
+def test_untrusted_receipt_cannot_suppress_the_repair_of_a_cvmfs_outage():
+    output = run_reporter(comments=[marker_comment("dispatched", user="contributor", issue=100)],
+                          runs=[_cvmfs_run(1235, 11)])
+    assert output["results"][0] == {"issue": 100, "dispatched": True, "operational": False}
+
+
+def test_cvmfs_outage_longer_than_the_history_bound_stays_one_issue_until_recovery():
+    outage = [_cvmfs_run(1234 + day, 10 + day, sha=f"{day:x}") for day in range(12)]
+    output = run_reporter(runs=[*outage, _cvmfs_run(1300, 23, conclusion="success", sha="f")], relation="ahead")
+    assert [issue["state"] for issue in output["issues"]] == ["closed"]
+    assert {result["issue"] for result in output["results"][:-1]} == {output["issues"][0]["number"]}
+
+
+def test_repair_worker_accepts_every_occurrence_of_a_grouped_cvmfs_outage():
+    output = run_reporter(runs=[_cvmfs_run(1234, 10), _cvmfs_run(1235, 11, sha="b")])
+    worker = load_source_module(
+        "agentic_worker_reporter_test", "/opt/agentic_worker.py", ".github/scripts/agentic_worker.py")
+    record = worker.incident_record(output["issues"][0])
+    assert [(item["runId"], item["sha"]) for item in record["observations"]] == [
+        (1234, "a" * 40), (1235, "b" * 40)]
+
+
+@pytest.mark.parametrize("later", [
+    _cvmfs_run(1235, 11, mirrors=("melbourne", "sydney")),
+    _cvmfs_run(1235, 11, mirrors=("melbourne",)),
+    _cvmfs_run(1235, 11, _cvmfs_log(CVMFS_TIMEOUT), _cvmfs_log(
+        "failed to download repository manifest (9 - host returned HTTP error)")),
+], ids=["other-mirror", "fewer-mirrors", "other-reason"])
+def test_changed_cvmfs_outage_opens_its_own_incident(later):
+    output = run_reporter(runs=[_cvmfs_run(1234, 10), later])
+    assert len(output["issues"]) == 2
+    assert len(calls_of(output, "dispatch")) == 2
+    assert all("opaque:" not in issue["body"] for issue in output["issues"])
+
+
+@pytest.mark.parametrize("log", [
+    _cvmfs_log(),
+    _cvmfs_log("failed to download repository manifest (4 - failed to resolve host address)"),
+    _cvmfs_log("failed to download repository manifest (2 - malformed URL)"),
+    _cvmfs_log("failed to download repository manifest (14 - proxy serving data too slowly)"),
+    _cvmfs_log("failed to download repository manifest (10 - corrupted data received)"),
+    _cvmfs_log(CVMFS_TIMEOUT, "failed to download repository manifest (9 - host returned HTTP error)"),
+    _cvmfs_log(CVMFS_TIMEOUT, "failed to fetch neurodesk.ardc.edu.au:/ (24) (error 9 [host returned HTTP error])"),
+    _cvmfs_log(CVMFS_TIMEOUT).replace("(neurodesk.ardc.edu.au) failed", "(cvmfs-config.cern.ch) failed"),
+    _cvmfs_log(CVMFS_TIMEOUT, error=""),
+    _cvmfs_log(CVMFS_TIMEOUT, error="##[error]fsl_6.0.5.1_20221016 is missing from the mounted repository\n"),
+    _cvmfs_log(CVMFS_TIMEOUT, trailing="##[error]Runner lost communication with the server.\n"),
+    _cvmfs_log(CVMFS_TIMEOUT).replace("exit code 1.", "exit code 2."),
+    None,
+], ids=["no-reason", "dns", "url", "proxy", "corrupt", "two-host-reasons", "catalog-fetch", "other-repository",
+        "no-mount-error", "inventory", "runner-lost", "exit-code", "no-log"])
+def test_cvmfs_failure_without_one_clear_host_cause_never_groups(log):
+    output = run_reporter(runs=[
+        _cvmfs_run(1234, 10, log, mirrors=("melbourne",)), _cvmfs_run(1235, 11, log, mirrors=("melbourne",)),
+    ])
+    assert len(output["issues"]) == 2
+    assert all("opaque:" in issue["body"] for issue in output["issues"])
+
+
+def test_cvmfs_outage_beside_an_ungroupable_failure_never_groups():
+    logs = (_cvmfs_log(CVMFS_TIMEOUT), _cvmfs_log())
+    output = run_reporter(runs=[_cvmfs_run(1234, 10, *logs), _cvmfs_run(1235, 11, *logs)])
+    assert len(output["issues"]) == 2
+
+
+@pytest.mark.parametrize("relations,state", [
+    ({"a": "ahead", "b": "ahead"}, "closed"),
+    ({"a": "ahead", "b": "diverged"}, "open"),
+])
+def test_grouped_cvmfs_outage_recovers_only_past_every_failed_revision(relations, state):
+    output = run_reporter(runs=[
+        _cvmfs_run(1234, 10), _cvmfs_run(1235, 11, sha="b"),
+        _cvmfs_run(1236, 12, conclusion="success", sha="c"),
+    ], relations={sha * 40: relation for sha, relation in relations.items()})
+    assert [issue["state"] for issue in output["issues"]] == [state]

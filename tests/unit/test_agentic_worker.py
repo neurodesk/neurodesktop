@@ -1,11 +1,15 @@
 """Exercise agent task boundaries and publication against real Git repositories."""
 
+import base64
 from datetime import datetime, UTC
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import traceback
 
 import pytest
 
@@ -806,6 +810,90 @@ def credential_push(worker, monkeypatch):
     return state
 
 
+@pytest.fixture
+def propose_workflow_change(worker, proposal):
+    def propose():
+        task, output, repo, _ = proposal
+        path = repo / ".github" / "workflows" / "example.yml"
+        path.parent.mkdir(parents=True)
+        path.write_text("name: Example\non: workflow_dispatch\njobs: {}\n")
+        worker.git("add", "--all", cwd=repo)
+        patch = worker.check_patch(repo)
+        (output / "change.patch").write_bytes(patch)
+        proof = {"passed": True, "patch_sha256": hashlib.sha256(patch).hexdigest()}
+        (output / "validation.txt").write_text(json.dumps(proof) + "\n12 passed\n")
+        worker.git("reset", "--hard", task["base_sha"], cwd=repo)
+    return propose
+
+
+@pytest.mark.parametrize(("push", "secret"), [
+    ("patch", "AGENTIC_PUSH_TOKEN"),
+    ("patch", "GH_TOKEN"),
+    ("workflow base", "GH_TOKEN"),
+    ("CI commit", "AGENTIC_CI_TOKEN"),
+])
+@pytest.mark.parametrize(("status", "reason"), [
+    (401, "probably invalid, expired, or revoked"),
+    (403, "probably lacks write access"),
+    (500, "unrecognized reason"),
+])
+def test_refused_push_names_the_secret_without_exposing_git_output(
+    worker, proposal, publisher_api, propose_workflow_change, monkeypatch, capfd, status, reason, push, secret,
+):
+    class Refuse(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            if status == 401:
+                self.send_header("WWW-Authenticate", 'Basic realm="GitHub"')
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"private-remote-detail")
+
+        def log_message(self, *args):
+            pass
+
+    task, output, repo, _ = proposal
+    if push == "CI commit":
+        worker.git("push", "origin", f"HEAD:refs/heads/{task['branch']}", cwd=repo)
+    if push == "workflow base":
+        propose_workflow_change()
+    monkeypatch.delenv("GIT_ASKPASS", raising=False)
+    monkeypatch.delenv("SSH_ASKPASS", raising=False)
+    for name in ("AGENTIC_PUSH_TOKEN", "AGENTIC_CI_TOKEN", "GH_TOKEN"):
+        monkeypatch.setenv(name, f"private-{name}")
+    if (push, secret) == ("patch", "GH_TOKEN"):
+        monkeypatch.delenv("AGENTIC_PUSH_TOKEN")
+    original, headers = worker.command, []
+
+    def command(args, **kwargs):
+        if "push" in args:
+            headers.append(kwargs["env"]["GIT_CONFIG_VALUE_1"])
+        return original(args, **kwargs)
+
+    monkeypatch.setattr(worker, "command", command)
+    with HTTPServer(("127.0.0.1", 0), Refuse) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/owner/repo"
+        worker.git("config", "remote.origin.pushurl", url, cwd=repo)
+        with pytest.raises(RuntimeError) as failure:
+            if push == "CI commit":
+                worker.trigger_ci(task, repo)
+            else:
+                worker.publish(task, output, repo)
+        server.shutdown()
+    message = str(failure.value)
+    assert secret in message
+    assert reason in message
+    # The remote sees no header here: Git scopes it to github.com.
+    sent = base64.b64encode(f"x-access-token:private-{secret}".encode()).decode()
+    assert headers == [f"AUTHORIZATION: basic {sent}"]
+    # An uncaught error leaves its whole traceback in the public Actions log.
+    log = "".join([*traceback.format_exception(failure.value), *capfd.readouterr()])
+    assert "private" not in log
+    assert sent not in log
+    assert url not in log
+
+
 def test_existing_pr_repairs_failed_labels_without_another_commit(worker, proposal, publisher_api, monkeypatch):
     task, output, repo, remote = proposal
     calls, created, original = publisher_api
@@ -875,17 +963,11 @@ def test_comment_dedup_requires_bot_and_exact_first_line(worker, monkeypatch):
     assert calls[0][0] == "repos/owner/repo/issues/91/comments"
 
 
-def test_workflow_patch_seeds_base_and_retries_scoped_push(worker, proposal, publisher_api, credential_push, monkeypatch):
+def test_workflow_patch_seeds_base_and_retries_scoped_push(
+    worker, proposal, publisher_api, credential_push, propose_workflow_change, monkeypatch,
+):
     task, output, repo, remote = proposal
-    path = repo / ".github" / "workflows" / "example.yml"
-    path.parent.mkdir(parents=True)
-    path.write_text("name: Example\non: workflow_dispatch\njobs: {}\n")
-    worker.git("add", "--all", cwd=repo)
-    patch = worker.check_patch(repo)
-    (output / "change.patch").write_bytes(patch)
-    proof = {"passed": True, "patch_sha256": hashlib.sha256(patch).hexdigest()}
-    (output / "validation.txt").write_text(json.dumps(proof) + "\n12 passed\n")
-    worker.git("reset", "--hard", task["base_sha"], cwd=repo)
+    propose_workflow_change()
     monkeypatch.setenv("AGENTIC_PUSH_TOKEN", "private-test-token")
     monkeypatch.setenv("AGENTIC_CI_TOKEN", "private-test-token")
     credential_push["fail_once"] = True
@@ -1505,6 +1587,15 @@ def test_incident_prepare_cannot_be_suppressed_by_spoofed_pr(worker, github, mon
     task = worker.prepare("issue", "42", "owner/repo", "100", tmp_path)
     assert not task["skip"]
     assert task["incident"] == binding
+
+
+@pytest.mark.parametrize("sha", ["c" * 40, "not-a-revision"])
+def test_revision_bound_incident_rejects_an_occurrence_from_another_revision(worker, sha):
+    issue, _ = workflow_incident()
+    assert worker.incident_record(issue)["observations"]
+    issue["body"] = issue["body"].replace(f'"sha":"{"a" * 40}"', f'"sha":"{sha}"')
+    with pytest.raises(ValueError, match="Malformed"):
+        worker.incident_record(issue)
 
 
 def test_incident_prepare_uses_trusted_occurrences_instead_of_pasted_urls(worker, github, monkeypatch, tmp_path):

@@ -1,5 +1,6 @@
 """Root-owned fixtures for the disposable default-permission Slurm check."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -13,8 +14,28 @@ import pytest
 from test_slurm import _skip_if_slurm_not_expected
 
 
+def run(*args):
+    return subprocess.run(args, capture_output=True, text=True, timeout=90)
+
+
+def checked_output(result):
+    assert result.returncode == 0, f"{result.args} exited {result.returncode}: {result.stdout}{result.stderr}"
+    return result.stdout.strip()
+
+
 def command(*args):
-    return subprocess.run(args, capture_output=True, text=True, check=True, timeout=90).stdout.strip()
+    return checked_output(run(*args))
+
+
+def delete_accounting_user(user):
+    """Wait for slurmdbd to record the end of jobs that slurmctld already reports as finished."""
+    removal = ("sacctmgr", "--immediate", "delete", "user", "where", f"name={user}")
+    deadline = time.monotonic() + 30
+    result = run(*removal)
+    while "Job(s) active" in result.stderr and time.monotonic() < deadline:
+        time.sleep(0.1)
+        result = run(*removal)
+    checked_output(result)
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="requires disposable-container root fixtures")
@@ -95,5 +116,41 @@ def test_login_environments_are_per_user_and_survive_reconfigure():
                 assert "\nState:\tZ" not in Path(f"/proc/{worker_pid}/status").read_text()
         finally:
             command("scancel", "--user", user)
-            command("sacctmgr", "--immediate", "delete", "user", "where", f"name={user}")
+            delete_accounting_user(user)
             command("userdel", "--remove", user)
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="requires disposable-container root fixtures")
+def test_accounting_user_removal_waits_for_the_recorded_job_end():
+    """Slurmdbd refuses to remove a user while it still records one of their jobs as running."""
+    _skip_if_slurm_not_expected()
+    user = f"ndenv{uuid.uuid4().hex[:12]}"
+    command("useradd", "--create-home", "--user-group", "--shell", "/bin/bash", user)
+    try:
+        command("sacctmgr", "--immediate", "add", "user", user, "Account=default")
+        job_id = command(
+            "runuser", "-u", user, "--", "sbatch", "--parsable", "--export=NIL", "--time=00:01:00",
+            "--mem=64M", "--chdir=/", "--output=/dev/null", "--wrap=sleep infinity",
+        ).split(";")[0]
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            state = command("sacct", "--allocations", "--noheader", "--parsable2", "--format=State", "--jobs", job_id)
+            if state == "RUNNING":
+                break
+            time.sleep(0.1)
+        assert state == "RUNNING", state
+        with ThreadPoolExecutor() as pool:
+            removal = pool.submit(delete_accounting_user, user)
+            with pytest.raises(TimeoutError):
+                removal.result(timeout=2)
+            command("scancel", "--user", user)
+            removal.result()
+        assert command("sacctmgr", "--noheader", "show", "user", user) == ""
+    finally:
+        command("scancel", "--user", user)
+        deadline = time.monotonic() + 30
+        while command("squeue", "--noheader", "--user", user) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if command("sacctmgr", "--noheader", "show", "user", user):
+            delete_accounting_user(user)
+        command("userdel", "--remove", user)

@@ -685,6 +685,8 @@ in, and is installed next to the container tier at `/opt/tests/testlib.py`
 - `run_cmd_streams(cmd, cwd=, env=, timeout=)` — shell out and return
   `(exit_code, stdout, stderr)` when stdout is itself the value under test and
   diagnostics must remain separate. `env` overlays the caller's environment.
+- `process_running(pid)` — whether a process is still running. It counts a
+  zombie as exited, and a process that is reaped during the check as exited.
 
 ## Focused tests by area
 
@@ -724,7 +726,7 @@ non-obvious tiers protect.
 | File-browser ASTRA viewer (server extension, file type/factory) | `pytest tests/unit/test_astra_view_filebrowser.py tests/unit/test_astra_view_http.py` | `pytest /opt/tests/test_astra_view_image.py` |
 | `astra`/`lc` installs, Lightcone skills and hooks | `pytest tests/unit/test_astra_jupyter_ai_tooling.py tests/unit/test_lightcone_modules.py tests/unit/test_lightcone_evidence.py` | `pytest /opt/tests/test_astra_agent_skills_image.py` |
 | ASTRA run provenance sidecars and the spec agreement check | `pytest tests/unit/test_astra_provenance.py` | `pytest /opt/tests/test_astra_agent_skills_image.py` |
-| Jupyter AI, ACP personas, collaboration/widget compatibility and server patches | see [below](#jupyter-ai-and-acp-personas) | `pytest /opt/tests/test_astra_jupyter_ai_image.py /opt/tests/test_widget_compatibility_image.py` |
+| Jupyter AI, ACP personas, collaboration/widget compatibility and server patches | see [below](#jupyter-ai-and-acp-personas) | `pytest /opt/tests/test_astra_jupyter_ai_image.py /opt/tests/test_widget_compatibility_image.py /opt/tests/test_widget_browser_click_image.py` |
 | Notebook Intelligence / MyST and standalone RISE | `pytest tests/unit/test_nbi_settings_patch.py tests/unit/test_nbi_refresh_policy.py tests/unit/test_myst_build_workaround.py tests/unit/test_jupyterlab_myst_patch.py tests/unit/test_jupyterlab_rise_patch.py` | `pytest /opt/tests/test_nbi_labextension_patch.py /opt/tests/test_rise_slides_image.py /opt/tests/test_myst_notebook_image.py` |
 | Launcher extension, workspace link routing | `pytest tests/unit/test_workspace_link_routing.py tests/unit/test_jupyterlab_url.py` | `pytest /opt/tests/test_workspace_link_routing_image.py` |
 | Slurm dashboard launcher and user identity | `pytest tests/unit/test_launcher_webapps.py tests/unit/test_slurm_user_identity.py tests/unit/test_jupyterlab_slurm_build.py` | `pytest /opt/tests/test_slurm.py /opt/tests/test_workspace_link_routing_image.py` |
@@ -1081,7 +1083,7 @@ pytest tests/unit/test_jupyter_ai_acp_client_patch.py
 pytest tests/unit/test_jupyter_server_mcp_patch.py
 pytest tests/unit/test_coding_agents.py tests/unit/test_agent_shell_environment.py
 # In the rebuilt image:
-pytest /opt/tests/test_astra_jupyter_ai_image.py /opt/tests/test_widget_compatibility_image.py
+pytest /opt/tests/test_astra_jupyter_ai_image.py /opt/tests/test_widget_compatibility_image.py /opt/tests/test_widget_browser_click_image.py
 pip check
 jupyter server extension list
 jupyter labextension list --verbose
@@ -1214,6 +1216,13 @@ a late SyncStep2 must still be applied, and divergent repair must delete only
 Yjs item ranges absent from the server state vector. These assertions protect
 against the one-blank-cell autosave regression after a server restart or room
 cleanup.
+
+The widget, NiiVue, and FreeBrowse browser tests share the click helper
+`_click_dom_element` in `test_widget_compatibility_image.py`. It clicks only
+when the target is the topmost element at the click point, and waits up to 10
+seconds for a brief overlay to clear. If the target stays covered, the failure
+prints the tag of the covering element. `test_widget_browser_click_image.py`
+checks this in Firefox.
 
 ### MyST and standalone RISE
 
@@ -1362,8 +1371,10 @@ two temporary users with distinct login profiles, checks all export modes and
 submitted-value precedence, verifies the compatibility library stays out of job
 processes, and repeats after a real worker reconfiguration. A failing login profile
 must requeue and hold the job without killing the worker. The test removes its users
-and accounting associations. The notebook-user suite also verifies that completed
-and cancelled batch jobs retain their exact Lightcone-style comment in `sacct`.
+and accounting associations. `slurmctld` ends or cancels a job before `slurmdbd`
+records its end, and `slurmdbd` refuses to remove the user until then, so the removal
+retries that refusal for up to 30 seconds. The notebook-user suite also verifies that
+completed and cancelled batch jobs retain their exact Lightcone-style comment in `sacct`.
 The script removes the container on success or failure. PR image
 acceptance runs this check on both amd64 and native arm64 candidates.
 

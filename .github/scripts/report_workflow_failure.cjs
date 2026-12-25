@@ -28,6 +28,11 @@ const WORKFLOWS = new Set([
 
 const FAILED = new Set(["failure", "timed_out"]);
 const BOT = "github-actions[bot]";
+const DISPATCH_RECEIPT = "<!-- neurodesktop-workflow-failure-dispatched:";
+const CVMFS_WORKFLOW = "Test cvmfs";
+const CVMFS_MOUNT_ERROR_RE = /^##\[error\]Cannot read a mounted CVMFS repository at \/cvmfs\/(\S+); inventory comparison was not run\.$/;
+const CVMFS_CLIENT_FAILURE_RE = /\bcvmfs2(?:\[\d+\])?: \((\S+)\) (failed to .+)$/i;
+const CVMFS_HOST_FAILURE_RE = /^failed to download repository manifest \(\d+ - host [^()]+\)$/;
 const NOTEBOOK_WORKFLOW = "JupyterHub Notebook Testing (All instances)";
 const NOTEBOOK_EXECUTION_STEP = "Create and Execute FSL Notebook";
 const NOTEBOOK_REPORT_STEP = "Generate Test Report";
@@ -160,6 +165,19 @@ function notebookDiagnosis(rawLines, stepName) {
   return null;
 }
 
+// A "host" error groups repeats of one symptom. It does not prove an external
+// cause: a wrong port in the mirror list also returns an HTTP error.
+function cvmfsMountDiagnosis(lines) {
+  const errors = lines.filter((line) => line.startsWith("##[error]"));
+  const repository = errors[0]?.match(CVMFS_MOUNT_ERROR_RE)?.[1];
+  if (!repository || errors.length !== 2 || errors[1] !== "##[error]Process completed with exit code 1.") return null;
+  const causes = new Set(lines.map((line) => line.match(CVMFS_CLIENT_FAILURE_RE))
+    .filter((match) => match?.[1] === repository).map((match) => match[2]));
+  causes.delete("Failed to initialize root file catalog (16 - file catalog failure)");
+  const [cause] = causes;
+  return causes.size === 1 && CVMFS_HOST_FAILURE_RE.test(cause) ? {cvmfsMount: {repository, cause}} : null;
+}
+
 function ownsMarker(item, marker) {
   return item.user?.login === BOT && item.body?.split("\n")[0] === marker;
 }
@@ -185,6 +203,16 @@ function canonical(value) {
 
 function digest(value) {
   return createHash("sha256").update(value).digest("hex");
+}
+
+// Repeats of a "remote:" diagnosis match across commits, so the revision is
+// evidence rather than identity.
+function revisionBound(bundle) {
+  return !bundle.failures.every((failure) => failure.diagnosis.startsWith("remote:"));
+}
+
+function episodeKey(bundle) {
+  return digest(canonical(revisionBound(bundle) ? bundle : {scope: bundle.scope, failures: bundle.failures}));
 }
 
 function scopeOf(run) {
@@ -228,7 +256,7 @@ function readEpisode(issue) {
       episode.origin?.runId !== Number(first[1]) || !Number.isSafeInteger(episode.origin?.attempt) || episode.origin.attempt <= 0 ||
       !episode.bundle?.scope || !/^[a-f0-9]{40}$/.test(episode.bundle.sourceSHA || "") ||
       !Array.isArray(episode.bundle.failures) || !episode.bundle.failures.length ||
-      episode.key !== digest(canonical(episode.bundle)) || !Array.isArray(episode.observations)) return null;
+      !Array.isArray(episode.observations)) return null;
   const scope = episode.bundle.scope;
   if (canonical(scopeOf({
     workflow_id: scope.workflowId, head_repository: {full_name: scope.headRepository},
@@ -239,7 +267,8 @@ function readEpisode(issue) {
   if (episode.bundle.failures.some((failure) =>
     typeof failure.check?.jobName !== "string" || !Array.isArray(failure.check.failedStepNames) ||
     failure.check.failedStepNames.some((step) => typeof step !== "string") ||
-    !FAILED.has(failure.conclusion) || !/^(?:[a-f0-9]{64}|opaque:[1-9]\d*\/[1-9]\d*\/[1-9]\d*)$/.test(failure.diagnosis || ""))) return null;
+    !FAILED.has(failure.conclusion) || !/^(?:(?:remote:)?[a-f0-9]{64}|opaque:[1-9]\d*\/[1-9]\d*\/[1-9]\d*)$/.test(failure.diagnosis || ""))) return null;
+  if (episode.key !== episodeKey(episode.bundle)) return null;
   if (episode.recovery && (!Number.isSafeInteger(episode.recovery.runId) || episode.recovery.runId <= 0 ||
       !Number.isSafeInteger(episode.recovery.attempt) || episode.recovery.attempt <= 0 ||
       !/^[a-f0-9]{40}$/.test(episode.recovery.sha || "") ||
@@ -251,7 +280,8 @@ function readEpisode(issue) {
   if (!episode.observations.length || episode.observations.some((observation) =>
     !Number.isSafeInteger(observation.runId) || observation.runId <= 0 ||
     !Number.isSafeInteger(observation.attempt) || observation.attempt <= 0 ||
-    observation.sha !== episode.bundle.sourceSHA)) return null;
+    !/^[a-f0-9]{40}$/.test(observation.sha || "") ||
+    (revisionBound(episode.bundle) && observation.sha !== episode.bundle.sourceSHA))) return null;
   if (!episode.observations.some((item) => item.runId === episode.origin.runId && item.attempt === episode.origin.attempt)) return null;
   return episode;
 }
@@ -271,6 +301,7 @@ function meaningfulDiagnosis(text, run, stepName = null) {
   if (run?.name === NOTEBOOK_WORKFLOW) {
     return notebookDiagnosis(lines, stepName);
   }
+  if (run?.name === CVMFS_WORKFLOW) return cvmfsMountDiagnosis(lines);
   const exit = lines.findLastIndex((line) => /^##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line));
   const isObjectStorageFragment = lines.some((line) =>
     /^\s*ERROR:\s*(?:object-storage\b|\d+\s+of\s+\d+\s+object-storage\b)/i.test(line) ||
@@ -439,7 +470,8 @@ function jobDiagnosis(log, job, run) {
     if (!diagnosis) return null;
     diagnostics.push({step: step?.name || null, diagnosis});
   }
-  return digest(canonical(diagnostics));
+  const remote = diagnostics.every(({diagnosis}) => diagnosis.cvmfsMount);
+  return `${remote ? "remote:" : ""}${digest(canonical(diagnostics))}`;
 }
 
 async function failureBundle(github, params, run, failedJobs) {
@@ -501,10 +533,20 @@ async function saveEpisode(github, params, issue, episode) {
   issue.body = body;
 }
 
+async function descendsFromAll(github, params, revisions, head) {
+  for (const revision of revisions) {
+    const comparison = (await github.rest.repos.compareCommitsWithBasehead({
+      ...params, basehead: `${revision}...${head}`,
+    })).data;
+    if (comparison.status !== "ahead") return false;
+  }
+  return true;
+}
+
 async function recover(github, params, issue, episode, candidates) {
   if (!episode.recovery) {
     for (const candidate of candidates) {
-      let success, jobs;
+      let success, jobs, olderRevisions;
       try {
         success = (await github.rest.actions.getWorkflowRunAttempt({
           ...params, run_id: candidate.id, attempt_number: candidate.run_attempt,
@@ -515,16 +557,13 @@ async function recover(github, params, issue, episode, candidates) {
           ...params, run_id: success.id, attempt_number: success.run_attempt, per_page: 100,
         });
         if (!covers(success, jobs, episode)) continue;
-        if (success.head_sha !== episode.bundle.sourceSHA) {
-          const comparison = (await github.rest.repos.compareCommitsWithBasehead({
-            ...params, basehead: `${episode.bundle.sourceSHA}...${success.head_sha}`,
-          })).data;
-          if (comparison.status !== "ahead") continue;
-        }
+        olderRevisions = new Set(episode.observations.map((item) => item.sha));
+        olderRevisions.delete(success.head_sha);
+        if (!await descendsFromAll(github, params, olderRevisions, success.head_sha)) continue;
       } catch { continue; }
       episode.recovery = {
         ...observationOf(success, jobs), covered: episode.observations.map((item) => ({...item})),
-        relation: success.head_sha === episode.bundle.sourceSHA ? "identical" : "descendant",
+        relation: olderRevisions.size ? "descendant" : "identical",
       };
       await saveEpisode(github, params, issue, episode);
       break;
@@ -603,7 +642,7 @@ async function adoptLegacy(github, params, issue, run, bundle, observation, comm
       observations.push(observationOf(prior, jobs));
     } catch { return null; }
   }
-  const episode = {key: digest(canonical(bundle)), origin: {runId: run.id, attempt: Math.min(...attempts)}, bundle, observations};
+  const episode = {key: episodeKey(bundle), origin: {runId: run.id, attempt: Math.min(...attempts)}, bundle, observations};
   await saveEpisode(github, params, issue, episode);
   return episode;
 }
@@ -673,10 +712,10 @@ async function reportWorkflowFailure({ github, context, core, repairEnabled = tr
   if (operational) repairNote = "Agent infrastructure needs attention. Automatic repair is disabled for this report to prevent recursive agent runs.";
   const issueMarker = `<!-- neurodesktop-workflow-failure: run=${run.id} -->`;
   const attemptMarker = `<!-- neurodesktop-workflow-failure-attempt: run=${run.id} attempt=${run.run_attempt} -->`;
-  const dispatchMarker = `<!-- neurodesktop-workflow-failure-dispatched: run=${run.id} attempt=${run.run_attempt} -->`;
+  const dispatchMarker = `${DISPATCH_RECEIPT} run=${run.id} attempt=${run.run_attempt} -->`;
   const runUrl = `${context.serverUrl || "https://github.com"}/${repository}/actions/runs/${run.id}`;
   const bundle = await failureBundle(github, params, run, failedJobs);
-  const key = bundle && digest(canonical(bundle));
+  const key = bundle && episodeKey(bundle);
   const observation = observationOf(run, jobs);
   let selected = episodes.find(({episode}) => episode.observations.some((item) =>
     item.runId === run.id && item.attempt === run.run_attempt));
@@ -767,7 +806,11 @@ async function reportWorkflowFailure({ github, context, core, repairEnabled = tr
   const pulls = await github.paginate(github.rest.pulls.list, {...params, state: "open", per_page: 100});
   if (pulls.some((pr) => coveringPull(pr, issue, repository, episode))) return {issue: issue.number, dispatched: false};
 
-  if (operational || cancelledWithoutSteps || !repairEnabled || !trustedHead || !defaultBranchRun || comments.some((comment) => ownsMarker(comment, dispatchMarker))) {
+  // Another agent would only repeat the investigation of a "remote:" symptom.
+  const repairOnce = episode && !revisionBound(episode.bundle);
+  const alreadyDispatched = comments.some((comment) => ownsMarker(comment, dispatchMarker) ||
+    (repairOnce && comment.user?.login === BOT && comment.body?.startsWith(DISPATCH_RECEIPT)));
+  if (operational || cancelledWithoutSteps || !repairEnabled || !trustedHead || !defaultBranchRun || alreadyDispatched) {
     return { issue: issue.number, dispatched: false, operational };
   }
 
