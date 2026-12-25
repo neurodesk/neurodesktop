@@ -234,15 +234,7 @@ class Container:
         return self.finish(f"SLURM_CONF_PATH=slurm.conf\n{functions}\n{launch}",
                            USE_SLURMDBD=str(use_slurmdbd), **env)
 
-    def start_slurmd(
-        self,
-        outcomes,
-        *,
-        use_cgroup=1,
-        cgroup_plugin="autodetect",
-        legacy_plugin="cgroup/v1",
-        before="",
-    ):
+    def start_slurmd(self, outcomes, *, use_cgroup=1, cgroup_plugin="autodetect"):
         for name in ("slurmd-count", "slurmd-attempts"):
             (self.root / name).unlink(missing_ok=True)
         etc = self.root / "etc/slurm"
@@ -279,11 +271,11 @@ class Container:
             "SLURMD_FALLBACK_REASON=''\n"
             "SLURMD_LEGACY_CGROUP_COMPAT_ATTEMPTED=0\n"
             "SLURMD_LEGACY_CGROUP_COMPAT_REASON=''\n"
-            f"LEGACY_CGROUP_COMPAT_PLUGIN={legacy_plugin}\n"
+            "LEGACY_CGROUP_COMPAT_PLUGIN=cgroup/v1\n"
             "LEGACY_CGROUP_COMPAT_MOUNTPOINT=tmp-cgroup\n"
         )
         return self.finish(
-            f"{setup}{helpers}\n{launch}\n{before}\nstart_slurmd\n",
+            f"{setup}{helpers}\n{launch}\nstart_slurmd\n",
             SLURMD_OUTCOMES=json.dumps(outcomes),
         )
 
@@ -625,11 +617,12 @@ def test_current_disabled_plugin_error_triggers_legacy_compat_after_old_log(cont
 
 def test_second_slurmd_attempt_checks_only_its_own_log_output(container):
     log_path = container.root / "var/log/slurm/slurmd.log"
-    stale_log = "[2026-01-01] error: cannot find cgroup plugin for disabled\n"
-    log_path.write_text(stale_log)
+    older_log = "[2026-01-01] slurmd version 25.11.2 started\n"
+    log_path.write_text(older_log)
     status, output = container.start_slurmd(
         [
-            {"exit": 1, "log": "[2026-01-02] error: failed to create cgroup\n"},
+            {"exit": 1, "log": "[2026-01-02] error: failed to create cgroup\n"
+                               "[2026-01-02] error: cannot find cgroup plugin for disabled\n"},
             {"exit": 1, "log": "[2026-01-02] fatal: Address already in use\n"},
             {"exit": 0, "log": "[2026-01-02] wrong third attempt\n"},
         ],
@@ -641,7 +634,7 @@ def test_second_slurmd_attempt_checks_only_its_own_log_output(container):
         {"attempt": 1, "proctrack": "proctrack/cgroup", "plugin": "autodetect"},
         {"attempt": 2, "proctrack": "proctrack/linuxproc", "plugin": "cgroup/v1"},
     ]
-    assert log_path.read_text().startswith(stale_log)
+    assert log_path.read_text().startswith(older_log)
 
     status, output = container.start_slurmd(
         [
@@ -654,4 +647,4 @@ def test_second_slurmd_attempt_checks_only_its_own_log_output(container):
     assert status == 0, output
     assert "Legacy cgroup compatibility fallback activated" in output
     assert len(container.slurmd_attempts()) == 3
-    assert log_path.read_text().startswith(stale_log)
+    assert log_path.read_text().startswith(older_log)
