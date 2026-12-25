@@ -23,7 +23,7 @@ exec >> "$DEFERRED_LOG" 2>&1
 
 # Prevent duplicate execution. The kernel releases this lock when the worker
 # ends for any reason, so stopping the container mid-startup cannot leave it held.
-# Services started below close the descriptor, or they would keep the lock.
+# Everything started below closes the descriptor, or it would keep the lock.
 mkdir -p "$DEFERRED_LOCK"
 exec 9<"$DEFERRED_LOCK"
 if ! flock -n 9; then
@@ -41,7 +41,7 @@ _wait_python=(python3)
 if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -x /usr/bin/python3 ]; then
     _wait_python=(/usr/bin/python3 -I)
 fi
-if ! "${_wait_python[@]}" /opt/neurodesktop/wait_for_jupyter.py; then
+if ! "${_wait_python[@]}" /opt/neurodesktop/wait_for_jupyter.py 9<&-; then
     echo "[deferred] Jupyter did not become available within 120s. Proceeding anyway."
 fi
 _phase_end "wait-for-jupyter"

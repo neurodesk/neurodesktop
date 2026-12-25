@@ -361,10 +361,13 @@ DEFERRED_DONE="$HOME/done"
 
 
 @contextmanager
-def deferred_worker(home, slurm):
-    """Run the worker's real lock and run sections with *slurm* as its service."""
+def deferred_worker(home, slurm, ready=""):
+    """Run the worker with *slurm* as its service and *ready* as its Jupyter probe."""
     script = source("deferred_startup.sh")
-    lock = script[script.index("DEFERRED_LOG="):script.index("# Phase timing helpers")]
+    lock = script[script.index("DEFERRED_LOG="):script.index("# ── CVMFS ──")]
+    probe = home / "ready.py"
+    probe.write_text(ready)
+    lock = lock.replace("/opt/neurodesktop/wait_for_jupyter.py", str(probe))
     run = script[script.index('echo "[deferred] Starting deferred initialization..."'):]
     stubs = f"start_cvmfs() {{ :; }}\nstart_slurm() {{\n{slurm}\n}}\n"
     process = subprocess.Popen(
@@ -417,6 +420,17 @@ def test_deferred_startup_leaves_a_running_worker_alone(tmp_path):
 def test_services_do_not_hold_the_deferred_startup_lock(tmp_path):
     with deferred_worker(tmp_path, 'sleep 60 &\ntouch "$HOME/first"') as first:
         assert first.wait(timeout=10) == 0
+        with deferred_worker(tmp_path, 'touch "$HOME/second"') as second:
+            assert second.wait(timeout=10) == 0
+    assert (tmp_path / "second").exists()
+
+
+def test_jupyter_probe_does_not_hold_the_deferred_startup_lock(tmp_path):
+    waiting = f'import time\nopen("{tmp_path}/probing", "w").close()\ntime.sleep(60)\n'
+    with deferred_worker(tmp_path, ":", ready=waiting) as first:
+        wait_for(tmp_path / "probing")
+        first.kill()  # Only the worker, not its probe.
+        first.wait(timeout=10)
         with deferred_worker(tmp_path, 'touch "$HOME/second"') as second:
             assert second.wait(timeout=10) == 0
     assert (tmp_path / "second").exists()
