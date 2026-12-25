@@ -22,7 +22,32 @@ trap cleanup EXIT
 docker run -d --init --user root --name "$slurm_container" \
     -e NEURODESKTOP_SLURM_ENABLE=1 -e NEURODESKTOP_SLURM_MODE=local \
     --entrypoint /bin/bash "$image_ref" -c 'sleep infinity'
+
+# Each container must create its own MUNGE key on first startup rather than
+# inheriting one from the image.
+docker exec "$slurm_container" bash -c '
+    if [ -e /etc/munge/munge.key ] || [ -L /etc/munge/munge.key ]; then
+        echo "Image must not contain /etc/munge/munge.key." >&2
+        exit 1
+    fi'
+
+# Check the owner and mode of the MUNGE key, then run the given command on the key
+# and the copy of the first one. Both stay inside the container.
+check_munge_key() {
+    docker exec "$slurm_container" bash -c '
+        key=/etc/munge/munge.key
+        if [ ! -s "$key" ] || [ "$(stat -c "%U:%G %a" "$key")" != "munge:munge 400" ]; then
+            echo "MUNGE key is missing, empty, or has the wrong owner or mode." >&2
+            exit 1
+        fi
+        if ! "$@" "$key" /root/first-munge.key; then
+            echo "MUNGE key could not be copied, or a restart changed it." >&2
+            exit 1
+        fi' check-munge-key "$@"
+}
+
 docker exec "$slurm_container" /opt/neurodesktop/setup_and_start_slurm.sh
+check_munge_key cp
 
 # Print the ID of a finished job once accounting has recorded it.
 record_job() {
@@ -47,6 +72,7 @@ restart_and_check_accounting() {
     docker "$stop_command" "$slurm_container"
     docker start "$slurm_container"
     docker exec "$slurm_container" /opt/neurodesktop/setup_and_start_slurm.sh
+    check_munge_key cmp -s
     docker exec "$slurm_container" bash -c '
         if ! scontrol show config | grep -Eq "^AccountingStorageType += accounting_storage/slurmdbd$"; then
             echo "Slurm came back without its accounting database." >&2
