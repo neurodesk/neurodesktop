@@ -34,9 +34,41 @@ Complete Trivy finding tables, pytest failure sections, exit-2
 object-storage missing-entry reports, and structured JupyterHub FSL notebook
 execution and report failures supply diagnostic identity (still scoped
 to the same source SHA and failure bundle). Successful setup output, runner IDs, and run-specific image tags do
-not define a failure. Missing, oversized, incomplete, or unrecognized diagnostics
+not define a failure. The random `ndenv` account names of the multiuser Slurm
+check are ignored too. Missing, oversized, incomplete, or unrecognized diagnostics
 remain specific to the run and attempt. A different SHA or failure bundle can
 create a separate incident even when a human later identifies a shared cause.
+
+Diagnosis reads only the output of the failed steps. A job log over 16 MiB
+counts as oversized. Image check logs reach 6.8 MB because they include the
+image build. The log is untrusted, so no part of the parsing may take
+quadratic time.
+
+GitHub reports step times in whole seconds, so times alone cannot separate a
+step from its neighbors. Except for the runner's own setup and cleanup steps,
+every step that ran prints one top-level `Run` header. The reporter gives the
+n-th of these steps the output from the n-th header up to the next one. The
+diagnosis counts as incomplete if the numbers of steps and headers differ, if a
+header is outside its step's time, if the start and end markers of composite
+actions do not pair up by ID, or if the failed step's output has no exit line or
+contains a line without a time from the step. In a composite action, all
+parts around the last exit line must have failed the step, and no other part.
+Notebook reports validate their own step headers instead.
+
+A job whose recorded steps include no failed one also stays specific to the run,
+because a failure in its log can be one that the job tolerated. So does a job
+with a cancelled or unfinished step. A log over 1 MiB also needs step times and
+the runner's closing line, `Cleaning up orphan processes`. Without that line,
+the log is cut off.
+
+A pytest report identifies a failure only if its summary lists as many failures
+as its last line counts. After a pytest or Trivy report, the step's exit line
+must follow with an exit code of that tool. Pytest reports with different exit
+codes are different failures. Only the image test's container log and Trivy's
+version notice can come in between, and they are not compared. After any other
+output, the step can have failed for another reason, so the diagnosis counts as
+incomplete. The same applies if the step has another `##[error]` line outside the
+pytest report. For Trivy, such lines are compared.
 
 A CVMFS mount failure is the one exception to the SHA rule. When the client
 consistently reports one failure on the mirror's side of the manifest download,
