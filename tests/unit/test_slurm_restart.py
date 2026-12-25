@@ -81,29 +81,56 @@ if os.environ.get("INSTALL") == "fails":
 open(data + "/mysql/complete", "w").close()
 '''
 
-# Slurm 25.11 gets its cluster ID from slurmdbd, which rejects any other, or invents
-# one without it. It calls fatal() for a missing state file only if slurmdbd confirmed
-# the registration. Otherwise it starts without that state, and saves it as empty.
+# Follows Slurm 25.11 through its start and first checkpoint. STOP_AFTER ends it
+# after that many changes to its files, as a stop of the container would.
 SLURMCTLD = f'''
 import os, sys
-if os.environ.get("CONTROLLER") == "stopped":
-    sys.exit("stopped before it registered")
-state = "var/spool/slurmctld"
+os.chdir("var/spool/slurmctld")
+database = "../slurm_acct_db.cluster"
+steps = int(os.environ.get("STOP_AFTER", "1000"))
 accounting = os.environ["USE_SLURMDBD"] == "1"
-try:
-    registration = open(state + "/clustername").read()
-except FileNotFoundError:
-    registration = None
-if accounting and registration not in (None, "{REGISTRATION}"):
-    sys.exit("fatal: CLUSTER ID MISMATCH")
-missing = [name for name in {STATE_FILES!r} if not os.path.exists(state + "/" + name)]
-if accounting and registration and missing:
-    sys.exit("fatal: No " + missing[0] + " file to recover")
-for name in missing:
-    open(state + "/" + name, "w").close()
+
+def change(action, *args):
+    global steps
+    if not steps:
+        sys.exit("stopped")
+    steps -= 1
+    try:
+        action(*args)
+    except FileNotFoundError:
+        pass
+
+def write(path, text):
+    change(lambda: open(path, "w").close())
+    change(lambda: open(path, "w").write(text))
+
+def read(path):
+    return open(path).read() if os.path.exists(path) else None
+
+registration = read("clustername")
+if registration == "":
+    sys.exit("fatal: CLUSTER NAME MISMATCH")
+confirmed = False
+if accounting:
+    if not read(database):
+        # slurmdbd accepts the ID of a cluster that it does not know yet.
+        change(lambda: open(database, "w").write(registration or "{REGISTRATION}"))
+    if registration and registration != read(database):
+        sys.exit("fatal: CLUSTER ID MISMATCH")
+    confirmed = bool(registration)
 if not registration:
-    with open(state + "/clustername", "w") as stream:
-        stream.write("{REGISTRATION}" if accounting else "neurodesktop|1370")
+    write("clustername", read(database) if accounting else "neurodesktop|1370")
+missing = [name for name in {STATE_FILES!r} if not read(name)]
+if missing and confirmed and "-i" not in sys.argv:
+    sys.exit("fatal: No " + missing[0] + " file to recover")
+for name in {STATE_FILES!r}:
+    text = read(name) or "nothing"
+    write(name + ".new", text)
+    change(os.unlink, name + ".old")
+    change(os.link, name, name + ".old")
+    change(os.unlink, name)
+    change(os.link, name + ".new", name)
+    change(os.unlink, name + ".new")
 '''
 
 
@@ -315,98 +342,95 @@ def test_unreadable_directory_is_not_taken_for_an_empty_one(container, recorded_
 
 
 def write_state(container, *names):
+    """A controller that is registered with slurmdbd and has saved *names*."""
     for name in names:
         (container.state / name).write_text(f"saved {name}")
     (container.state / "clustername").write_text(REGISTRATION)
+    (container.state.parent / "slurm_acct_db.cluster").write_text(REGISTRATION)
 
 
-@pytest.mark.parametrize("saved", [
-    pytest.param(("node_state",), id="stopped-before-the-first-checkpoint"),
-    pytest.param(tuple(name for name in STATE_FILES if name != "fed_mgr_state"),
-                 id="stopped-during-the-first-checkpoint"),
+def saved_state(container, *names):
+    return {name: (container.state / name).read_text() for name in names}
+
+
+@pytest.mark.parametrize("saved, unfinished", [
+    pytest.param((), (), id="first-start"),
+    pytest.param(("job_state", "node_state"), (), id="before-the-first-checkpoint"),
+    pytest.param(STATE_FILES, (), id="complete"),
+    pytest.param(STATE_FILES, STATE_FILES, id="stopped-before-in-the-last-step-of-a-save"),
 ])
-def test_controller_starts_after_a_stop_before_its_first_checkpoint(container, saved):
-    write_state(container, *saved)
-    status, output = container.start_slurmctld()
-    assert status == 0, output
-    for name in saved:
-        assert (container.state / name).read_text() == f"saved {name}"
+def test_controller_recovers_from_a_stop_after_any_step(tmp_path, saved, unfinished):
+    for steps in range(100):
+        container = Container(tmp_path / str(steps))
+        if saved:
+            write_state(container, *saved)
+        for name in unfinished:
+            os.link(container.state / name, container.state / f"{name}.new")
+        stopped, output = container.start_slurmctld(STOP_AFTER=str(steps))
+        assert not stopped or "stopped" in output, output
+        status, output = container.start_slurmctld()
+        assert status == 0, f"after {steps} steps: {output}"
+        assert (container.state / "clustername").read_text() == REGISTRATION
+        assert saved_state(container, *saved) == {name: f"saved {name}" for name in saved}
+        if not stopped:
+            break
+    assert steps > len(STATE_FILES), "the controller was never stopped"
 
 
-def test_controller_keeps_a_complete_state_directory(container):
-    write_state(container, *STATE_FILES)
-    status, output = container.start_slurmctld()
-    assert status == 0, output
-    for name in STATE_FILES:
-        assert (container.state / name).read_text() == f"saved {name}"
-    assert (container.state / "clustername").read_text() == REGISTRATION
+# Each start is given as accounting on or off, and the step at which it is stopped.
+@pytest.mark.parametrize("registered, starts", [
+    pytest.param(True, [(1, 0), (0, None)], id="then-no-accounting"),
+    pytest.param(True, [(1, 0), (0, 0), (1, 0), (0, None)], id="stopped-repeatedly"),
+    pytest.param(False, [(0, 2), (1, 1), (0, None)], id="first-started-without-accounting"),
+])
+def test_controller_keeps_the_cluster_id_that_the_database_knows(container, registered, starts):
+    if registered:
+        write_state(container, "job_state")
+    for use_slurmdbd, step in [*starts, (1, None)]:
+        env = {} if step is None else {"STOP_AFTER": str(step)}
+        status, output = container.start_slurmctld(use_slurmdbd, **env)
+        assert (status == 0) == (step is None), output
 
 
 @pytest.mark.parametrize("use_slurmdbd", [1, 0])
-@pytest.mark.parametrize("saved", [
-    pytest.param(tuple(name for name in STATE_FILES if name != "job_state"),
-                 id="after-the-first-checkpoint"),
-    pytest.param(("node_state",), id="before-the-first-checkpoint"),
+@pytest.mark.parametrize("current", [
+    pytest.param(None, id="missing"), pytest.param("", id="empty"),
 ])
-def test_controller_gets_back_state_whose_replacement_was_interrupted(
-        container, saved, use_slurmdbd):
-    # Slurm replaces a file in two steps. A stop between them leaves only ".old",
-    # which it does not read, with or without accounting.
-    write_state(container, *saved)
+def test_controller_gets_its_queue_back_from_the_previous_save(container, current, use_slurmdbd):
+    write_state(container, "node_state")
+    if current is not None:
+        (container.state / "job_state").write_text(current)
     (container.state / "job_state.old").write_text("queued jobs")
     status, output = container.start_slurmctld(use_slurmdbd)
     assert status == 0, output
-    assert (container.state / "job_state").read_text() == "queued jobs"
-    for name in saved:
-        assert (container.state / name).read_text() == f"saved {name}"
+    assert saved_state(container, "job_state", "node_state") == {
+        "job_state": "queued jobs", "node_state": "saved node_state"}
 
 
 @pytest.mark.parametrize("use_slurmdbd", [1, 0])
-def test_controller_does_not_start_without_a_queue_it_could_not_restore(container, use_slurmdbd):
+@pytest.mark.parametrize("current, previous", [
+    pytest.param("", None, id="empty"),
+    pytest.param(None, "", id="missing-with-an-empty-previous-save"),
+    pytest.param("", "queued jobs", id="failed-restore"),
+])
+def test_controller_does_not_start_without_a_queue_that_it_had(
+        container, current, previous, use_slurmdbd):
     write_state(container, "node_state")
-    (container.state / "job_state.old").write_text("queued jobs")
+    for name, content in (("job_state", current), ("job_state.old", previous)):
+        if content is not None:
+            (container.state / name).write_text(content)
     container.command("ln", "#!/bin/sh\necho 'Read-only file system' >&2\nexit 1\n")
     status, output = container.start_slurmctld(use_slurmdbd)
     assert status != 0, output
-    assert not (container.state / "job_state").exists()
-    assert (container.state / "job_state.old").read_text() == "queued jobs"
-    assert (container.state / "clustername").read_text() == REGISTRATION
+    assert not (container.state / "assoc_usage").exists(), "slurmctld must not run"
+    if previous:
+        assert (container.state / "job_state.old").read_text() == previous
 
 
-def test_controller_keeps_the_newer_of_two_saves(container):
-    write_state(container, *STATE_FILES)
-    (container.state / "job_state.old").write_text("earlier queue")
+def test_controller_still_refuses_to_start_on_a_foreign_registration(container):
+    write_state(container, "job_state")
+    (container.state / "clustername").write_text("neurodesktop|7")
     status, output = container.start_slurmctld()
-    assert status == 0, output
-    assert (container.state / "job_state").read_text() == "saved job_state"
-
-
-def test_controller_keeps_its_cluster_id_when_its_recovery_is_interrupted(container):
-    # Stopped again before it registered, then up without accounting for long
-    # enough to save its complete state, then with accounting again.
-    write_state(container, "node_state")
-    status, output = container.start_slurmctld(CONTROLLER="stopped")
-    assert status != 0, output
-    for use_slurmdbd in (0, 1):
-        status, output = container.start_slurmctld(use_slurmdbd)
-        assert status == 0, output
-        assert (container.state / "clustername").read_text() == REGISTRATION
-
-
-def test_controller_recovery_can_be_interrupted_repeatedly(container):
-    write_state(container, "node_state")
-    for use_slurmdbd in (1, 0, 1, 1, 0):
-        status, output = container.start_slurmctld(use_slurmdbd, CONTROLLER="stopped")
-        assert status != 0, output
-    status, output = container.start_slurmctld()
-    assert status == 0, output
-    assert (container.state / "clustername").read_text() == REGISTRATION
-    assert (container.state / "node_state").read_text() == "saved node_state"
-
-
-def test_controller_keeps_its_cluster_id_without_accounting(container):
-    # Without slurmdbd to supply it, Slurm would invent an ID that the database
-    # rejects once accounting is back.
-    write_state(container, "node_state")
-    container.start_slurmctld(use_slurmdbd=0)
-    assert (container.state / "clustername").read_text() == REGISTRATION
+    assert status != 0
+    assert "CLUSTER ID MISMATCH" in output
+    assert saved_state(container, "job_state") == {"job_state": "saved job_state"}

@@ -896,47 +896,49 @@ node_has_bad_state() {
     [[ -z "${state}" || "${state}" == *UNKNOWN* || "${state}" == *NOT_RESPONDING* || "${state}" == *DRAIN* || "${state}" == *DOWN* || "${state}" == *FAIL* ]]
 }
 
-# Make the state that a stopped slurmctld left behind usable again.
-#
-# slurmctld replaces a state file by linking it to ".old", removing it, and
-# linking the new version in its place. A stop in between leaves only ".old",
-# which it never reads: it refuses to start, or without accounting starts with an
-# empty queue and deletes the files of its jobs. ".old" is the last finished save.
-#
-# slurmctld also writes "clustername" when it first registers with slurmdbd, but
-# some of these files only at its first checkpoint, five minutes later, or on a
-# clean exit, which stopping the container does not give it. It then refuses to
-# start. A file without an ".old" copy was never saved, so nothing is lost. Set the
-# registration aside then: slurmdbd supplies the same cluster ID again. If another
-# stop comes first and accounting is off next time, it is needed again. slurmctld
-# would invent an ID instead, which slurmdbd rejects once it is back.
+# Make the state that a stopped slurmctld left behind usable again. slurmctld
+# replaces a state file "X" like this: write "X.new", link "X" to "X.old", remove
+# "X", link "X.new" to "X", remove "X.new". A stop can come after any of these steps.
+SLURMCTLD_RECOVERY_ARGS=()
 prepare_slurmctld_state() {
-    local state_dir=/var/spool/slurmctld name state_file never_saved=0
-    local registration="${state_dir}/clustername"
+    local state_dir=/var/spool/slurmctld name state_file
+
+    # Stopped while it first wrote its cluster ID, which slurmdbd supplies again.
+    if [ ! -s "${state_dir}/clustername" ]; then
+        rm -f "${state_dir}/clustername"
+    fi
+
+    # Stopped before the last step. The next save would empty "X" with "X.new".
+    for state_file in "${state_dir}"/*.new; do
+        if [ "${state_file}" -ef "${state_file%.new}" ]; then
+            rm -f "${state_file}"
+        fi
+    done
 
     for name in assoc_usage fed_mgr_state job_state node_state resv_state trigger_state; do
         state_file="${state_dir}/${name}"
-        if [ -e "${state_file}" ]; then
+        if [ -s "${state_file}" ]; then
             continue
-        fi
-        if [ -e "${state_file}.old" ]; then
+        elif [ -s "${state_file}.old" ]; then
+            # slurmctld never reads this copy. Without its queue it refuses to
+            # start, or deletes the files of the jobs that it no longer knows.
             echo "[INFO] Restoring ${state_file} from its .old copy after an interrupted save."
-            ln "${state_file}.old" "${state_file}" || return 1
-        else
-            never_saved=1
+            ln -f "${state_file}.old" "${state_file}" || return 1
+        elif [ -e "${state_file}" ] || [ -e "${state_file}.old" ]; then
+            echo "[ERROR] ${state_file} is empty or missing and has no usable copy. Not starting slurmctld without it."
+            return 1
+        elif [ "${USE_SLURMDBD}" -eq 1 ] && [ -e "${state_dir}/clustername" ]; then
+            # Never saved. slurmctld registers with slurmdbd at once, but saves some
+            # of these files only after five minutes or on a clean exit, which
+            # stopping the container does not give it. Once registered it refuses
+            # to start without them, unless told to ignore that (-i).
+            SLURMCTLD_RECOVERY_ARGS=(-i)
         fi
     done
-    if [ "${USE_SLURMDBD}" -eq 1 ]; then
-        if [ "${never_saved}" -eq 1 ] && [ -e "${registration}" ]; then
-            mv -f "${registration}" "${registration}.old"
-        fi
-    elif [ ! -e "${registration}" ] && [ -e "${registration}.old" ]; then
-        mv "${registration}.old" "${registration}"
-    fi
 }
 
 start_slurmctld() {
-    if /usr/sbin/slurmctld -f "${SLURM_CONF_PATH}" -L /var/log/slurm/slurmctld.log; then
+    if /usr/sbin/slurmctld "${SLURMCTLD_RECOVERY_ARGS[@]}" -f "${SLURM_CONF_PATH}" -L /var/log/slurm/slurmctld.log; then
         return 0
     fi
     echo "[ERROR] Failed to start slurmctld. Recent log output:"

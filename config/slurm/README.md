@@ -94,14 +94,14 @@ that a service is ready or that its data is complete:
   without the marker is never cleared, even if MariaDB cannot start on it.
 - **Controller state:** `slurmctld` records its cluster registration at once,
   but writes some state files only at its first checkpoint after five minutes.
-  Without them it refuses to start. If such a file was never saved, startup
-  renames only the registration file, `/var/spool/slurmctld/clustername`, to
-  `clustername.old`, and `slurmdbd` supplies the same cluster ID again. All other
-  state is kept. If accounting is off at the next start and there is no new
-  registration yet, startup puts the old one back.
+  Without them it refuses to start. If such a file was never saved, startup runs
+  `slurmctld -i`, which accepts missing files. The registration and all saved
+  state are kept.
 - **Interrupted save:** `slurmctld` replaces a state file in steps, and a stop
-  between them leaves only the previous save, with the suffix `.old`.
+  between them can leave only the previous save, with the suffix `.old`.
   `slurmctld` does not read that copy, so startup restores the file from it.
+  If a file is empty or missing and its copy is unusable, startup reports an
+  error and does not start `slurmctld`.
 
 Finished jobs stay in `sacct`, and queued jobs stay in the queue. `slurmctld`
 saves the queue up to five seconds late, so a forced stop can lose the latest
