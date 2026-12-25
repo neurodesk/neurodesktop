@@ -304,12 +304,17 @@ function pytestSections(lines) {
   const summary = lines.findIndex((line, index) => index > start && /^=+ short test summary info =+$/.test(line));
   const end = lines.findIndex((line, index) => index > summary && line.endsWith("=") && /^=+ .*\b(?:failed|errors?)\b/.test(line));
   if (start < 0 || summary < 0 || end < 0) return null;
+  // A complete report lists as many failures as it counts. A second report could hold a different failure.
+  const listed = lines.slice(summary, end).filter((line) => /^(?:FAILED|SUBFAILED|ERROR)\b/.test(line)).length;
+  const counted = [...lines[end].matchAll(/ (\d+) (?:failed|errors?)\b/g)].reduce((sum, [, count]) => sum + Number(count), 0);
+  const second = lines.slice(end).some((line) => /^=+ (?:FAILURES|ERRORS|short test summary info) =+$/.test(line));
+  if (!counted || counted !== listed || second) return null;
   // test_slurm_multiuser.py gives its accounts a new random name in every run.
   return lines.slice(start, end).join("\n").trim().replace(/\bndenv[0-9a-f]{12}\b/g, "ndenv<random>");
 }
 
 function timeOf(line) {
-  return Date.parse(line.match(/^\d{4}-\d\d-\d\dT[\d:.]+Z/)?.[0]);
+  return Date.parse(line.match(/^\d{4}-\d\d-\d\dT[\d:.]+Z(?= |$)/)?.[0]);
 }
 
 function isDuring(step, line) {
@@ -327,22 +332,23 @@ function stepSections(lines, steps) {
   const headers = [], open = [];
   let paired = true;
   lines.forEach((line, index) => {
-    const [, marker, id] = line.match(/^\S+Z ##\[(start|end)-action (?:.*\bid=([^;\]]*))?/) || [];
-    if (marker === "start") open.push(id);
-    else if (marker === "end") paired = open.pop() === id && paired;
-    else if (!open.length && /^\S+Z ##\[group\]Run /.test(line)) headers.push(index);
+    if (/^(?:\S+Z )?##\[(?:start|end)-action\b/.test(line)) {
+      const [, started, ended] = line.match(/^\S+Z ##\[(?:start-action .*;id=([^;\]]+)|end-action id=([^;\]]+);.*)\]$/) || [];
+      if (started) open.push(started);
+      else if (!ended || open.pop() !== ended) paired = false;
+    } else if (!open.length && /^\S+Z ##\[group\]Run /.test(line)) headers.push(index);
   });
   if (!paired || open.length || ran.length !== headers.length || !ran.every((step, index) => isDuring(step, lines[headers[index]]))) return new Map();
   return new Map(ran.map((step, index) => [step, lines.slice(headers[index], headers[index + 1])]));
 }
 
 // A step's output is complete if it has an exit line and no text without a time from the step.
-// Later output of the runner's own steps can follow that of the last step.
+// Later lines can follow, such as the output of the runner's own steps.
 function completeOutput(section, step) {
   const text = section.filter((line) => line.trim());
   const end = text.findLastIndex((line) => isDuring(step, line)) + 1;
   const output = text.slice(0, end);
-  return output.every((line) => isDuring(step, line)) && text.slice(end).every((line) => timeOf(line)) &&
+  return output.every((line) => isDuring(step, line)) && text.slice(end).every((line) => timeOf(line) > Date.parse(step.completed_at)) &&
     output.some((line) => /^\S+Z ##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line)) ? output : null;
 }
 
@@ -505,6 +511,8 @@ function jobDiagnosis(log, job, run) {
   // GitHub joins large logs from parts that each start with a byte order mark.
   const lines = log.replace(/^\ufeff|\x1b\[[0-9;]*m/gm, "").split("\n");
   const steps = (job.steps || []).filter((step) => FAILED.has(step.conclusion));
+  // If no recorded step failed, a failure in the log can be one that the job tolerated.
+  if (job.steps?.length && !steps.length) return null;
   const sections = steps.length ? steps : [null];
   const ownLines = stepSections(lines, job.steps || []);
   const diagnostics = [];

@@ -54,6 +54,12 @@ actions do not pair up by ID, or if the failed step's output has no exit line or
 contains a line without a time from the step. Notebook reports validate their
 own step headers instead.
 
+A job whose recorded steps include no failed one also stays specific to the run,
+because a failure in its log can be one that the job tolerated. A pytest report
+identifies a failure only if its summary lists as many failures as its last line
+counts and no second report follows in the same step. Other output after the
+report is not compared.
+
 A CVMFS mount failure is the one exception to the SHA rule. When the client
 consistently reports one failure on the mirror's side of the manifest download,
 such as `host serving data too slowly`, the diagnosis is marked `remote:`. If

@@ -652,6 +652,21 @@ def test_exit_code_of_a_wrapped_process_is_not_a_diagnosis(message, issues):
     assert len(run_reporter(runs=runs)["issues"]) == issues
 
 
+def test_pytest_report_with_failed_subtests_and_teardown_errors_groups_repeats():
+    report = (
+        "===== ERRORS =====\n_____ ERROR at teardown of test_both _____\nE   RuntimeError: teardown\n"
+        "===== FAILURES =====\n_____ test_sub [i=1] _____\nE   assert 1 != 1\n"
+        "===== short test summary info =====\nSUBFAILED(i=1) test_x.py::test_sub - assert 1 != 1\n"
+        "FAILED test_x.py::test_sub - contains 1 failed subtest\nFAILED test_x.py::test_both - assert 0\n"
+        "ERROR test_x.py::test_both - RuntimeError: teardown\n"
+        "===== 3 failed, 1 passed, 1 error, 2 subtests passed in 0.06s =====\n"
+    )
+    runs = [incident_run(), incident_run(1235, 11)]
+    for run in runs:
+        run["logs"] = dict.fromkeys(run["logs"], report)
+    assert len(run_reporter(runs=runs)["issues"]) == 1
+
+
 @pytest.mark.parametrize("same_error", [True, False])
 def test_pytest_failure_sections_keep_assertions_and_ignore_setup(same_error):
     section = (
@@ -745,10 +760,9 @@ OTHER_ERROR = _swap("returned non-zero exit status 1", "timed out after 90 secon
 BYTE_ORDER_MARK = _swap(f"2026-10-20T{BUSY}Z E   ", f"\ufeff2026-10-20T{BUSY}Z E   ")
 
 
-def _composite_step(error):
-    return _insert(
-        SLURM_HEADER, *_pytest_failure(error), "##[start-action display=Clean up;id=x]", "##[debug]Starting: Clean up",
-        "##[group]Run rm -f report", "##[end-action id=x;outcome=success]")
+COMPOSITE_STEP = _insert(
+    SLURM_HEADER, "##[start-action display=Clean up;id=x]", "##[debug]Starting: Clean up",
+    "##[group]Run rm -f report", "##[end-action id=x;outcome=success]")
 
 
 def _failing_cleanup(error):
@@ -760,7 +774,7 @@ def _failing_cleanup(error):
     ([], [OTHER_ERROR]),
     ([], [_swap("ndenv8608ab958d17", "jovyan")]),
     ([BYTE_ORDER_MARK], [BYTE_ORDER_MARK, OTHER_ERROR]),
-    ([_composite_step("alpha")], [_composite_step("beta")]),
+    ([COMPOSITE_STEP], [COMPOSITE_STEP, OTHER_ERROR]),
     ([_failing_cleanup("alpha")], [_failing_cleanup("beta")]),
 ], ids=["error", "user", "byte-order-mark", "composite-step", "next-step-fails-too"])
 def test_large_image_check_log_keeps_different_failures_apart(first, later):
@@ -769,31 +783,63 @@ def test_large_image_check_log_keeps_different_failures_apart(first, later):
     assert all("opaque:" not in issue["body"] for issue in output["issues"])
 
 
-@pytest.mark.parametrize("edits", [
-    [_insert(BUILD_HEADER, "#" * 16 * 1024 * 1024)],
-    [_swap(EXIT, "The runner stopped"), _failing_cleanup("alpha")],
-    [_swap(f"2026-10-20T{BUSY}Z {EXIT}", f"2026-10-20T10:05:02.0000000Z {EXIT}")],
-    [_swap(f"2026-10-20T{BUSY}Z E   ", "E   ")],
-    [_swap(f"{EXIT}\n", f"{EXIT}\nThe runner stopped\n")],
-    [_insert(SLURM_HEADER, *_pytest_failure("alpha"), EXIT, "##[group]Run diagnostics")],
-    # The scan's own commands look like the two steps that are missing at the end of the log.
-    [_insert("##[group]Run entrypoint.sh", "##[debug]Probe", "##[group]Run pytest", *_pytest_failure("alpha"), EXIT,
-             "##[group]Run report"), lambda log: log.split(f"2026-10-20T{BUSY}Z {SLURM_HEADER}")[0]],
-    [_insert(CLEANUP_HEADER, "##[start-action display=Clean up;id=x]", *_pytest_failure("alpha"), EXIT)],
-    [_insert(CLEANUP_HEADER, "##[end-action id=x;outcome=success]", "##[start-action display=Clean up;id=x]",
-             *_pytest_failure("alpha"), EXIT)],
-    # Another id closes the scan, so its own commands look like the missing steps.
-    [_insert("##[group]Run entrypoint.sh", "##[end-action id=other;outcome=success]", "##[group]Run pytest",
-             *_pytest_failure("alpha"), EXIT, "##[group]Run report", "##[start-action display=Report;id=report]",
-             "##[end-action id=report;outcome=success]"), lambda log: log.split("Report Summary")[0] + "\n"],
+def _closed_scan(end_marker):
+    """After this marker the scan's own commands look like the steps that are missing at the end of the log."""
+    return [_insert(
+        "##[group]Run entrypoint.sh", end_marker, "##[group]Run pytest", *_pytest_failure("alpha"), EXIT,
+        "##[group]Run report", "##[start-action display=Report;id=report]", "##[end-action id=report;outcome=success]",
+    ), lambda log: log.split("Report Summary")[0] + "\n"]
+
+
+UNCLEAR_LOGS = {
+    "oversized": [_insert(BUILD_HEADER, "#" * 16 * 1024 * 1024)],
+    "no-exit": [_swap(EXIT, "The runner stopped"), _failing_cleanup("alpha")],
+    "late-exit": [_swap(f"2026-10-20T{BUSY}Z {EXIT}", f"2026-10-20T10:05:02.0000000Z {EXIT}")],
+    "line-without-time": [_swap(f"2026-10-20T{BUSY}Z E   ", "E   ")],
+    "line-with-unclear-time": [_swap(f"{BUSY}Z {EXIT}", f"{BUSY}Z-Z {EXIT}")],
+    "end-without-time": [_swap(f"{EXIT}\n", f"{EXIT}\nThe runner stopped\n")],
+    "end-with-earlier-line": [_swap(f"{EXIT}\n", f"{EXIT}\n" + _stamped("10:00:05.1000000", "Unpacking"))],
+    "second-report": [_insert(SLURM_HEADER, *_pytest_failure("alpha"))],
+    "captured-report": [_insert("=================== FAILURES ===================", *_pytest_failure("alpha")[3:])],
+    "unlisted-failure": [_swap(_stamped(BUSY, "FAILED test_slurm_multiuser.py::test_login_environments"), "")],
+    "uncounted-failure": [_swap("= 1 failed in", "= failed in"), _swap("FAILED test_slurm", "test_slurm")],
+    "extra-header": [_insert(SLURM_HEADER, *_pytest_failure("alpha"), EXIT, "##[group]Run diagnostics")],
     # An extra header in the build and a missing one at the end give the scan's output to the failed step.
-    [_swap(f"{BUILD_HEADER}\n", f"{BUILD_HEADER}\n" + _stamped("10:03:00.1000000", "##[group]Run diagnostics")),
-     _swap("Report Summary\n", "Probe\n" + _stamped(BUSY, *_pytest_failure("alpha"), EXIT)), _swap(CLEANUP_HEADER, "Removed")],
-], ids=["oversized", "no-exit", "late-exit", "line-without-time", "end-without-time", "extra-header",
-        "truncated-in-composite", "unclosed-composite", "misordered-composite", "mismatched-composite",
-        "shifted-headers"])
+    "shifted-headers": [
+        _swap(f"{BUILD_HEADER}\n", f"{BUILD_HEADER}\n" + _stamped("10:03:00.1000000", "##[group]Run diagnostics")),
+        _swap("Report Summary\n", "Probe\n" + _stamped(BUSY, *_pytest_failure("alpha"), EXIT)), _swap(CLEANUP_HEADER, "Removed")],
+    # The scan's own commands look like the two steps that are missing at the end of the log.
+    "nested-headers": [
+        _insert("##[group]Run entrypoint.sh", "##[debug]Probe", "##[group]Run pytest", *_pytest_failure("alpha"), EXIT,
+                "##[group]Run report"), lambda log: log.split(f"2026-10-20T{BUSY}Z {SLURM_HEADER}")[0]],
+    "unclosed-composite": [_insert(CLEANUP_HEADER, "##[start-action display=Clean up;id=x]", *_pytest_failure("alpha"), EXIT)],
+    "misordered-composite": [
+        _insert(CLEANUP_HEADER, "##[end-action id=x;outcome=success]", "##[start-action display=Clean up;id=x]")],
+    "mismatched-composite": _closed_scan("##[end-action id=other;outcome=success]"),
+    "marker-with-two-ids": _closed_scan("##[end-action id=other;outcome=success;id=trivy]"),
+    "marker-cut-off": _closed_scan("##[end-action id=trivy"),
+    "marker-without-id": [_swap(";id=trivy]", "]"), *_closed_scan("##[end-action outcome=success]")],
+    "marker-without-start": [_insert(CLEANUP_HEADER, "##[end-action outcome=success]")],
+    "marker-without-time": [
+        *_closed_scan("##[debug]Probe"), _swap("##[group]Run entrypoint.sh", "Probe"),
+        _swap(f"2026-10-20T{BUSY}Z ##[start-action display=Run Trivy", "##[start-action display=Run Trivy")],
+}
+
+
+@pytest.mark.parametrize("edits", UNCLEAR_LOGS.values(), ids=UNCLEAR_LOGS)
 def test_oversized_or_unclear_image_check_log_stays_opaque_and_never_groups(edits):
     output = run_reporter(runs=[_image_check_run(1234, 10, edits), _image_check_run(1235, 11, edits)])
+    assert len(output["issues"]) == 2
+    assert all("opaque:" in issue["body"] for issue in output["issues"])
+
+
+def test_tolerated_failure_of_a_job_without_a_failed_step_stays_opaque():
+    no_scan_report = [_swap("Report Summary", "No findings")]
+    runs = [_image_check_run(1234, 10, no_scan_report), _image_check_run(1235, 11, no_scan_report)]
+    for run in runs:
+        for step in run["jobs"][0]["steps"]:
+            step["conclusion"] = step["conclusion"].replace("failure", "success")
+    output = run_reporter(runs=runs)
     assert len(output["issues"]) == 2
     assert all("opaque:" in issue["body"] for issue in output["issues"])
 
