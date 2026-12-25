@@ -1368,6 +1368,16 @@ def test_new_cvmfs_outage_after_recovery_starts_its_own_repair():
     assert [call["inputs"]["issue-number"] for call in calls_of(output, "dispatch")] == ["100", "101"]
 
 
+def test_paused_cvmfs_check_keeps_the_outage_open_until_the_mirror_passes():
+    paused = _cvmfs_run(1235, 11, conclusion="success")
+    for job in paused["jobs"]:
+        job["steps"][0]["conclusion"] = "skipped"
+    outage = _cvmfs_run(1234, 10)
+    assert [issue["state"] for issue in run_reporter(runs=[outage, paused])["issues"]] == ["open"]
+    resumed = _cvmfs_run(1236, 12, conclusion="success")
+    assert [issue["state"] for issue in run_reporter(runs=[outage, paused, resumed])["issues"]] == ["closed"]
+
+
 def test_untrusted_receipt_cannot_suppress_the_repair_of_a_cvmfs_outage():
     output = run_reporter(comments=[marker_comment("dispatched", user="contributor", issue=100)],
                           runs=[_cvmfs_run(1235, 11)])

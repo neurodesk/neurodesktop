@@ -257,6 +257,15 @@ Remove an endpoint only after a maintainer decides to decommission it, and keep
 the pool and matrix identical when doing so. See
 [incident repair scope](agentic-workflows.md#incident-repair-scope).
 
+When a maintainer announces that a mirror is shut down for a while, list it in
+`CVMFS_PLANNED_OUTAGES` in the health workflow with the last UTC date to skip.
+Until the end of that date, its job shows a warning and skips the check. The
+check resumes the next day without another change. List every name of the
+machine, including its CDN alias. An open incident for the mirror stays open
+during the pause, because only a passed check closes it. The mirror stays in
+the selector pool: clients skip a server that does not answer and can use it
+again once it returns.
+
 The scheduled [object-storage health workflow](../../.github/workflows/test-objectstorage.yml)
 checks a validated snapshot of the same Neurocommand inventory. Each object's
 HEAD request must finish successfully with HTTP 200. Redirects, other HTTP
