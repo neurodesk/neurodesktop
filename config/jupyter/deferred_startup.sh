@@ -16,7 +16,7 @@ if [ "${EUID:-$(id -u)}" -eq 0 ]; then
 fi
 
 DEFERRED_LOG="/tmp/neurodesktop-deferred-startup.log"
-DEFERRED_LOCK="/tmp/neurodesktop-deferred-startup.lock"
+DEFERRED_LOCK="/tmp/neurodesktop-deferred-startup.${EUID}.lock"
 DEFERRED_DONE="/tmp/neurodesktop-deferred-startup.done"
 
 exec >> "$DEFERRED_LOG" 2>&1
@@ -24,9 +24,10 @@ exec >> "$DEFERRED_LOG" 2>&1
 # Prevent duplicate execution. The kernel releases this lock when the worker
 # ends for any reason, so stopping the container mid-startup cannot leave it held.
 # Everything started below closes the descriptor, or it would keep the lock.
-mkdir -p "$DEFERRED_LOCK"
-exec 9<"$DEFERRED_LOCK"
-if ! flock -n 9; then
+# Apptainer users may share the host's /tmp, so each user has their own lock.
+if ! { mkdir -p "$DEFERRED_LOCK" && exec 9<"$DEFERRED_LOCK"; }; then
+    echo "[deferred] Could not open $DEFERRED_LOCK. Continuing without it."
+elif ! flock -n 9; then
     echo "[deferred] Already running. Exiting."
     exit 0
 fi

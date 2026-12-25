@@ -1,5 +1,6 @@
 """Exercise startup work against temporary homes without the image."""
 
+import fcntl
 import json
 import os
 import shlex
@@ -363,7 +364,8 @@ DEFERRED_DONE="$HOME/done"
 @contextmanager
 def deferred_worker(home, slurm, ready=""):
     """Run the worker with *slurm* as its service and *ready* as its Jupyter probe."""
-    script = source("deferred_startup.sh")
+    # Move the script's own files before adding paths of the test, which may be in /tmp too.
+    script = source("deferred_startup.sh").replace("/tmp/", f"{home}/")
     lock = script[script.index("DEFERRED_LOG="):script.index("# ── CVMFS ──")]
     probe = home / "ready.py"
     probe.write_text(ready)
@@ -371,7 +373,7 @@ def deferred_worker(home, slurm, ready=""):
     run = script[script.index('echo "[deferred] Starting deferred initialization..."'):]
     stubs = f"start_cvmfs() {{ :; }}\nstart_slurm() {{\n{slurm}\n}}\n"
     process = subprocess.Popen(
-        ["bash", "-c", (lock + stubs + run).replace("/tmp/", f"{home}/")],
+        ["bash", "-c", lock + stubs + run],
         env={**os.environ, "HOME": str(home)}, start_new_session=True,
     )
     try:
@@ -434,6 +436,28 @@ def test_jupyter_probe_does_not_hold_the_deferred_startup_lock(tmp_path):
         with deferred_worker(tmp_path, 'touch "$HOME/second"') as second:
             assert second.wait(timeout=10) == 0
     assert (tmp_path / "second").exists()
+
+
+def test_unusable_deferred_startup_lock_does_not_pass_for_a_running_worker(tmp_path):
+    (tmp_path / f"neurodesktop-deferred-startup.{os.geteuid()}.lock").touch()
+    with deferred_worker(tmp_path, 'touch "$HOME/first"') as worker:
+        assert worker.wait(timeout=10) == 0
+    assert (tmp_path / "first").exists()
+    assert "Could not open" in (tmp_path / "neurodesktop-deferred-startup.log").read_text()
+
+
+def test_deferred_startup_ignores_the_lock_of_another_user(tmp_path):
+    # Apptainer users may share the host's /tmp.
+    other = tmp_path / f"neurodesktop-deferred-startup.{os.geteuid() + 1}.lock"
+    other.mkdir()
+    held = os.open(other, os.O_RDONLY)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with deferred_worker(tmp_path, 'touch "$HOME/first"') as worker:
+            assert worker.wait(timeout=10) == 0
+    finally:
+        os.close(held)
+    assert (tmp_path / "first").exists()
 
 
 def test_home_permissions_protect_cache_and_new_ssh_files(tmp_path):
