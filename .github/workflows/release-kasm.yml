@@ -43,7 +43,7 @@ jobs:
       - name: Test release tooling
         run: |
           python3 -m pip install pytest pyyaml
-          python3 -m pytest tests/unit/test_kasm_submission.py tests/unit/test_kasm_workspace.py tests/unit/test_kasm_release_workflow.py -q
+          python3 -m pytest tests/unit/test_kasm_submission.py tests/unit/test_kasm_workspace.py tests/unit/test_kasm_release_workflow.py tests/unit/test_kasm_base_release.py -q
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Validate release inputs
         id: inputs

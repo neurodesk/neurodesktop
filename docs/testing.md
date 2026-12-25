@@ -23,6 +23,8 @@ require an actual Kasm Workspaces deployment.
 
 Kasm submission packaging is covered by `pytest tests/unit/test_kasm_submission.py`.
 Workflow input resolution is covered by `pytest tests/unit/test_kasm_release_workflow.py`.
+`pytest tests/unit/test_kasm_base_release.py` fails when the root image moves to an
+Ubuntu release that the Kasm build does not expect.
 The [publishing guide](architecture/kasm-publishing.md) describes the release
 workflow's runtime tests, SBOM, vulnerability gate, and remaining platform checks.
 

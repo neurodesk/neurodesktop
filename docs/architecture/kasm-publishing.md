@@ -21,7 +21,7 @@ The screenshot shows the development image running ITK-SNAP with the FSL MNI152 
 
 ## Prepare a candidate
 
-Use a publicly pullable Neurodesktop Ubuntu 26.04 digest, not a local image ID. The Kasm build refuses any other Ubuntu release, so images from before 2026-10-16 no longer work. The first command below resolves the current public `amd64` image.
+Use a publicly pullable Neurodesktop Ubuntu 26.04 digest, not a local image ID. The Kasm build refuses any other Ubuntu release, so images from before 2026-10-17 no longer work. The first command below resolves the current public `amd64` image.
 
 ```bash
 digest=$(docker buildx imagetools inspect \
