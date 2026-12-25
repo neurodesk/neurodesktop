@@ -3,8 +3,11 @@
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
+import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -355,6 +358,68 @@ DEFERRED_DONE="$HOME/done"
     assert (tmp_path / "slurm").exists()
     assert (tmp_path / "cvmfs").exists()
     assert (tmp_path / "done").exists()
+
+
+@contextmanager
+def deferred_worker(home, slurm):
+    """Run the worker's real lock and run sections with *slurm* as its service."""
+    script = source("deferred_startup.sh")
+    lock = script[script.index("DEFERRED_LOG="):script.index("# Phase timing helpers")]
+    run = script[script.index('echo "[deferred] Starting deferred initialization..."'):]
+    stubs = f"start_cvmfs() {{ :; }}\nstart_slurm() {{\n{slurm}\n}}\n"
+    process = subprocess.Popen(
+        ["bash", "-c", (lock + stubs + run).replace("/tmp/", f"{home}/")],
+        env={**os.environ, "HOME": str(home)}, start_new_session=True,
+    )
+    try:
+        yield process
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # The worker and everything it started have ended.
+        process.wait()
+
+
+def wait_for(path):
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        assert time.monotonic() < deadline, f"{path} did not appear"
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize("stop", [signal.SIGTERM, signal.SIGKILL])
+def test_deferred_startup_runs_again_after_a_stop_during_startup(tmp_path, stop):
+    with deferred_worker(tmp_path, 'touch "$HOME/first"; sleep 60') as worker:
+        wait_for(tmp_path / "first")
+        os.killpg(worker.pid, stop)
+        worker.wait(timeout=10)
+    with deferred_worker(tmp_path, 'touch "$HOME/second"') as worker:
+        assert worker.wait(timeout=10) == 0
+    assert (tmp_path / "second").exists()
+
+
+def test_deferred_startup_leaves_a_running_worker_alone(tmp_path):
+    waiting = 'touch "$HOME/first"; until [ -e "$HOME/release" ]; do sleep 0.02; done'
+    with deferred_worker(tmp_path, waiting) as first:
+        wait_for(tmp_path / "first")
+        for _ in range(2):
+            with deferred_worker(tmp_path, 'touch "$HOME/second"') as second:
+                assert second.wait(timeout=10) == 0
+        assert not (tmp_path / "second").exists()
+        assert not (tmp_path / "neurodesktop-deferred-startup.done").exists()
+        (tmp_path / "release").touch()
+        assert first.wait(timeout=10) == 0
+    log = (tmp_path / "neurodesktop-deferred-startup.log").read_text()
+    assert log.count("Already running") == 2
+
+
+def test_services_do_not_hold_the_deferred_startup_lock(tmp_path):
+    with deferred_worker(tmp_path, 'sleep 60 &\ntouch "$HOME/first"') as first:
+        assert first.wait(timeout=10) == 0
+        with deferred_worker(tmp_path, 'touch "$HOME/second"') as second:
+            assert second.wait(timeout=10) == 0
+    assert (tmp_path / "second").exists()
 
 
 def test_home_permissions_protect_cache_and_new_ssh_files(tmp_path):

@@ -21,13 +21,15 @@ DEFERRED_DONE="/tmp/neurodesktop-deferred-startup.done"
 
 exec >> "$DEFERRED_LOG" 2>&1
 
-# Prevent duplicate execution
-if ! mkdir "$DEFERRED_LOCK" 2>/dev/null; then
+# Prevent duplicate execution. The kernel releases this lock when the worker
+# ends for any reason, so stopping the container mid-startup cannot leave it held.
+# Services started below close the descriptor, or they would keep the lock.
+mkdir -p "$DEFERRED_LOCK"
+exec 9<"$DEFERRED_LOCK"
+if ! flock -n 9; then
     echo "[deferred] Already running. Exiting."
     exit 0
 fi
-cleanup_lock() { rmdir "$DEFERRED_LOCK" 2>/dev/null || true; }
-trap cleanup_lock EXIT
 
 # Phase timing helpers
 _phase_start() { _PHASE_T0=$(date +%s%3N); echo "[TIMING] $1 started"; }
@@ -196,14 +198,14 @@ start_slurm() {
 
 # ── Run deferred components ──────────────────────────────────────────────────
 echo "[deferred] Starting deferred initialization..."
-start_cvmfs &
+start_cvmfs 9<&- &
 cvmfs_pid=$!
-start_slurm &
+start_slurm 9<&- &
 slurm_pid=$!
 wait "$cvmfs_pid"
 # Detached: building the module cache must not delay the done marker or Slurm.
 if [ -x /opt/neurodesktop/warm_module_cache.sh ]; then
-    /opt/neurodesktop/warm_module_cache.sh &
+    /opt/neurodesktop/warm_module_cache.sh 9<&- &
 fi
 wait "$slurm_pid"
 echo "[deferred] Deferred initialization complete."
