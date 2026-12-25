@@ -22,7 +22,51 @@ trap cleanup EXIT
 docker run -d --init --user root --name "$slurm_container" \
     -e NEURODESKTOP_SLURM_ENABLE=1 -e NEURODESKTOP_SLURM_MODE=local \
     --entrypoint /bin/bash "$image_ref" -c 'sleep infinity'
+
+# Each container must create its own MUNGE key on first startup rather than
+# inheriting one from the image.
+docker exec "$slurm_container" bash -c '
+    if [ -e /etc/munge/munge.key ] || [ -L /etc/munge/munge.key ]; then
+        echo "Image must not contain /etc/munge/munge.key." >&2
+        exit 1
+    fi'
+
+# Check the owner and mode of the MUNGE key, then run the given command on the key
+# and the copy of the first one. Both stay inside the container.
+check_munge_key() {
+    docker exec "$slurm_container" bash -c '
+        key=/etc/munge/munge.key
+        if [ ! -s "$key" ] || [ "$(stat -c "%U:%G %a" "$key")" != "munge:munge 400" ]; then
+            echo "MUNGE key is missing, empty, or has the wrong owner or mode." >&2
+            exit 1
+        fi
+        if ! "$@" "$key" /root/first-munge.key; then
+            echo "MUNGE key could not be copied, or a restart changed it." >&2
+            exit 1
+        fi' check-munge-key "$@"
+}
+
+# Root-run MariaDB commands must ignore user option files on first start and restart.
+docker exec --user jovyan "$slurm_container" bash -c '
+    printf "%s\n" \
+        "[client]" "nd-ignored-client-option=1" \
+        "[mysql]" "nd-ignored-mysql-option=1" \
+        "[mariadb]" "nd-ignored-mariadb-option=1" \
+        "[client-server]" "nd-ignored-client-server-option=1" \
+        "[mysqld]" "nd-ignored-mysqld-option=1" \
+        "[mariadbd]" "nd-ignored-mariadbd-option=1" \
+        "[server]" "nd-ignored-server-option=1" \
+        "[mariadb-install-db]" "nd-ignored-install-option=1" \
+        "[mysql_install_db]" "nd-ignored-mysql-install-option=1" \
+        > "$HOME/.my.cnf"'
+
 docker exec "$slurm_container" /opt/neurodesktop/setup_and_start_slurm.sh
+check_munge_key cp
+docker exec "$slurm_container" bash -c '
+    if ! scontrol show config | grep -Eq "^AccountingStorageType += accounting_storage/slurmdbd$"; then
+        echo "Slurm started without its accounting database." >&2
+        exit 1
+    fi'
 
 # Print the ID of a finished job once accounting has recorded it.
 record_job() {
@@ -47,6 +91,7 @@ restart_and_check_accounting() {
     docker "$stop_command" "$slurm_container"
     docker start "$slurm_container"
     docker exec "$slurm_container" /opt/neurodesktop/setup_and_start_slurm.sh
+    check_munge_key cmp -s
     docker exec "$slurm_container" bash -c '
         if ! scontrol show config | grep -Eq "^AccountingStorageType += accounting_storage/slurmdbd$"; then
             echo "Slurm came back without its accounting database." >&2

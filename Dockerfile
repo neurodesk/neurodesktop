@@ -567,6 +567,9 @@ RUN apt-install-retry \
     xdg-utils \
     zip \
     tcsh \
+    # Remove the key created by munge's postinst in this same layer so each
+    # container creates its own key on first local Slurm startup.
+    && rm -f /etc/munge/munge.key \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Install a targeted TinyTeX toolchain for notebook PDF export without pulling

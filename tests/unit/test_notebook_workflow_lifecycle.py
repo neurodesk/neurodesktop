@@ -9,7 +9,7 @@ import yaml
 from testlib import repo_path
 
 
-WORKFLOW = repo_path(".github/workflows/notebook_(FSL_bet)_workflow.yml")
+WORKFLOW = repo_path(".github/workflows/_notebook_fsl_bet_instance.yml")
 
 
 CURL_STUB = r"""#!/usr/bin/env bash
@@ -47,7 +47,7 @@ def _step_script(name):
     workflow = yaml.safe_load(WORKFLOW.read_text())
     steps = workflow["jobs"]["test-notebooks"]["steps"]
     script = next(step["run"] for step in steps if step.get("name") == name)
-    return script.replace("${{ matrix.server_name }}", "test-server")
+    return script.replace("${{ inputs.server_name }}", "test-server")
 
 
 def _run_step(tmp_path, name, **env_overrides):

@@ -30,9 +30,9 @@ checksum before installing. Scan and SBOM actions reuse that binary rather
 than downloading it through `get.trivy.dev`.
 
 The shared [Trivy policy](../../.trivyignore.yaml) records individual scan
-exceptions. The first three kernel CVE exceptions cover `linux-libc-dev`
-7.0.0-43.43 and 7.0.0-44.44; subsequent unfixed kernel-header findings cover
-only 7.0.0-44.44. All current kernel-header exceptions expire on 2027-01-19.
+exceptions. Each kernel CVE exception covers only the exact `linux-libc-dev`
+versions that a scan reported: some of 7.0.0-43.43, 7.0.0-44.44, 7.0.0-48.48 and
+7.0.0-56.56. All current kernel-header exceptions expire on 2027-01-19.
 An exception must name the exact affected packages as package URLs, carry an
 `expired_at` date at most 90 days ahead, and state why the finding is not
 exploitable in this image.
@@ -264,7 +264,9 @@ frontend bundles before the later source builds replace them. NBI and MyST each
 expose one package bundle through a symlink in Jupyter's extension
 directory. Guacamole's WAR is downloaded, migrated, extracted, patched, and
 deleted in one layer. Apptainer's unused CNI plugins are removed in its builder
-before the runtime tree is copied.
+before the runtime tree is copied. The package-generated `/etc/munge/munge.key`
+is deleted in the same `apt` install layer that installs `munge`, so each
+container creates its own key on first local Slurm startup.
 
 ## ipyniivue Frontend Packaging
 

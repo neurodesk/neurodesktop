@@ -330,13 +330,21 @@ chown root:root /var/log/munge/munged.log
 chmod 0600 /var/log/munge/munged.log
 
 if [ ! -s /etc/munge/munge.key ]; then
-    if command -v create-munge-key >/dev/null 2>&1; then
-        create-munge-key >/dev/null 2>&1 || create-munge-key -f >/dev/null 2>&1
-    elif command -v mungekey >/dev/null 2>&1; then
-        mungekey --create >/dev/null
+    MUNGE_KEY_TMP=/etc/munge/.munge.key.new
+    rm -f "${MUNGE_KEY_TMP}"
+    if command -v mungekey >/dev/null 2>&1; then
+        mungekey --create --keyfile="${MUNGE_KEY_TMP}" >/dev/null || rm -f "${MUNGE_KEY_TMP}"
     else
-        dd if=/dev/urandom of=/etc/munge/munge.key bs=1 count=1024 status=none
+        (umask 077 && dd if=/dev/urandom of="${MUNGE_KEY_TMP}" bs=1 count=1024 status=none) || rm -f "${MUNGE_KEY_TMP}"
     fi
+    if [ ! -s "${MUNGE_KEY_TMP}" ]; then
+        rm -f "${MUNGE_KEY_TMP}"
+        echo "[ERROR] Failed to create /etc/munge/munge.key." >&2
+        exit 1
+    fi
+    chown munge:munge "${MUNGE_KEY_TMP}"
+    chmod 0400 "${MUNGE_KEY_TMP}"
+    mv -f "${MUNGE_KEY_TMP}" /etc/munge/munge.key
 fi
 
 chown munge:munge /etc/munge/munge.key
@@ -374,6 +382,7 @@ ensure_mysql_user() {
 
 initialize_mysql_data_dir() {
     local -a init_cmd
+    local defaults_opt
 
     if command -v mariadb-install-db >/dev/null 2>&1; then
         init_cmd=(mariadb-install-db)
@@ -384,7 +393,18 @@ initialize_mysql_data_dir() {
         return 1
     fi
 
-    "${init_cmd[@]}" --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1
+    defaults_opt="$(mariadb_server_defaults_option)"
+    "${init_cmd[@]}" "${defaults_opt}" --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1
+}
+
+mariadb_server_defaults_option() {
+    # Pin server and data-directory initialization to the system configuration
+    # so root-run MariaDB commands do not read user option files.
+    if [ -f /etc/mysql/my.cnf ] && [ -r /etc/mysql/my.cnf ]; then
+        echo "--defaults-file=/etc/mysql/my.cnf"
+    else
+        echo "--no-defaults"
+    fi
 }
 
 # Ask the server itself. An unclean stop leaves the socket file behind, and a
@@ -410,7 +430,7 @@ wait_for_mariadb() {
 }
 
 start_mariadb() {
-    local mariadb_log="/var/log/slurm/mariadbd.log" mariadb_pid
+    local mariadb_log="/var/log/slurm/mariadbd.log" mariadb_pid defaults_opt
     local init_marker="/var/lib/mysql/.neurodesktop-initializing" contents
 
     if mariadb_pid="$(pgrep -o -x mariadbd || pgrep -o -x mysqld)"; then
@@ -457,7 +477,8 @@ start_mariadb() {
     : > "${mariadb_log}" || true
     chown mysql:mysql "${mariadb_log}" >/dev/null 2>&1 || true
 
-    /usr/sbin/mariadbd --user=mysql --datadir=/var/lib/mysql \
+    defaults_opt="$(mariadb_server_defaults_option)"
+    /usr/sbin/mariadbd "${defaults_opt}" --user=mysql --datadir=/var/lib/mysql \
         --socket=/run/mysqld/mysqld.sock \
         --skip-networking \
         --pid-file=/run/mysqld/mysqld.pid \
@@ -466,7 +487,7 @@ start_mariadb() {
 }
 
 setup_slurm_database() {
-    mysql --socket=/run/mysqld/mysqld.sock -u root <<'EOSQL'
+    mysql --no-defaults --socket=/run/mysqld/mysqld.sock -u root <<'EOSQL'
 CREATE DATABASE IF NOT EXISTS slurm_acct_db;
 CREATE USER IF NOT EXISTS 'slurm'@'localhost' IDENTIFIED VIA unix_socket;
 ALTER USER 'slurm'@'localhost' IDENTIFIED VIA unix_socket;

@@ -7,6 +7,10 @@ on:
   workflow_dispatch:
   schedule:
     - cron:  '0 17 * * *'
+
+concurrency:
+  group: test-cvmfs
+  cancel-in-progress: false
     
 jobs:
   # Check the authoritative repository before fanning out to its replicas. If
@@ -31,6 +35,11 @@ jobs:
     needs: test_cvmfs_origin
     env:
       CVMFS_INVENTORY_REPLICA_RETRY: "true"
+      # Mirrors that a maintainer reported as shut down, each with the last UTC
+      # date to skip. Checks resume by themselves on the next day.
+      CVMFS_PLANNED_OUTAGES: |
+        cvmfs-melbourne.neurodesk.org 2027-01-01
+        s1melbourne-cvmfs.openhtc.io 2027-01-01
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -65,5 +74,18 @@ jobs:
                           # "cvmfs-s1.hpc.swin.edu.au",
     steps:
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+    - name: look for a planned outage
+      id: outage
+      env:
+        SERVER: ${{ matrix.cvmfs-servers }}
+      run: |
+        until=$(awk -v server="$SERVER" '$1 == server {print $2}' <<< "$CVMFS_PLANNED_OUTAGES")
+        if [[ -n "$until" && ! "$(date -u +%F)" > "$until" ]]; then
+          echo "::warning title=Planned outage::${SERVER} is not checked up to and including ${until} (UTC)."
+          echo "active=true" >> "$GITHUB_OUTPUT"
+        fi
+    # Skip the step instead of passing it: the failure reporter closes an outage
+    # issue only after this step succeeds.
     - name: check if ${{ matrix.cvmfs-servers }} is online and up-to-date
+      if: steps.outage.outputs.active != 'true'
       run: /bin/bash .github/workflows/test_cvmfs.sh  ${{ matrix.cvmfs-servers }}

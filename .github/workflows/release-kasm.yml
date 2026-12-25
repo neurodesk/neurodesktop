@@ -43,7 +43,7 @@ jobs:
       - name: Test release tooling
         run: |
           python3 -m pip install pytest pyyaml
-          python3 -m pytest tests/unit/test_kasm_submission.py tests/unit/test_kasm_workspace.py tests/unit/test_kasm_release_workflow.py -q
+          python3 -m pytest tests/unit/test_kasm_submission.py tests/unit/test_kasm_workspace.py tests/unit/test_kasm_release_workflow.py tests/unit/test_kasm_base_release.py -q
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Validate release inputs
         id: inputs
@@ -130,8 +130,13 @@ jobs:
           format: json
           output: evidence/vulnerabilities.json
           severity: CRITICAL
-          exit-code: '1'
           trivyignores: .trivyignore.yaml
+      # The scan writes only the evidence file. This step stops the release and
+      # prints the findings, so that the failure reporter can tell failures apart.
+      - name: Reject critical findings
+        run: >-
+          trivy convert --format table --scanners vuln,secret
+          --severity CRITICAL --exit-code 1 evidence/vulnerabilities.json
       - name: Assemble submission materials
         env:
           IMAGE: ${{ steps.inputs.outputs.image }}
@@ -166,3 +171,4 @@ jobs:
             evidence/
           if-no-files-found: error
           include-hidden-files: true
+          retention-days: 30

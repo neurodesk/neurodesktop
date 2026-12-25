@@ -66,6 +66,10 @@ is used and no user-account associations exist.
 To fix this, the startup script brings up a minimal **MariaDB + slurmdbd** stack:
 
 1. **MariaDB** starts socket-only (`--skip-networking`) — no TCP port is exposed.
+   Data-directory initialization and `mariadbd` read only the system
+   configuration rooted at `/etc/mysql/my.cnf` (or run with `--no-defaults` if
+   that file is absent), and the setup client commands run with
+   `--no-defaults`, so root services do not read user option files.
 2. A `slurm_acct_db` database is created with a passwordless local `slurm` user.
 3. **slurmdbd** starts and connects to MariaDB via the Unix socket.
 4. After `slurmctld` and `slurmd` are running, `sacctmgr` creates:
@@ -85,6 +89,11 @@ gives `slurmctld` no clean exit, because it runs outside the process group that
 receives the signal. Startup therefore does not treat a leftover file as a sign
 that a service is ready or that its data is complete:
 
+- **MUNGE key:** the image does not ship `/etc/munge/munge.key`. On first local
+  Slurm startup, each container creates its own key at a temporary path in
+  `/etc/munge`, sets `munge:munge` ownership and mode `0400`, and renames it
+  into place. A leftover temporary file from an interrupted start is replaced on
+  the next start, and an existing non-empty key is kept across restarts.
 - **MariaDB socket:** startup waits about 15 seconds for the server to answer a
   client. The socket file alone can be left over from the previous run.
 - **MariaDB data directory:** startup puts `.neurodesktop-initializing` in an

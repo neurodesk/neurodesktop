@@ -34,7 +34,8 @@ Complete Trivy finding tables, pytest failure sections, exit-2
 object-storage missing-entry reports, and structured JupyterHub FSL notebook
 execution and report failures supply diagnostic identity (still scoped
 to the same source SHA and failure bundle). Successful setup output, runner IDs, and run-specific image tags do
-not define a failure. The random `ndenv` account names of the multiuser Slurm
+not define a failure. Kasm release tags count as run-specific because they
+contain the run number. The random `ndenv` account names of the multiuser Slurm
 check are ignored too. Missing, oversized, incomplete, or unrecognized diagnostics
 remain specific to the run and attempt. A different SHA or failure bundle can
 create a separate incident even when a human later identifies a shared cause.
@@ -149,6 +150,9 @@ skipping or disabling the check, or loosening its thresholds, retries, or
 grace periods. Removing a temporarily lagging mirror also removes a fallback
 that users could select after it recovers. Proven repository defects remain
 eligible for an ordinary fix.
+
+Only a maintainer can pause a check, for a mirror shutdown they announced. The
+pause is dated and ends by itself; see [CVMFS](cvmfs.md#cvmfs).
 
 Recovery is unchanged: the incident stays open until the original checks pass.
 Every default-branch failure still dispatches the worker, except a repeat of a

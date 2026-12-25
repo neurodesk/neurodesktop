@@ -4,7 +4,7 @@ description: Two-tier test suite, per-area focused test commands, container
   build/run modes, and the negative-test convention
 parent: index.md
 status: current
-last-reviewed: "2026-12-13"
+last-reviewed: "2026-12-25"
 ---
 
 # Testing
@@ -23,6 +23,8 @@ require an actual Kasm Workspaces deployment.
 
 Kasm submission packaging is covered by `pytest tests/unit/test_kasm_submission.py`.
 Workflow input resolution is covered by `pytest tests/unit/test_kasm_release_workflow.py`.
+`pytest tests/unit/test_kasm_base_release.py` fails when the root image moves to an
+Ubuntu release that the Kasm build does not expect.
 The [publishing guide](architecture/kasm-publishing.md) describes the release
 workflow's runtime tests, SBOM, vulnerability gate, and remaining platform checks.
 
@@ -570,9 +572,9 @@ second attempt still fails the build job and prevents promotion.
 
 `pytest tests/unit/test_trivy_policy.py` checks the packaging contract for
 image-scan exceptions. Every exception must name exact package URLs, expire
-within 90 days, and carry a statement; every remaining `linux-libc-dev`
-exception must stay pinned to the observed `7.0.0-44.44` header version (with
-the initial three also listing `7.0.0-43.43`), and the kernel-header exceptions
+within 90 days, and carry a statement. The policy must match the test's list of
+reviewed findings and their exact packages and versions. Changing a finding ID or
+its package URLs requires updating that list. The kernel-header exceptions
 that Ubuntu has since fixed must not return. The image scans apply the policy
 through Trivy's shared ignore file. The [build reference](architecture/build.md#publication)
 records why the headers remain installed and how exceptions are bounded.
@@ -731,6 +733,7 @@ non-obvious tiers protect.
 | Launcher extension, workspace link routing | `pytest tests/unit/test_workspace_link_routing.py tests/unit/test_jupyterlab_url.py` | `pytest /opt/tests/test_workspace_link_routing_image.py` |
 | Slurm dashboard launcher and user identity | `pytest tests/unit/test_launcher_webapps.py tests/unit/test_slurm_user_identity.py tests/unit/test_jupyterlab_slurm_build.py` | `pytest /opt/tests/test_slurm.py /opt/tests/test_workspace_link_routing_image.py` |
 | Local Slurm after a container restart | `pytest tests/unit/test_slurm_restart.py tests/unit/test_slurm_image_validation.py` | `bash scripts/verify_slurm_image.sh IMAGE` |
+| RDP after a container restart | `pytest tests/unit/test_startup_security.py -k rdp` | `bash scripts/verify_rdp_restart_image.sh IMAGE` |
 | Slurm private-worker source fetch and build | `pytest tests/unit/test_slurm_env_compat.py` (needs GNU `sha256sum`) | `bash scripts/verify_slurm_image.sh IMAGE` |
 | Subscription agent workflows and failure reporting | `pytest tests/unit/test_agentic_*.py tests/unit/test_report_workflow_failure.py` | Worker Docker sandbox probe |
 
@@ -955,6 +958,14 @@ Tests that need to start the global xrdp service are skipped unless
 `NEURODESKTOP_TEST_ALLOW_GLOBAL_DESKTOP_SERVICES=1` is set. The build scripts and
 GitHub Actions set this only for disposable test containers; do not set it in a
 live user desktop unless stopping or reconfiguring xrdp is acceptable.
+
+`bash scripts/verify_rdp_restart_image.sh IMAGE` starts a disposable container
+under default Docker permissions with its normal entrypoint, restarts it across
+`docker kill`/`docker start`, `docker stop`/`docker start`, and `docker restart`,
+verifies that `xrdp`, `xrdp-sesman`, the published port file under
+`/run/neurodesktop/rdp/`, and the `127.0.0.1` listener return after each
+restart, and runs `test_guac_rdp_tunnel`. PR image acceptance runs this check on
+both amd64 and native arm64 candidates.
 
 voxl desktop streaming has checkout and installed-image tests.
 [`pytest tests/unit/test_voxl_launcher.py`](../tests/unit/test_voxl_launcher.py)
@@ -1375,11 +1386,19 @@ the MariaDB socket is stale and the controller state is incomplete. The second
 follows a clean controller exit and `docker stop`, so the controller state is
 complete. After each one, accounting must be on, every earlier job must still be in
 `sacct`, and a new job must be recorded. A held job must survive the second restart.
+Before bootstrap, the script also requires the untouched image not to contain
+`/etc/munge/munge.key`, then verifies that startup creates a `munge:munge` mode
+`0400` key that stays unchanged across both restarts.
+Before the first start, the script writes a notebook-user `~/.my.cnf` with unknown
+options to confirm root-run MariaDB commands ignore user option files across first
+start and restarts.
 [Restarting the container](../config/slurm/README.md#restarting-the-container)
 describes the behavior. `tests/unit/test_slurm_restart.py` covers it with daemon
-stand-ins, including interrupted database creation, a database that cannot start,
-an interrupted queue save, data that must never be cleared, and per-attempt
-`slurmd` log fallback checks.
+stand-ins, including atomic MUNGE key creation, interrupted key creation, existing
+key preservation, interrupted database creation, a database that cannot start, an
+interrupted queue save, data that must never be cleared, option-file isolation
+across `mariadb-install-db`/`mysql_install_db`, `mariadbd`, `mariadb-admin`, and
+`mysql`, and per-attempt `slurmd` log fallback checks.
 
 The multi-user test creates
 two temporary users with distinct login profiles, checks all export modes and

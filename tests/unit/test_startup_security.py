@@ -10,6 +10,7 @@ from xml.etree import ElementTree
 
 import pytest
 from traitlets.config import Config
+import yaml
 
 from testlib import load_source_module, repo_path, resolve_source
 
@@ -22,9 +23,15 @@ def security(tmp_path, monkeypatch):
         monkeypatch.setattr(module, name, tmp_path / name)
     monkeypatch.setattr(module, "XRDP_CONFIG", tmp_path / "xrdp.ini")
     module.XRDP_CONFIG.write_text("[Globals]\nport=3389\n[Xorg]\nport=-1\n")
+    monkeypatch.setattr(module, "XRDP_RUNTIME", tmp_path / "run-xrdp")
     monkeypatch.setattr(module.os, "fchown", lambda *args: None)
     calls = []
-    monkeypatch.setattr(module.subprocess, "run", lambda args, **kwargs: calls.append((args, kwargs)))
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 1 if args[0] == "/usr/bin/pgrep" else 0)
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
     return module, calls
 
 
@@ -94,10 +101,157 @@ def test_failed_optional_rdp_service_keeps_notebook_startup_available(security, 
     def fail_service(args, **kwargs):
         if args[:2] == ["/usr/sbin/service", "xrdp"]:
             raise subprocess.CalledProcessError(1, args)
+        return subprocess.CompletedProcess(args, 1 if args[0] == "/usr/bin/pgrep" else 0)
     monkeypatch.setattr(module.subprocess, "run", fail_service)
     module.configure_rdp(account(), "3389")
     assert not (module.RUNTIME / "1000/port").exists()
     assert "VNC desktop remain available" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("xrdp, sesman, kept", [
+    (1, 1, []),
+    (1, 0, ["xrdp-sesman.pid"]),
+    (2, 3, ["xrdp-sesman.pid", "xrdp.pid"]),
+], ids=["both-stopped", "sesman-running", "pgrep-fails"])
+def test_rdp_start_removes_only_the_pid_files_of_stopped_daemons(
+    security, monkeypatch, xrdp, sesman, kept
+):
+    module, _ = security
+    module.XRDP_RUNTIME.mkdir()
+    for name in ("xrdp", "xrdp-sesman"):
+        (module.XRDP_RUNTIME / f"{name}.pid").write_text("65\n")
+    at_start = []
+
+    def fake_run(args, **kwargs):
+        if args[:2] == ["/usr/bin/pgrep", "-x"]:
+            return subprocess.CompletedProcess(args, {"xrdp": xrdp, "xrdp-sesman": sesman}[args[2]])
+        if args[:2] == ["/usr/sbin/service", "xrdp"]:
+            at_start.append(sorted(path.name for path in module.XRDP_RUNTIME.iterdir()))
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    module.configure_rdp(account(), "3389")
+
+    assert at_start == [kept]
+    assert (module.RUNTIME / "1000/port").read_text() == "3389"
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_rdp_needs_pgrep_only_when_a_pid_file_exists(security, monkeypatch, capsys, restarted):
+    module, _ = security
+    module.XRDP_RUNTIME.mkdir()
+    if restarted:
+        (module.XRDP_RUNTIME / "xrdp.pid").write_text("65\n")
+
+    def without_pgrep(args, **kwargs):
+        if args[0] == "/usr/bin/pgrep":
+            raise FileNotFoundError(args[0])
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(module.subprocess, "run", without_pgrep)
+    module.configure_rdp(account(), "3389")
+
+    assert (module.RUNTIME / "1000/port").exists() is not restarted
+    assert ("VNC desktop remain available" in capsys.readouterr().err) is restarted
+
+
+@pytest.mark.parametrize("stalled_command", ["pgrep", "service"])
+def test_rdp_timeout_falls_back_without_publishing_port(
+    security, monkeypatch, capsys, stalled_command
+):
+    module, _ = security
+    module.XRDP_RUNTIME.mkdir(parents=True)
+    xrdp_pid = module.XRDP_RUNTIME / "xrdp.pid"
+    xrdp_pid.write_text("65\n")
+    timeouts = {}
+
+    def fake_run(args, **kwargs):
+        if args[0] == "/usr/bin/pgrep":
+            timeouts["pgrep"] = kwargs.get("timeout")
+            if stalled_command == "pgrep":
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return subprocess.CompletedProcess(args, 1)
+        if args[:2] == ["/usr/sbin/service", "xrdp"]:
+            timeouts["service"] = kwargs.get("timeout")
+            if stalled_command == "service":
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    module.configure_rdp(account(), "3389")
+
+    assert timeouts["pgrep"] and timeouts["pgrep"] > 0
+    if stalled_command == "pgrep":
+        assert xrdp_pid.read_text() == "65\n"
+    else:
+        assert timeouts["service"] and timeouts["service"] > 0
+    assert not (module.RUNTIME / "1000/port").exists()
+    assert "VNC desktop remain available" in capsys.readouterr().err
+
+
+RDP_DOCKER = '''
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["DOCKER_TRACE"], "a") as stream:
+    stream.write(json.dumps(args) + "\\n")
+stage = next((name for name in ("curl", "id", "cat", "check-rdp", "pytest") if name in args), args[0])
+if stage == os.environ["FAIL_STAGE"]:
+    sys.exit(125)
+print({"create": "created-id", "inspect": "true", "curl": "403", "id": "1000", "cat": "3389"}.get(stage, ""))
+'''
+
+
+@pytest.fixture
+def verify_rdp_restart(tmp_path):
+    """Run the image check against a Docker stand-in that fails at one stage."""
+    trace = tmp_path / "docker.jsonl"
+    for name, body in {"docker": f"#!{sys.executable} -S\n{RDP_DOCKER}", "sleep": "#!/bin/sh\n"}.items():
+        (tmp_path / name).write_text(body)
+        (tmp_path / name).chmod(0o755)
+
+    def run(failure=""):
+        result = subprocess.run(
+            ["bash", str(repo_path("scripts/verify_rdp_restart_image.sh")), "candidate:rdp"],
+            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                 "DOCKER_TRACE": str(trace), "FAIL_STAGE": failure},
+            capture_output=True, text=True, timeout=30,
+        )
+        return result, [json.loads(line) for line in trace.read_text().splitlines()]
+
+    return run
+
+
+def test_rdp_image_check_restarts_with_default_permissions(verify_rdp_restart):
+    result, calls = verify_rdp_restart()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not {"--privileged", "--entrypoint", "--cap-add"} & set(calls[0])
+    assert [call[0] for call in calls if call[0] not in ("exec", "inspect")] == [
+        "create", "start", "kill", "cp", "cp", "start", "stop", "start", "restart", "rm",
+    ]
+    assert "test_guac_rdp_tunnel" in calls[-2]
+    assert calls[-1] == ["rm", "-f", "created-id"]
+
+
+@pytest.mark.parametrize("failure", ["cat", "cp", "check-rdp", "pytest"])
+def test_rdp_image_check_reports_a_failure_and_cleans_up(verify_rdp_restart, failure):
+    result, calls = verify_rdp_restart(failure)
+    assert result.returncode != 0
+    assert calls[-2:] == [["logs", "--tail", "120", "created-id"], ["rm", "-f", "created-id"]]
+
+
+def test_rdp_image_check_leaves_other_containers_alone(verify_rdp_restart):
+    result, calls = verify_rdp_restart("create")
+    assert result.returncode == 125
+    assert [call[0] for call in calls] == ["create"]
+
+
+def test_pr_image_validation_checks_rdp_restarts_after_the_scan():
+    workflow = yaml.safe_load(repo_path(".github/workflows/pr-image-validation.yml").read_text())
+    steps = workflow["jobs"]["image"]["steps"]
+    check = next(step for step in steps if "verify_rdp_restart_image.sh" in step.get("run", ""))
+    assert check["run"] == 'exec bash scripts/verify_rdp_restart_image.sh "$IMAGE_REF"'
+    assert "if" not in check
+    assert steps.index(check) > [step.get("name") for step in steps].index("Scan local candidate")
 
 
 def test_restrictive_umask_still_allows_runtime_directory_traversal(security):
