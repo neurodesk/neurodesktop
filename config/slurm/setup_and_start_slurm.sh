@@ -393,7 +393,8 @@ wait_for_mariadb() {
     local mariadb_pid="$1" mariadb_log="$2" deadline=$((SECONDS + 15))
 
     while [ "${SECONDS}" -lt "${deadline}" ]; do
-        if timeout 5 mariadb-admin --no-defaults --socket=/run/mysqld/mysqld.sock --user=root ping >/dev/null 2>&1; then
+        # The client catches SIGTERM and keeps waiting for a server that never answers.
+        if timeout -s KILL 5 mariadb-admin --no-defaults --socket=/run/mysqld/mysqld.sock --user=root ping >/dev/null 2>&1; then
             return 0
         fi
         if ! kill -0 "${mariadb_pid}" >/dev/null 2>&1; then
@@ -895,28 +896,34 @@ node_has_bad_state() {
     [[ -z "${state}" || "${state}" == *UNKNOWN* || "${state}" == *NOT_RESPONDING* || "${state}" == *DRAIN* || "${state}" == *DOWN* || "${state}" == *FAIL* ]]
 }
 
-# slurmctld writes "clustername" when it first registers with slurmdbd, but some
-# of the files below only at its first checkpoint, five minutes later, or on a
-# clean exit, which stopping the container does not give it. Registered but
-# without one of them, it refuses to start. If neither the file nor its ".old"
-# copy exists, it was never saved and nothing is lost. Forget the registration
-# then: slurmdbd supplies the same cluster ID again. All other state stays.
-# A missing file that has an ".old" copy was being replaced. Without the
-# registration slurmctld would start with that state empty, so leave it alone.
-forget_registration_without_checkpoint() {
-    local state_dir=/var/spool/slurmctld name never_saved=0
+# Make the state that a stopped slurmctld left behind usable again.
+#
+# slurmctld replaces a state file by linking it to ".old", removing it, and
+# linking the new version in its place. A stop in between leaves only ".old",
+# which it never reads: it refuses to start, or without accounting starts with an
+# empty queue and deletes the files of its jobs. ".old" is the last finished save.
+#
+# slurmctld also writes "clustername" when it first registers with slurmdbd, but
+# some of these files only at its first checkpoint, five minutes later, or on a
+# clean exit, which stopping the container does not give it. It then refuses to
+# start. A file without an ".old" copy was never saved, so nothing is lost. Forget
+# the registration then: slurmdbd supplies the same cluster ID again.
+prepare_slurmctld_state() {
+    local state_dir=/var/spool/slurmctld name state_file never_saved=0
 
     for name in assoc_usage fed_mgr_state job_state node_state resv_state trigger_state; do
-        if [ -e "${state_dir}/${name}" ]; then
+        state_file="${state_dir}/${name}"
+        if [ -e "${state_file}" ]; then
             continue
         fi
-        if [ -e "${state_dir}/${name}.old" ]; then
-            echo "[WARN] ${state_dir}/${name} is missing, but ${name}.old may hold its contents. slurmctld refuses to start until it is restored."
-            return 0
+        if [ -e "${state_file}.old" ]; then
+            echo "[INFO] Restoring ${state_file} from its .old copy after an interrupted save."
+            ln "${state_file}.old" "${state_file}" || return 1
+        else
+            never_saved=1
         fi
-        never_saved=1
     done
-    if [ "${never_saved}" -eq 1 ]; then
+    if [ "${never_saved}" -eq 1 ] && [ "${USE_SLURMDBD}" -eq 1 ]; then
         rm -f "${state_dir}/clustername"
     fi
 }
@@ -997,9 +1004,7 @@ fi
 if pgrep -x slurmctld >/dev/null 2>&1; then
     scontrol reconfigure >/dev/null 2>&1 || true
 else
-    if [ "${USE_SLURMDBD}" -eq 1 ]; then
-        forget_registration_without_checkpoint
-    fi
+    prepare_slurmctld_state
     start_slurmctld
 fi
 

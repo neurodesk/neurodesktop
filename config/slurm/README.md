@@ -96,9 +96,10 @@ that a service is ready or that its data is complete:
   but writes some state files only at its first checkpoint after five minutes.
   Without them it refuses to start. If such a file was never saved, startup
   removes only the registration file, `/var/spool/slurmctld/clustername`, and
-  `slurmdbd` supplies the same cluster ID again. All other state is kept. If a
-  missing file still has an `.old` copy, startup changes nothing and warns,
-  because the queue may be recoverable from it.
+  `slurmdbd` supplies the same cluster ID again. All other state is kept.
+- **Interrupted save:** `slurmctld` replaces a state file in steps, and a stop
+  between them leaves only the previous save, with the suffix `.old`.
+  `slurmctld` does not read that copy, so startup restores the file from it.
 
 Finished jobs stay in `sacct`, and queued jobs stay in the queue. `slurmctld`
 saves the queue up to five seconds late, so a forced stop can lose the latest

@@ -43,16 +43,24 @@ if os.path.exists(path):
 server = socket.socket(socket.AF_UNIX)
 server.bind(path)
 server.listen()
-time.sleep(60)
+if os.environ.get("SERVER") == "silent":
+    open("silent", "w").close()
+    time.sleep(60)
+while True:
+    server.accept()[0].sendall(b"greeting")
 '''
 
+# Like the real client, catches SIGTERM and keeps waiting for the greeting.
 MARIADB_ADMIN = '''
-import socket, sys
+import signal, socket, sys
+signal.signal(signal.SIGTERM, lambda *_: None)
 path = next(arg.partition("=")[2] for arg in sys.argv if arg.startswith("--socket="))
+connection = socket.socket(socket.AF_UNIX)
 try:
-    socket.socket(socket.AF_UNIX).connect(path)
+    connection.connect(path)
 except OSError as error:
     sys.exit(f"Can't connect to local server through socket ({error.errno})")
+connection.recv(1)
 '''
 
 INSTALL_DB = '''
@@ -71,14 +79,17 @@ if os.environ.get("INSTALL") == "fails":
 open(data + "/mysql/complete", "w").close()
 '''
 
-# Slurm 25.11 calls fatal() when it is registered but a state file is missing.
+# Slurm 25.11 calls fatal() for a missing state file only if slurmdbd confirmed
+# the registration. Otherwise it starts without that state, and saves it as empty.
 SLURMCTLD = f'''
 import os, sys
 state = "var/spool/slurmctld"
 registered = os.path.exists(state + "/clustername")
 missing = [name for name in {STATE_FILES!r} if not os.path.exists(state + "/" + name)]
-if registered and missing:
+if registered and missing and os.environ["USE_SLURMDBD"] == "1":
     sys.exit("fatal: No " + missing[0] + " file to recover")
+for name in missing:
+    open(state + "/" + name, "w").close()
 if not registered:
     with open(state + "/clustername", "w") as stream:
         stream.write("neurodesktop|1370")
@@ -147,8 +158,8 @@ class Container:
         functions = self.section("node_has_bad_state() {", "start_slurmd() {")
         launch = self.section("if pgrep -x slurmctld >/dev/null 2>&1; then\n    scontrol",
                               "if pgrep -x slurmd ")
-        return self.finish(f"SLURM_CONF_PATH=slurm.conf\nUSE_SLURMDBD={use_slurmdbd}\n"
-                           f"{functions}\n{launch}")
+        return self.finish(f"SLURM_CONF_PATH=slurm.conf\n{functions}\n{launch}",
+                           USE_SLURMDBD=str(use_slurmdbd))
 
     def finish(self, script, **env):
         # The status file outlives the shell, which keeps running so that its
@@ -234,6 +245,16 @@ def test_database_that_never_answers_ends_the_wait(container, recorded_jobs, sta
     assert recorded_jobs.read_text() == "recorded jobs"
 
 
+def test_database_that_accepts_connections_but_never_answers_ends_the_wait(
+        container, recorded_jobs, stale_socket):
+    # The first probe meets the leftover socket, the next one the silent server.
+    status, output = container.start_mariadb(SERVER="silent", before=(
+        "sleep() { until [ -e silent ]; do command sleep 0.05; done; SECONDS=$((SECONDS + 5)); }"))
+    assert status == 3, output
+    assert "MariaDB did not accept connections within 15 seconds" in output
+    assert recorded_jobs.read_text() == "recorded jobs"
+
+
 def test_interrupted_database_initialization_is_repeated(container):
     with container.process(container.mariadb_script(), INSTALL="interrupted"):
         wait_for(container.root / "interrupt-now")
@@ -310,22 +331,43 @@ def test_controller_keeps_a_complete_state_directory(container):
     assert (container.state / "clustername").read_text() == "neurodesktop|42"
 
 
+@pytest.mark.parametrize("use_slurmdbd", [1, 0])
 @pytest.mark.parametrize("saved", [
     pytest.param(tuple(name for name in STATE_FILES if name != "job_state"),
                  id="after-the-first-checkpoint"),
     pytest.param(("node_state",), id="before-the-first-checkpoint"),
 ])
-def test_controller_does_not_discard_state_that_has_a_backup(container, saved):
+def test_controller_gets_back_state_whose_replacement_was_interrupted(
+        container, saved, use_slurmdbd):
     # Slurm replaces a file in two steps. A stop between them leaves only ".old",
-    # and starting without it would lose the queue.
+    # which it does not read, with or without accounting.
     write_state(container, *saved)
     (container.state / "job_state.old").write_text("queued jobs")
-    status, output = container.start_slurmctld()
-    assert status != 0
-    assert "fatal: No " in output
-    assert "job_state.old may hold its contents" in output
+    status, output = container.start_slurmctld(use_slurmdbd)
+    assert status == 0, output
+    assert (container.state / "job_state").read_text() == "queued jobs"
+    for name in saved:
+        assert (container.state / name).read_text() == f"saved {name}"
+
+
+@pytest.mark.parametrize("use_slurmdbd", [1, 0])
+def test_controller_does_not_start_without_a_queue_it_could_not_restore(container, use_slurmdbd):
+    write_state(container, "node_state")
+    (container.state / "job_state.old").write_text("queued jobs")
+    container.command("ln", "#!/bin/sh\necho 'Read-only file system' >&2\nexit 1\n")
+    status, output = container.start_slurmctld(use_slurmdbd)
+    assert status != 0, output
+    assert not (container.state / "job_state").exists()
     assert (container.state / "job_state.old").read_text() == "queued jobs"
     assert (container.state / "clustername").read_text() == "neurodesktop|42"
+
+
+def test_controller_keeps_the_newer_of_two_saves(container):
+    write_state(container, *STATE_FILES)
+    (container.state / "job_state.old").write_text("earlier queue")
+    status, output = container.start_slurmctld()
+    assert status == 0, output
+    assert (container.state / "job_state").read_text() == "saved job_state"
 
 
 def test_controller_keeps_its_cluster_id_without_accounting(container):

@@ -40,7 +40,7 @@ elif "sbatch" in command:
     output = 1 if failure == "reused-id" else submitted
 elif "[ ! -e assoc_usage ]" in command:
     stage = "early-state"
-elif "[ -e assoc_usage ]" in command:
+elif "ls clustername assoc_usage" in command:
     stage = "complete-state"
 elif "squeue" in args:
     stage = "queue"

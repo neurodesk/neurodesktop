@@ -91,7 +91,7 @@ held_job=$(docker exec --user jovyan "$slurm_container" \
 docker exec "$slurm_container" pkill -x slurmctld
 docker exec "$slurm_container" timeout 30 bash -c \
     'while pgrep -x slurmctld >/dev/null; do sleep 0.5; done'
-require_state '[ -e clustername ] && [ -e assoc_usage ] && [ -e job_state ]' \
+require_state 'ls clustername assoc_usage fed_mgr_state job_state node_state resv_state trigger_state' \
     'slurmctld did not save its complete state on a clean exit.'
 restart_and_check_accounting stop "$first_job" "$second_job"
 held_state=$(docker exec "$slurm_container" squeue -h -j "$held_job" -o %T)
