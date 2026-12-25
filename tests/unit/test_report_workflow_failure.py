@@ -752,7 +752,8 @@ def _composite_step(error):
 
 
 def _failing_cleanup(error):
-    return _insert(CLEANUP_HEADER, *_pytest_failure(error), EXIT)
+    insert = _insert(CLEANUP_HEADER, *_pytest_failure(error), EXIT)
+    return lambda log: insert(log) + _stamped("10:05:02.0000000", "Post job cleanup.")
 
 
 @pytest.mark.parametrize("first,later", [
