@@ -18,6 +18,7 @@ SUDOERS = Path("/etc/sudoers.d")
 STATE = Path("/var/lib/neurodesktop/rdp")
 RUNTIME = Path("/run/neurodesktop/rdp")
 XRDP_CONFIG = Path("/etc/xrdp/xrdp.ini")
+XRDP_RUNTIME = Path("/run/xrdp")
 ROOT_STORAGE = Path("/neurodesktop-storage")
 GLASS_STORAGE = Path("/vmsh-neurodesktop-storage")
 SSHD_RUNTIME = Path("/run/sshd")
@@ -118,8 +119,30 @@ def configure_rdp(account, port):
         if replacements != 1:
             raise ValueError("xrdp configuration has no listener port")
         XRDP_CONFIG.write_text(config)
-        subprocess.run(["/usr/sbin/service", "xrdp", "start"], env=ROOT_ENV, check=True)
-    except (OSError, ValueError, subprocess.CalledProcessError):
+        # A stopped container keeps /run/xrdp/*.pid, and both daemons refuse to
+        # start while their PID file exists. Remove each file only when pgrep
+        # confirms no process with that exact name is running (exit status 1).
+        for daemon in ("xrdp", "xrdp-sesman"):
+            pid_file = XRDP_RUNTIME / f"{daemon}.pid"
+            if not pid_file.exists():
+                continue
+            probe = subprocess.run(
+                ["/usr/bin/pgrep", "-x", daemon],
+                env=ROOT_ENV,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            if probe.returncode == 1:
+                pid_file.unlink(missing_ok=True)
+        subprocess.run(
+            ["/usr/sbin/service", "xrdp", "start"],
+            env=ROOT_ENV,
+            timeout=30,
+            check=True,
+        )
+    except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         print("[WARN] RDP service unavailable; Jupyter and the VNC desktop remain available.", file=sys.stderr)
         return
     write_private(runtime / "port", port, account.pw_uid, account.pw_gid)

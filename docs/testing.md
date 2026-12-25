@@ -4,7 +4,7 @@ description: Two-tier test suite, per-area focused test commands, container
   build/run modes, and the negative-test convention
 parent: index.md
 status: current
-last-reviewed: "2026-12-13"
+last-reviewed: "2026-12-25"
 ---
 
 # Testing
@@ -731,6 +731,7 @@ non-obvious tiers protect.
 | Launcher extension, workspace link routing | `pytest tests/unit/test_workspace_link_routing.py tests/unit/test_jupyterlab_url.py` | `pytest /opt/tests/test_workspace_link_routing_image.py` |
 | Slurm dashboard launcher and user identity | `pytest tests/unit/test_launcher_webapps.py tests/unit/test_slurm_user_identity.py tests/unit/test_jupyterlab_slurm_build.py` | `pytest /opt/tests/test_slurm.py /opt/tests/test_workspace_link_routing_image.py` |
 | Local Slurm after a container restart | `pytest tests/unit/test_slurm_restart.py tests/unit/test_slurm_image_validation.py` | `bash scripts/verify_slurm_image.sh IMAGE` |
+| RDP after a container restart | `pytest tests/unit/test_startup_security.py -k rdp` | `bash scripts/verify_rdp_restart_image.sh IMAGE` |
 | Slurm private-worker source fetch and build | `pytest tests/unit/test_slurm_env_compat.py` (needs GNU `sha256sum`) | `bash scripts/verify_slurm_image.sh IMAGE` |
 | Subscription agent workflows and failure reporting | `pytest tests/unit/test_agentic_*.py tests/unit/test_report_workflow_failure.py` | Worker Docker sandbox probe |
 
@@ -955,6 +956,14 @@ Tests that need to start the global xrdp service are skipped unless
 `NEURODESKTOP_TEST_ALLOW_GLOBAL_DESKTOP_SERVICES=1` is set. The build scripts and
 GitHub Actions set this only for disposable test containers; do not set it in a
 live user desktop unless stopping or reconfiguring xrdp is acceptable.
+
+`bash scripts/verify_rdp_restart_image.sh IMAGE` starts a disposable container
+under default Docker permissions with its normal entrypoint, restarts it across
+`docker kill`/`docker start`, `docker stop`/`docker start`, and `docker restart`,
+verifies that `xrdp`, `xrdp-sesman`, the published port file under
+`/run/neurodesktop/rdp/`, and the `127.0.0.1` listener return after each
+restart, and runs `test_guac_rdp_tunnel`. PR image acceptance runs this check on
+both amd64 and native arm64 candidates.
 
 voxl desktop streaming has checkout and installed-image tests.
 [`pytest tests/unit/test_voxl_launcher.py`](../tests/unit/test_voxl_launcher.py)

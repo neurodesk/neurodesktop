@@ -77,6 +77,8 @@ jobs:
           skip-files: /opt/rclone-v1.60.1-linux-amd64/README.txt,/opt/rclone-v1.60.1-linux-amd64/README.html,/opt/rclone-v1.60.1-linux-amd64/rclone.1,/opt/code-server/lib/vscode/package.json,/opt/code-server/lib/vscode/extensions/handlebars/package.json
       - name: Validate Slurm under default Docker permissions
         run: exec bash scripts/verify_slurm_image.sh "$IMAGE_REF"
+      - name: Validate RDP recovery across container restarts
+        run: exec bash scripts/verify_rdp_restart_image.sh "$IMAGE_REF"
       - name: Permit nested scientific containers on the disposable runner
         if: runner.environment == 'github-hosted'
         run: |
