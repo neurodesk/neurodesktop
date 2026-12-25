@@ -572,9 +572,9 @@ second attempt still fails the build job and prevents promotion.
 
 `pytest tests/unit/test_trivy_policy.py` checks the packaging contract for
 image-scan exceptions. Every exception must name exact package URLs, expire
-within 90 days, and carry a statement. It may name only a package on the test's
-reviewed list, currently `linux-libc-dev`, with the exact header versions that
-the test records for each finding. The kernel-header exceptions
+within 90 days, and carry a statement. The policy must match the test's list of
+reviewed findings and their exact packages and versions, so a change to an
+exception also changes that list. The kernel-header exceptions
 that Ubuntu has since fixed must not return. The image scans apply the policy
 through Trivy's shared ignore file. The [build reference](architecture/build.md#publication)
 records why the headers remain installed and how exceptions are bounded.
