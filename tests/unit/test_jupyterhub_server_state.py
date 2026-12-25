@@ -15,7 +15,7 @@ from testlib import repo_path
 
 
 HELPER = repo_path(".github/workflows/jupyterhub_server_state.sh")
-WORKFLOW = repo_path(".github/workflows/jupyter_test_main.yml")
+WORKFLOW = repo_path(".github/workflows/_jupyter_test_instance.yml")
 
 
 def _model(server=None, pending=None, default=None):
