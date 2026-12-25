@@ -123,6 +123,9 @@ if not registration:
 missing = [name for name in {STATE_FILES!r} if not read(name)]
 if missing and confirmed and "-i" not in sys.argv:
     sys.exit("fatal: No " + missing[0] + " file to recover")
+if "-i" in sys.argv and not (missing and confirmed):
+    # Slurm itself would start, and also accept a damaged file.
+    sys.exit("-i was given although no required file is missing")
 for name in {STATE_FILES!r}:
     text = read(name) or "nothing"
     write(name + ".new", text)
