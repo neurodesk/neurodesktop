@@ -151,6 +151,9 @@ grace periods. Removing a temporarily lagging mirror also removes a fallback
 that users could select after it recovers. Proven repository defects remain
 eligible for an ordinary fix.
 
+Only a maintainer can pause a check, for a mirror shutdown they announced. The
+pause is dated and ends by itself; see [CVMFS](cvmfs.md#cvmfs).
+
 Recovery is unchanged: the incident stays open until the original checks pass.
 Every default-branch failure still dispatches the worker, except a repeat of a
 [grouped CVMFS mount failure](#events-lead-to-a-reviewable-result). The worker

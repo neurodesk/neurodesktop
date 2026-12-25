@@ -1,5 +1,10 @@
 """Regression tests for CVMFS endpoints and health-check orchestration."""
 
+import datetime
+import os
+import subprocess
+
+import pytest
 import yaml
 
 from testlib import repo_path, resolve_source
@@ -81,6 +86,44 @@ def test_replica_checks_wait_for_a_complete_authoritative_repository():
     replicas = jobs["test_cvmfs"]["strategy"]["matrix"]["cvmfs-servers"]
     assert ORIGIN not in replicas
     assert len(replicas) == len(set(replicas))
+
+
+def _replica_job():
+    return yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))["jobs"]["test_cvmfs"]
+
+
+@pytest.mark.parametrize("server,today,paused", [
+    ("mirror.example.org", "2027-01-01", True),
+    ("mirror.example.org:8000", "2026-12-31", True),
+    ("mirror.example.org", "2027-01-02", False),
+    ("other-mirror.example.org", "2026-12-31", False),
+    ("example.org", "2026-12-31", False),
+])
+def test_planned_outage_pauses_only_the_named_mirror_until_its_last_day(tmp_path, server, today, paused):
+    lookup, check = _replica_job()["steps"][-2:]
+    fake_date = tmp_path / "date"
+    fake_date.write_text(f'#!/bin/sh\n[ "$*" = "-u +%F" ] && echo {today}\n')
+    fake_date.chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    result = subprocess.run(
+        ["bash", "-e", "-c", lookup["run"]], capture_output=True, text=True, check=True, timeout=30,
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output), "SERVER": server,
+             "CVMFS_PLANNED_OUTAGES": "mirror.example.org 2027-01-01\nmirror.example.org:8000 2027-01-01\n"},
+    )
+    assert output.read_text() == ("active=true\n" if paused else "")
+    assert ("::warning" in result.stdout and server in result.stdout) == paused
+    # The check must be skipped, not passed, so that it cannot close an outage issue.
+    assert check["if"] == f"steps.{lookup['id']}.outputs.active != 'true'"
+    assert "test_cvmfs.sh" in check["run"]
+
+
+def test_planned_outages_name_checked_mirrors_and_real_dates():
+    job = _replica_job()
+    for entry in job["env"].get("CVMFS_PLANNED_OUTAGES", "").splitlines():
+        server, last_day = entry.split()
+        assert server in job["strategy"]["matrix"]["cvmfs-servers"]
+        assert datetime.date.fromisoformat(last_day).isoformat() == last_day
 
 
 def test_selector_helper_is_installed_beside_shell_entry_point():
