@@ -147,5 +147,10 @@ persistent-home recreation, generated an SBOM, passed the critical vulnerability
 scan with the repository exception policy, and published to GHCR with anonymous
 manifest access verified.
 
+On 2026-12-25, a [release dry run](https://github.com/neurodesk/neurodesktop/actions/runs/51742079022)
+built on the public Ubuntu 26.04 Neurodesktop digest and passed both runtime test
+modes, persistent-home recreation, and the critical vulnerability scan with the
+repository exception policy. It did not publish an image.
+
 Kasm Workspaces control-plane integration, GPU support, and arm64 remain
 unverified. The standalone smoke test does not establish those capabilities.
