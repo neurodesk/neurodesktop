@@ -410,6 +410,7 @@ wait_for_mariadb() {
 
 start_mariadb() {
     local mariadb_log="/var/log/slurm/mariadbd.log" mariadb_pid
+    local init_marker="/var/lib/mysql/.neurodesktop-initializing"
 
     if mariadb_pid="$(pgrep -o -x mariadbd || pgrep -o -x mysqld)"; then
         wait_for_mariadb "${mariadb_pid}" "${mariadb_log}"
@@ -426,12 +427,22 @@ start_mariadb() {
         return 1
     fi
 
-    # Initialise data directory if empty
+    # The marker is set only on an empty directory and removed once that is
+    # initialized, before MariaDB first starts. A directory that still has it
+    # holds nothing but an interrupted attempt. No other directory is cleared.
+    if [ -e "${init_marker}" ]; then
+        echo "[INFO] Repeating an interrupted MariaDB data directory initialization."
+        find /var/lib/mysql -mindepth 1 ! -path "${init_marker}" -delete || return 1
+    elif [ -z "$(ls -A /var/lib/mysql)" ]; then
+        touch "${init_marker}" || return 1
+    fi
+
     if [ ! -d /var/lib/mysql/mysql ]; then
         if ! initialize_mysql_data_dir; then
             echo "[WARN] MariaDB data directory initialization failed."
             return 1
         fi
+        rm -f "${init_marker}" || return 1
     fi
 
     # Socket-only (no TCP) — no port exposure

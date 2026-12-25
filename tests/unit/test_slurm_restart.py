@@ -232,3 +232,35 @@ def test_database_that_never_answers_ends_the_wait(container, recorded_jobs, sta
     assert status == 3, output
     assert "MariaDB did not accept connections within 15 seconds" in output
     assert recorded_jobs.read_text() == "recorded jobs"
+
+
+def test_interrupted_database_initialization_is_repeated(container):
+    with container.process(container.mariadb_script(), INSTALL="interrupted"):
+        wait_for(container.root / "interrupt-now")
+    assert (container.data / "mysql").is_dir(), "the unfinished directory looks initialized"
+    status, output = container.start_mariadb()
+    assert status == 0, output
+    assert container.lines("initializations") == ["init", "init"]
+    # The finished directory is now kept, whatever the next stop leaves behind.
+    status, output = container.start_mariadb()
+    assert status == 0, output
+    assert container.lines("initializations") == ["init", "init"]
+
+
+def test_failed_database_initialization_is_not_started_and_is_retried(container):
+    status, output = container.start_mariadb(INSTALL="fails")
+    assert status == 3, output
+    assert "MariaDB data directory initialization failed" in output
+    assert container.lines("server-starts") == []
+    status, output = container.start_mariadb()
+    assert status == 0, output
+
+
+def test_files_from_before_the_initialization_are_never_cleared(container):
+    # Without system tables this is no finished database, but it is not ours.
+    container.data.mkdir()
+    (container.data / "backup.sql").write_text("not ours")
+    with container.process(container.mariadb_script(), INSTALL="interrupted"):
+        wait_for(container.root / "interrupt-now")
+    container.start_mariadb()
+    assert (container.data / "backup.sql").read_text() == "not ours"
