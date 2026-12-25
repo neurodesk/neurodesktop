@@ -1619,8 +1619,8 @@ pytest tests/unit/test_start_notebook.py tests/unit/test_startup_batching.py tes
 These tests cover workspace quarantine in a single Python invocation, default
 restoration and ownership repair, SSH permission inheritance, NBI boot setup
 without live refresh, custom Jupyter ports and base paths, independent
-CVMFS and Slurm execution, and the deferred worker's lock after a stop during
-startup and while another worker runs. The restoration tests exercise `.bashrc_append`
+CVMFS and Slurm execution, and the deferred worker's lock and completion-marker lifecycle across restarts
+and concurrent runs. The restoration tests exercise `.bashrc_append`
 against existing and dangling links, checking target contents and metadata
 without permitting sudo, touch, or tee calls. They also cover ordinary files,
 repeat runs, a symlinked `HOME`, and the permission fallback.
