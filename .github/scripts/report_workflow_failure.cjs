@@ -28,6 +28,7 @@ const WORKFLOWS = new Set([
 
 const FAILED = new Set(["failure", "timed_out"]);
 const BOT = "github-actions[bot]";
+const DISPATCH_RECEIPT = "<!-- neurodesktop-workflow-failure-dispatched:";
 const CVMFS_WORKFLOW = "Test cvmfs";
 const CVMFS_MOUNT_ERROR_RE = /^##\[error\]Cannot read a mounted CVMFS repository at \/cvmfs\/(\S+); inventory comparison was not run\.$/;
 const CVMFS_CLIENT_FAILURE_RE = /\bcvmfs2(?:\[\d+\])?: \((\S+)\) (failed to .+)$/i;
@@ -711,7 +712,7 @@ async function reportWorkflowFailure({ github, context, core, repairEnabled = tr
   if (operational) repairNote = "Agent infrastructure needs attention. Automatic repair is disabled for this report to prevent recursive agent runs.";
   const issueMarker = `<!-- neurodesktop-workflow-failure: run=${run.id} -->`;
   const attemptMarker = `<!-- neurodesktop-workflow-failure-attempt: run=${run.id} attempt=${run.run_attempt} -->`;
-  const dispatchMarker = `<!-- neurodesktop-workflow-failure-dispatched: run=${run.id} attempt=${run.run_attempt} -->`;
+  const dispatchMarker = `${DISPATCH_RECEIPT} run=${run.id} attempt=${run.run_attempt} -->`;
   const runUrl = `${context.serverUrl || "https://github.com"}/${repository}/actions/runs/${run.id}`;
   const bundle = await failureBundle(github, params, run, failedJobs);
   const key = bundle && episodeKey(bundle);
@@ -805,7 +806,11 @@ async function reportWorkflowFailure({ github, context, core, repairEnabled = tr
   const pulls = await github.paginate(github.rest.pulls.list, {...params, state: "open", per_page: 100});
   if (pulls.some((pr) => coveringPull(pr, issue, repository, episode))) return {issue: issue.number, dispatched: false};
 
-  if (operational || cancelledWithoutSteps || !repairEnabled || !trustedHead || !defaultBranchRun || comments.some((comment) => ownsMarker(comment, dispatchMarker))) {
+  // Another agent would only repeat the investigation of a "remote:" symptom.
+  const repairOnce = episode && !revisionBound(episode.bundle);
+  const alreadyDispatched = comments.some((comment) => ownsMarker(comment, dispatchMarker) ||
+    (repairOnce && comment.user?.login === BOT && comment.body?.startsWith(DISPATCH_RECEIPT)));
+  if (operational || cancelledWithoutSteps || !repairEnabled || !trustedHead || !defaultBranchRun || alreadyDispatched) {
     return { issue: issue.number, dispatched: false, operational };
   }
 
