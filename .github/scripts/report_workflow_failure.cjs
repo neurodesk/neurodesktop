@@ -393,7 +393,7 @@ function meaningfulDiagnosis(text, run, stepName = null) {
       if (!/^=+$/.test(lines[index - 1] || "") || !lines[index - 2]) return null;
       const target = lines[index - 2].replace(
         new RegExp(`:run-${run.id}-${run.run_attempt}-(amd64|arm64)(?= |$)`), ":candidate-$1",
-      );
+      ).replace(/(\/neurodesktop-kasm):[\d.]+-\d{8}\.\d+(?= |$)/, "$1:candidate");
       const table = [];
       let ended = false;
       for (index++; index < exit; index++) {

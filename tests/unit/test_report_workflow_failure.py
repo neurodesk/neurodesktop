@@ -639,6 +639,22 @@ def test_trivy_diagnosis_changes_and_incomplete_reports_never_group(change):
     assert len(run_reporter(runs=[first, later])["issues"]) == 2
 
 
+@pytest.mark.parametrize("image,change,issues", [
+    ("neurodesktop-kasm:1.19.0-2026122{}.{}", ("", ""), 1),
+    ("neurodesktop-kasm:1.19.0-2026122{}.{}", ("CVE-2026-98571", "CVE-2026-11111"), 2),
+    ("neurodesktop:1.19.0-2026122{}.{}", ("", ""), 2),
+])
+def test_kasm_release_tag_does_not_identify_a_scan_failure(image, change, issues):
+    diagnosis = repo_path("tests/fixtures/workflow-failures/trivy-arm64.log").read_text()
+    runs = [incident_run(), incident_run(1235, 11)]
+    for number, run in enumerate(runs, start=5):
+        report = diagnosis.replace("neurodesktop-test:run-39641150130-1-arm64", image.format(number, number + 3))
+        run["logs"] = dict.fromkeys(run["logs"], report.replace(*change) if run is runs[1] else report)
+    output = run_reporter(runs=runs)
+    assert len(output["issues"]) == issues
+    assert all("opaque:" not in issue["body"] for issue in output["issues"])
+
+
 @pytest.mark.parametrize("message,issues", [
     ("ERROR: disk is full", 1),
     ("ERROR: failed with exit code 1 in process b", 1),

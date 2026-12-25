@@ -130,8 +130,13 @@ jobs:
           format: json
           output: evidence/vulnerabilities.json
           severity: CRITICAL
-          exit-code: '1'
           trivyignores: .trivyignore.yaml
+      # The scan writes only the evidence file. This step stops the release and
+      # prints the findings, so that the failure reporter can tell failures apart.
+      - name: Reject critical findings
+        run: >-
+          trivy convert --format table --scanners vuln,secret
+          --severity CRITICAL --exit-code 1 evidence/vulnerabilities.json
       - name: Assemble submission materials
         env:
           IMAGE: ${{ steps.inputs.outputs.image }}
