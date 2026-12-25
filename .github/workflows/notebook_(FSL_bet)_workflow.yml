@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: notebook-fsl-bet-workflow
+  cancel-in-progress: false
+
 jobs:
   test-play-eu:
     name: test-notebooks (play-eu)
