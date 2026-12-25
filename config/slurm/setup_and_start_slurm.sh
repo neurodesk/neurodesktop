@@ -374,6 +374,7 @@ ensure_mysql_user() {
 
 initialize_mysql_data_dir() {
     local -a init_cmd
+    local defaults_opt
 
     if command -v mariadb-install-db >/dev/null 2>&1; then
         init_cmd=(mariadb-install-db)
@@ -384,7 +385,18 @@ initialize_mysql_data_dir() {
         return 1
     fi
 
-    "${init_cmd[@]}" --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1
+    defaults_opt="$(mariadb_server_defaults_option)"
+    "${init_cmd[@]}" "${defaults_opt}" --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1
+}
+
+mariadb_server_defaults_option() {
+    # Pin server and data-directory initialization to the system configuration
+    # so root-run MariaDB commands do not read user option files.
+    if [ -f /etc/mysql/my.cnf ] && [ -r /etc/mysql/my.cnf ]; then
+        echo "--defaults-file=/etc/mysql/my.cnf"
+    else
+        echo "--no-defaults"
+    fi
 }
 
 # Ask the server itself. An unclean stop leaves the socket file behind, and a
@@ -410,7 +422,7 @@ wait_for_mariadb() {
 }
 
 start_mariadb() {
-    local mariadb_log="/var/log/slurm/mariadbd.log" mariadb_pid
+    local mariadb_log="/var/log/slurm/mariadbd.log" mariadb_pid defaults_opt
     local init_marker="/var/lib/mysql/.neurodesktop-initializing" contents
 
     if mariadb_pid="$(pgrep -o -x mariadbd || pgrep -o -x mysqld)"; then
@@ -457,7 +469,8 @@ start_mariadb() {
     : > "${mariadb_log}" || true
     chown mysql:mysql "${mariadb_log}" >/dev/null 2>&1 || true
 
-    /usr/sbin/mariadbd --user=mysql --datadir=/var/lib/mysql \
+    defaults_opt="$(mariadb_server_defaults_option)"
+    /usr/sbin/mariadbd "${defaults_opt}" --user=mysql --datadir=/var/lib/mysql \
         --socket=/run/mysqld/mysqld.sock \
         --skip-networking \
         --pid-file=/run/mysqld/mysqld.pid \
@@ -466,7 +479,7 @@ start_mariadb() {
 }
 
 setup_slurm_database() {
-    mysql --socket=/run/mysqld/mysqld.sock -u root <<'EOSQL'
+    mysql --no-defaults --socket=/run/mysqld/mysqld.sock -u root <<'EOSQL'
 CREATE DATABASE IF NOT EXISTS slurm_acct_db;
 CREATE USER IF NOT EXISTS 'slurm'@'localhost' IDENTIFIED VIA unix_socket;
 ALTER USER 'slurm'@'localhost' IDENTIFIED VIA unix_socket;
