@@ -1,5 +1,6 @@
 """The shared process probe must tell a live process from one that has exited."""
 
+import io
 import os
 import signal
 import subprocess
@@ -38,3 +39,11 @@ def test_process_reaped_while_its_stat_file_is_open_has_exited(child, monkeypatc
 
     assert not testlib.process_running(child.pid)
     assert child.returncode == -signal.SIGKILL
+
+
+def test_process_in_the_middle_of_being_reaped_has_exited(monkeypatch):
+    # A real process is in state X too briefly to observe on demand.
+    stat = "7 (sleep) X 1 7 7"
+    monkeypatch.setattr(testlib, "open", lambda *args, **kwargs: io.StringIO(stat), raising=False)
+
+    assert not testlib.process_running(7)
