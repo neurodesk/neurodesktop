@@ -443,7 +443,19 @@ def test_unusable_deferred_startup_lock_does_not_pass_for_a_running_worker(tmp_p
     with deferred_worker(tmp_path, 'touch "$HOME/first"') as worker:
         assert worker.wait(timeout=10) == 0
     assert (tmp_path / "first").exists()
-    assert "Could not open" in (tmp_path / "neurodesktop-deferred-startup.log").read_text()
+    assert "Could not lock" in (tmp_path / "neurodesktop-deferred-startup.log").read_text()
+
+
+def test_failing_deferred_startup_lock_does_not_pass_for_a_running_worker(tmp_path, monkeypatch):
+    # Some shared file systems reject the lock itself.
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    (commands / "flock").write_text("#!/bin/sh\necho 'flock: No locks available' >&2\nexit 71\n")
+    (commands / "flock").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{commands}:{os.environ['PATH']}")
+    with deferred_worker(tmp_path, 'touch "$HOME/first"') as worker:
+        assert worker.wait(timeout=10) == 0
+    assert (tmp_path / "first").exists()
 
 
 def test_deferred_startup_ignores_the_lock_of_another_user(tmp_path):

@@ -25,11 +25,13 @@ exec >> "$DEFERRED_LOG" 2>&1
 # ends for any reason, so stopping the container mid-startup cannot leave it held.
 # Everything started below closes the descriptor, or it would keep the lock.
 # Apptainer users may share the host's /tmp, so each user has their own lock.
-if ! { mkdir -p "$DEFERRED_LOCK" && exec 9<"$DEFERRED_LOCK"; }; then
-    echo "[deferred] Could not open $DEFERRED_LOCK. Continuing without it."
-elif ! flock -n 9; then
+lock_status=0
+{ mkdir -p "$DEFERRED_LOCK" && exec 9<"$DEFERRED_LOCK" && flock -n -E 200 9; } || lock_status=$?
+if [ "$lock_status" -eq 200 ]; then
     echo "[deferred] Already running. Exiting."
     exit 0
+elif [ "$lock_status" -ne 0 ]; then
+    echo "[deferred] Could not lock $DEFERRED_LOCK. Continuing without it."
 fi
 
 # Phase timing helpers
