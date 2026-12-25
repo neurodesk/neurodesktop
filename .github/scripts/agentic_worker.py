@@ -1151,7 +1151,7 @@ def publish(task, output, workspace):
         if workflow_changes and os.environ.get("AGENTIC_PUSH_TOKEN"):
             # Suppress create-event workflows before updating this ref with the
             # token that can publish workflow changes. skip-ci covers only push/PR.
-            git("push", "origin", f"{task['base_sha']}:refs/heads/{task['branch']}", cwd=workspace)
+            push_branch(task["branch"], workspace, secret="GH_TOKEN", revision=task["base_sha"])
         push_branch(task["branch"], workspace)
     if task["kind"] == "review":
         return complete_publication(task, {
@@ -1176,11 +1176,11 @@ def publish(task, output, workspace):
     return complete_publication(task, pr, result, workspace, validation)
 
 
-def push_branch(branch, workspace, secret="AGENTIC_PUSH_TOKEN"):
+def push_branch(branch, workspace, secret="AGENTIC_PUSH_TOKEN", revision="HEAD"):
     if not os.environ.get(secret):
         secret = "GH_TOKEN"
     try:
-        command(["git", "-c", "core.hooksPath=/dev/null", "push", "origin", f"HEAD:refs/heads/{branch}"],
+        command(["git", "-c", "core.hooksPath=/dev/null", "push", "origin", f"{revision}:refs/heads/{branch}"],
                 cwd=workspace, env=git_environment(os.environ.get(secret)))
     except CommandFailure as failure:
         reason = next((reason for text, reason in PUSH_REFUSALS if text in failure.output),
