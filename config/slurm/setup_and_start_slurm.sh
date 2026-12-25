@@ -387,11 +387,33 @@ initialize_mysql_data_dir() {
     "${init_cmd[@]}" --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1
 }
 
-start_mariadb() {
-    local _i mariadb_log mariadb_pid
+# Ask the server itself. An unclean stop leaves the socket file behind, and a
+# running process may still be recovering its data.
+wait_for_mariadb() {
+    local mariadb_pid="$1" mariadb_log="$2" deadline=$((SECONDS + 15))
 
-    if pgrep -x mariadbd >/dev/null 2>&1 || pgrep -x mysqld >/dev/null 2>&1; then
-        return 0
+    while [ "${SECONDS}" -lt "${deadline}" ]; do
+        if timeout 5 mariadb-admin --no-defaults --socket=/run/mysqld/mysqld.sock --user=root ping >/dev/null 2>&1; then
+            return 0
+        fi
+        if ! kill -0 "${mariadb_pid}" >/dev/null 2>&1; then
+            echo "[WARN] MariaDB exited before accepting connections. Recent log output:"
+            tail -n 20 "${mariadb_log}" 2>/dev/null || true
+            return 1
+        fi
+        sleep 0.5
+    done
+    echo "[WARN] MariaDB did not accept connections within 15 seconds."
+    tail -n 20 "${mariadb_log}" 2>/dev/null || true
+    return 1
+}
+
+start_mariadb() {
+    local mariadb_log="/var/log/slurm/mariadbd.log" mariadb_pid
+
+    if mariadb_pid="$(pgrep -o -x mariadbd || pgrep -o -x mysqld)"; then
+        wait_for_mariadb "${mariadb_pid}" "${mariadb_log}"
+        return
     fi
 
     if ! ensure_mysql_user; then
@@ -413,7 +435,6 @@ start_mariadb() {
     fi
 
     # Socket-only (no TCP) — no port exposure
-    mariadb_log="/var/log/slurm/mariadbd.log"
     : > "${mariadb_log}" || true
     chown mysql:mysql "${mariadb_log}" >/dev/null 2>&1 || true
 
@@ -422,30 +443,10 @@ start_mariadb() {
         --skip-networking \
         --pid-file=/run/mysqld/mysqld.pid \
         >"${mariadb_log}" 2>&1 &
-    mariadb_pid=$!
-
-    # Wait for socket (up to 15 seconds)
-    for _i in $(seq 1 30); do
-        if [ -S /run/mysqld/mysqld.sock ]; then
-            return 0
-        fi
-        if ! kill -0 "${mariadb_pid}" >/dev/null 2>&1; then
-            echo "[WARN] MariaDB exited before creating its socket. Recent log output:"
-            tail -n 20 "${mariadb_log}" 2>/dev/null || true
-            return 1
-        fi
-        sleep 0.5
-    done
-    echo "[WARN] MariaDB socket did not appear within 15 seconds."
-    tail -n 20 "${mariadb_log}" 2>/dev/null || true
-    return 1
+    wait_for_mariadb "$!" "${mariadb_log}"
 }
 
 setup_slurm_database() {
-    if ! [ -S /run/mysqld/mysqld.sock ]; then
-        return 1
-    fi
-
     mysql --socket=/run/mysqld/mysqld.sock -u root <<'EOSQL'
 CREATE DATABASE IF NOT EXISTS slurm_acct_db;
 CREATE USER IF NOT EXISTS 'slurm'@'localhost' IDENTIFIED VIA unix_socket;
