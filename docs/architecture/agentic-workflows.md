@@ -50,7 +50,7 @@ every step that ran prints one top-level `Run` header. The reporter gives the
 n-th of these steps the output from the n-th header up to the next one. The
 diagnosis counts as incomplete if the numbers of steps and headers differ, if a
 header is outside its step's time, if the start and end markers of composite
-actions do not pair up, or if the failed step's output has no exit line or
+actions do not pair up by ID, or if the failed step's output has no exit line or
 contains a line without a time from the step. Notebook reports validate their
 own step headers instead.
 

@@ -725,7 +725,7 @@ def _image_check_run(number, hour, edits=()):
             ("Scan local candidate", "success", "10:05:00", "10:05:00"),
             ("Set up Docker Buildx", "skipped", "10:05:00", "10:05:00"),
             ("Validate Slurm under default Docker permissions", "failure", "10:05:00", "10:05:00"),
-            ("Remove candidate", "failure" if EXIT in log.split(CLEANUP_HEADER)[-1] else "success", "10:05:00", "10:05:00"),
+            ("Remove candidate", "failure" if EXIT in log.partition(CLEANUP_HEADER)[2] else "success", "10:05:00", "10:05:00"),
         ]
     ])
     run["logs"] = {str(run["jobs"][0]["id"]): log}
@@ -782,11 +782,16 @@ def test_large_image_check_log_keeps_different_failures_apart(first, later):
     [_insert(CLEANUP_HEADER, "##[start-action display=Clean up;id=x]", *_pytest_failure("alpha"), EXIT)],
     [_insert(CLEANUP_HEADER, "##[end-action id=x;outcome=success]", "##[start-action display=Clean up;id=x]",
              *_pytest_failure("alpha"), EXIT)],
+    # Another id closes the scan, so its own commands look like the missing steps.
+    [_insert("##[group]Run entrypoint.sh", "##[end-action id=other;outcome=success]", "##[group]Run pytest",
+             *_pytest_failure("alpha"), EXIT, "##[group]Run report", "##[start-action display=Report;id=report]",
+             "##[end-action id=report;outcome=success]"), lambda log: log.split("Report Summary")[0] + "\n"],
     # An extra header in the build and a missing one at the end give the scan's output to the failed step.
     [_swap(f"{BUILD_HEADER}\n", f"{BUILD_HEADER}\n" + _stamped("10:03:00.1000000", "##[group]Run diagnostics")),
      _swap("Report Summary\n", "Probe\n" + _stamped(BUSY, *_pytest_failure("alpha"), EXIT)), _swap(CLEANUP_HEADER, "Removed")],
 ], ids=["oversized", "no-exit", "late-exit", "line-without-time", "end-without-time", "extra-header",
-        "truncated-in-composite", "unclosed-composite", "misordered-composite", "shifted-headers"])
+        "truncated-in-composite", "unclosed-composite", "misordered-composite", "mismatched-composite",
+        "shifted-headers"])
 def test_oversized_or_unclear_image_check_log_stays_opaque_and_never_groups(edits):
     output = run_reporter(runs=[_image_check_run(1234, 10, edits), _image_check_run(1235, 11, edits)])
     assert len(output["issues"]) == 2

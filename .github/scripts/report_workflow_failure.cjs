@@ -324,14 +324,15 @@ function isDuring(step, line) {
 function stepSections(lines, steps) {
   const ran = steps.filter(({conclusion, name}) => conclusion !== "skipped" &&
     !/^(?:Set up job|Initialize containers|Stop containers|Complete job|(?:Pre|Post) .+|(?:Build|Pull) [^\s/]+\/\S+)$/.test(name));
-  const headers = [];
-  let depth = 0;
+  const headers = [], open = [];
+  let paired = true;
   lines.forEach((line, index) => {
-    if (/^\S+Z ##\[start-action /.test(line)) depth++;
-    else if (/^\S+Z ##\[end-action /.test(line)) depth = depth > 0 ? depth - 1 : NaN;
-    else if (depth === 0 && /^\S+Z ##\[group\]Run /.test(line)) headers.push(index);
+    const [, marker, id] = line.match(/^\S+Z ##\[(start|end)-action (?:.*\bid=([^;\]]*))?/) || [];
+    if (marker === "start") open.push(id);
+    else if (marker === "end") paired = open.pop() === id && paired;
+    else if (!open.length && /^\S+Z ##\[group\]Run /.test(line)) headers.push(index);
   });
-  if (depth !== 0 || ran.length !== headers.length || !ran.every((step, index) => isDuring(step, lines[headers[index]]))) return new Map();
+  if (!paired || open.length || ran.length !== headers.length || !ran.every((step, index) => isDuring(step, lines[headers[index]]))) return new Map();
   return new Map(ran.map((step, index) => [step, lines.slice(headers[index], headers[index + 1])]));
 }
 
