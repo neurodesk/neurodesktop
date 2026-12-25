@@ -26,6 +26,8 @@ These settings apply to the separate [Kasm image](architecture/kasm.md):
   them together.
 - `VNC_PW`: required session password, supplied by Kasm Workspaces or by the
   user when running standalone. There is no image default password.
+- `VNC_VIEW_ONLY_PW`: has no effect. Kasm's 1.19.0 startup script gives the
+  read-only `kasm_viewer` account the same password as `VNC_PW`.
 - `VNC_RESOLUTION`: initial desktop size, default `1280x800`.
 - `NO_VNC_PORT`: KasmVNC HTTPS port, default `6901`.
 - `KASM_SVC_*`: upstream Kasm service switches. Printer, smartcard, gamepad,
