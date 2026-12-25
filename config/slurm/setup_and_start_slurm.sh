@@ -888,6 +888,23 @@ node_has_bad_state() {
     [[ -z "${state}" || "${state}" == *UNKNOWN* || "${state}" == *NOT_RESPONDING* || "${state}" == *DRAIN* || "${state}" == *DOWN* || "${state}" == *FAIL* ]]
 }
 
+# slurmctld writes "clustername" when it first registers with slurmdbd, but some
+# of the files below only at its first checkpoint, five minutes later, or on a
+# clean exit, which stopping the container does not give it. Registered but
+# without one of them, it refuses to start. If neither the file nor its ".old"
+# copy exists, it was never written and nothing is lost. Forget the registration
+# then: slurmdbd supplies the same cluster ID again. All other state stays.
+forget_registration_without_checkpoint() {
+    local state_dir=/var/spool/slurmctld name
+
+    for name in assoc_usage fed_mgr_state job_state node_state resv_state trigger_state; do
+        if [ ! -e "${state_dir}/${name}" ] && [ ! -e "${state_dir}/${name}.old" ]; then
+            rm -f "${state_dir}/clustername"
+            return
+        fi
+    done
+}
+
 start_slurmctld() {
     if /usr/sbin/slurmctld -f "${SLURM_CONF_PATH}" -L /var/log/slurm/slurmctld.log; then
         return 0
@@ -964,6 +981,9 @@ fi
 if pgrep -x slurmctld >/dev/null 2>&1; then
     scontrol reconfigure >/dev/null 2>&1 || true
 else
+    if [ "${USE_SLURMDBD}" -eq 1 ]; then
+        forget_registration_without_checkpoint
+    fi
     start_slurmctld
 fi
 

@@ -264,3 +264,51 @@ def test_files_from_before_the_initialization_are_never_cleared(container):
         wait_for(container.root / "interrupt-now")
     container.start_mariadb()
     assert (container.data / "backup.sql").read_text() == "not ours"
+
+
+def write_state(container, *names):
+    for name in names:
+        (container.state / name).write_text(f"saved {name}")
+    (container.state / "clustername").write_text("neurodesktop|42")
+
+
+@pytest.mark.parametrize("saved", [
+    pytest.param(("node_state",), id="stopped-before-the-first-checkpoint"),
+    pytest.param(tuple(name for name in STATE_FILES if name != "fed_mgr_state"),
+                 id="stopped-during-the-first-checkpoint"),
+])
+def test_controller_starts_after_a_stop_before_its_first_checkpoint(container, saved):
+    write_state(container, *saved)
+    status, output = container.start_slurmctld()
+    assert status == 0, output
+    for name in saved:
+        assert (container.state / name).read_text() == f"saved {name}"
+
+
+def test_controller_keeps_a_complete_state_directory(container):
+    write_state(container, *STATE_FILES)
+    status, output = container.start_slurmctld()
+    assert status == 0, output
+    for name in STATE_FILES:
+        assert (container.state / name).read_text() == f"saved {name}"
+    assert (container.state / "clustername").read_text() == "neurodesktop|42"
+
+
+def test_controller_does_not_discard_state_that_has_a_backup(container):
+    # Slurm replaces a file in two steps. A stop between them leaves only ".old",
+    # and starting without it would lose the queue.
+    write_state(container, *(name for name in STATE_FILES if name != "job_state"))
+    (container.state / "job_state.old").write_text("queued jobs")
+    status, output = container.start_slurmctld()
+    assert status != 0
+    assert "No job_state file to recover" in output
+    assert (container.state / "job_state.old").read_text() == "queued jobs"
+    assert (container.state / "clustername").read_text() == "neurodesktop|42"
+
+
+def test_controller_keeps_its_cluster_id_without_accounting(container):
+    # Without slurmdbd to supply it, Slurm would invent an ID that the database
+    # rejects once accounting is back.
+    write_state(container, "node_state")
+    container.start_slurmctld(use_slurmdbd=0)
+    assert (container.state / "clustername").read_text() == "neurodesktop|42"
