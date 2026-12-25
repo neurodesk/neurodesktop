@@ -76,6 +76,31 @@ To fix this, the startup script brings up a minimal **MariaDB + slurmdbd** stack
 If MariaDB or slurmdbd fail to start, the script falls back to
 `AccountingStorageType=accounting_storage/none` with a warning. The container
 still starts, but jobs may pend with `InvalidAccount` on SLURM 23.11+.
+A failed start keeps the existing database, and the next startup tries it again.
+
+### Restarting the container
+
+A stopped container keeps its files but loses its processes. Even `docker stop`
+gives `slurmctld` no clean exit, because it runs outside the process group that
+receives the signal. Startup therefore does not treat a leftover file as a sign
+that a service is ready or that its data is complete:
+
+- **MariaDB socket:** startup waits up to 15 seconds for the server to answer a
+  client. The socket file alone can be left over from the previous run.
+- **MariaDB data directory:** startup puts `.neurodesktop-initializing` in an
+  empty `/var/lib/mysql` before it creates the database files, and removes it
+  before MariaDB first runs. If the marker is still there, the last attempt was
+  interrupted, so startup clears the directory and repeats it. A directory
+  without the marker is never cleared, even if MariaDB cannot start on it.
+- **Controller state:** `slurmctld` records its cluster registration at once,
+  but writes some state files only at its first checkpoint after five minutes.
+  Without them it refuses to start. If such a file was never written, startup
+  removes only the registration file, `/var/spool/slurmctld/clustername`, and
+  `slurmdbd` supplies the same cluster ID again. All other state is kept.
+
+Finished jobs stay in `sacct`, and queued jobs stay in the queue. `slurmctld`
+saves the queue up to five seconds late, so a forced stop can lose the latest
+queue changes.
 
 This means `sbatch`/`srun` jobs submitted inside the container stay inside the container and cannot exceed the configured node CPU/memory limits.
 
