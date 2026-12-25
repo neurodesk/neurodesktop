@@ -310,7 +310,7 @@ function pytestSections(lines) {
   const summary = lines.findIndex((line, index) => index > start && /^=+ short test summary info =+$/.test(line));
   const end = lines.findIndex((line, index) => index > summary && line.endsWith("=") && /^=+ .*\b(?:failed|errors?)\b/.test(line));
   if (start < 0 || summary < 0 || end < 0) return null;
-  // A complete report lists as many failures as it counts. Pytest exits with 1 or 2 after failures.
+  // A complete report lists as many failures as it counts. Pytest exits with 1, or with 2 if it was interrupted.
   const listed = lines.slice(summary, end).filter((line) => /^(?:FAILED|SUBFAILED|ERROR)\b/.test(line)).length;
   const counted = [...lines[end].matchAll(/ (\d+) (?:failed|errors?)\b/g)].reduce((sum, [, count]) => sum + Number(count), 0);
   const after = lines.slice(end + 1).filter((line) => line.trim());
@@ -318,7 +318,8 @@ function pytestSections(lines) {
   if (!counted || counted !== listed || !/^(?:##\[error\]Process completed with exit code [12]\.)?$/.test(exit) ||
     later.some((line) => line.startsWith("##[end-action "))) return null;
   // test_slurm_multiuser.py gives its accounts a new random name in every run.
-  return lines.slice(start, end).join("\n").trim().replace(/\bndenv[0-9a-f]{12}\b/g, "ndenv<random>");
+  const report = lines.slice(start, end).join("\n").trim().replace(/\bndenv[0-9a-f]{12}\b/g, "ndenv<random>");
+  return exit.endsWith(" 2.") ? `${report}\n${exit}` : report;
 }
 
 function timeOf(line) {
@@ -352,12 +353,15 @@ function stepSections(lines, steps) {
 
 // A step's output is complete if it has an exit line and no text without a time from the step.
 // Later lines can follow, such as the output of the runner's own steps.
+// In a composite action, the part with the last exit line must be the only one that failed the step.
 function completeOutput(section, step) {
   const text = section.filter((line) => line.trim());
   const end = text.findLastIndex((line) => isDuring(step, line)) + 1;
   const output = text.slice(0, end);
-  return output.every((line) => isDuring(step, line)) && text.slice(end).every((line) => timeOf(line) > Date.parse(step.completed_at)) &&
-    output.some((line) => /^\S+Z ##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line)) ? output : null;
+  const exit = output.findLastIndex((line) => /^\S+Z ##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line));
+  const parts = output.slice(exit + 1).filter((line) => /^\S+Z ##\[end-action /.test(line));
+  return exit >= 0 && parts.every((line, index) => /;conclusion=(?:success|skipped)\b/.test(line) === index > 0) &&
+    output.every((line) => isDuring(step, line)) && text.slice(end).every((line) => timeOf(line) > Date.parse(step.completed_at)) ? output : null;
 }
 
 function meaningfulDiagnosis(text, run, stepName = null) {

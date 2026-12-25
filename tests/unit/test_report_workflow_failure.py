@@ -799,14 +799,34 @@ def _failing_cleanup(error):
 @pytest.mark.parametrize("first,later", [
     ([], [OTHER_ERROR]),
     ([], [_swap("ndenv8608ab958d17", "jovyan")]),
+    ([], [_swap(EXIT, "##[error]Process completed with exit code 2.")]),
     ([BYTE_ORDER_MARK], [BYTE_ORDER_MARK, OTHER_ERROR]),
     ([COMPOSITE_STEP], [COMPOSITE_STEP, OTHER_ERROR]),
     ([_failing_cleanup("alpha")], [_failing_cleanup("beta")]),
-], ids=["error", "user", "byte-order-mark", "composite-step", "next-step-fails-too"])
+], ids=["error", "user", "exit-code", "byte-order-mark", "composite-step", "next-step-fails-too"])
 def test_large_image_check_log_keeps_different_failures_apart(first, later):
     output = run_reporter(runs=[_image_check_run(1234, 10, first), _image_check_run(1235, 11, later)])
     assert len(output["issues"]) == 2
     assert all("opaque:" not in issue["body"] for issue in output["issues"])
+
+
+@pytest.mark.parametrize("scan,later,issues", [
+    ("outcome=failure;conclusion=failure", "outcome=success;conclusion=success", 1),
+    ("outcome=failure;conclusion=success", "outcome=failure;conclusion=failure", 2),
+    ("outcome=failure;conclusion=success", "outcome=success;conclusion=success", 2),
+    ("outcome=failure;conclusion=failure", "outcome=failure;conclusion=failure", 2),
+], ids=["scan-fails", "scan-is-ignored", "no-part-fails", "both-fail"])
+def test_scan_in_a_composite_action_is_diagnosed_only_if_nothing_else_failed_the_step(scan, later, issues):
+    fixture = repo_path("tests/fixtures/workflow-failures/trivy-arm64.log").read_text()
+    report = [line.partition(" ")[2] for line in fixture.splitlines()]
+
+    def run(number, hour):
+        step = _stamped(BUSY, SLURM_HEADER, "##[start-action display=Scan;id=a]", *report, f"##[end-action id=a;{scan}]",
+                        "##[start-action display=Publish;id=b]", f"publish: error {number}", f"##[end-action id=b;{later}]")
+        return _image_check_run(number, hour, [
+            lambda log: log.split(f"2026-10-20T{BUSY}Z {SLURM_HEADER}")[0] + step + _stamped(BUSY, CLEANUP_HEADER)])
+    output = run_reporter(runs=[run(1234, 10), run(1235, 11)])
+    assert len(output["issues"]) == issues
 
 
 def _closed_scan(end_marker):
@@ -1385,17 +1405,18 @@ def test_grouped_cvmfs_outage_recovers_only_past_every_failed_revision(relations
     ("Unit tests", "=" * 512 * 1024),
     ("Unit tests", "= FAILURES =\n= short test summary info =\n= " + "failed " * 100_000 + "x"),
     ("Unit tests", "ERROR: " + "process " * 100_000 + "x"),
-    ("Test cvmfs", _cvmfs_log("failed to " + "cvmfs2: (a) failed to " * 40_000 + "\rx")),
+    ("Test cvmfs", CVMFS_MOUNT_ERROR + "cvmfs2: (a) failed to " * 45_000 + f"\rx\n{EXIT}"),
     ("Test Objectstorage", "##[group]Run /bin/bash .github/workflows/test_objectstorage.sh\n"
      f"shell: /{'a' * 512 * 1024}\rx\n##[error]Process completed with exit code 2."),
     ("JupyterHub Notebook Testing (All instances)",
      f"##[group]Run python scripts/check_fsl_notebook.py\nshell: /{'a' * 512 * 1024}\rx"),
 ], ids=["separator", "pytest-summary", "message", "cvmfs-client", "object-storage-shell", "notebook-shell"])
 def test_hostile_log_is_diagnosed_in_bounded_time(workflow, log):
+    assert len(log) <= 1024 * 1024  # Without steps, the reporter diagnoses the whole log up to this size.
     run = incident_run(name=workflow)
     run["logs"] = dict.fromkeys(run["logs"], log)
     for job in run["jobs"]:
-        job["steps"] = []  # The reporter then diagnoses the whole log, up to 1 MiB.
+        job["steps"] = []
     result = subprocess.run(
         ["node", "-e", HARNESS, str(SCRIPT)],
         input=json.dumps({"runs": [run]}), text=True, capture_output=True, check=True, timeout=30,
