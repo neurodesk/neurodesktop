@@ -5,7 +5,7 @@ description: LXDE desktop over VNC/RDP through Guacamole, voxl desktop
   profiles, and office file associations
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-04"
+last-reviewed: "2026-12-25"
 ---
 
 # Desktop Environment
@@ -95,13 +95,15 @@ an RDP connection without provisioned credentials.
 
 xrdp listens on `127.0.0.1`, at port 3389 unless the operator specifies another
 port. Its root service starts during initialization so the notebook user does
-not need sudo access to service management. Guacamole and the desktop session
-still start when their launcher opens. Local Slurm and CVMFS retain their root
-startup worker. Guacamole web and VNC credentials remain separate per-user
-secrets. Startup repairs persisted credential and Guacamole state files to mode
-`0600` (inside mode-`0700` state directories), and both startup initialization
-and Jupyter's proxy credential loader refuse linked or non-regular credential
-paths rather than reusing unsafe state. See
+not need sudo access to service management. Root startup first removes the PID
+files that a stopped container leaves in `/run/xrdp`, unless the daemon is
+running, because xrdp refuses to start while they exist. Guacamole and the
+desktop session still start when their launcher opens. Local Slurm and CVMFS
+retain their root startup worker. Guacamole web and VNC credentials remain
+separate per-user secrets. Startup repairs persisted credential and Guacamole
+state files to mode `0600` (inside mode-`0700` state directories), and both
+startup initialization and Jupyter's proxy credential loader refuse linked or
+non-regular credential paths rather than reusing unsafe state. See
 [startup privileges](../environment-variables.md#startup-privileges) for the
 package-only sudo policy (including the home/storage-scoped `sudo rm` helper).
 
