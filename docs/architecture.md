@@ -53,8 +53,12 @@ The startup sequence follows this order (per
    `/opt/conda/etc/conda/activate.d` run in `user_entrypoint.sh` after
    `start.sh` drops privileges to `NB_USER`, where `user_entrypoint.sh`
    restores `PATH`, activates conda, and sources `environment_variables.sh`
-   before execing the command. Overriding the container entry point skips this
-   protection.
+   before execing the command. Hooks in `start-notebook.d` and
+   `before-notebook.d` that run as root get the same system `PATH`, so an added
+   hook must name programs in `/opt/conda/bin` or `/usr/local/bin` by full path.
+   Two setups are not covered: with `NB_USER=root` the command and its conda
+   activation run as root, and overriding the container entry point skips
+   `entrypoint.sh`.
 2. [`config/jupyter/start_notebook.sh`](../config/jupyter/start_notebook.sh)
    sets ownership permissions for the home directory.
 3. [`config/jupyter/before_notebook.sh`](../config/jupyter/before_notebook.sh)

@@ -10,6 +10,9 @@ if [ "${EUID}" -ne 0 ]; then
     exec "${START_SH}" "$@"
 fi
 
+# An inherited value makes start.sh run the command at once, still as root.
+unset _START_SH_EXECUTED
+
 # Normalize zero-padded decimal UIDs/GIDs before start.sh compares them as text.
 if [[ "${NB_UID:-}" =~ ^0+([0-9]+)$ ]]; then
     export NB_UID="${BASH_REMATCH[1]}"

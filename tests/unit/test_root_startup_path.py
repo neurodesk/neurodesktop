@@ -109,6 +109,8 @@ def _prepare_entrypoint(tmp_path: Path, *, simulate_euid: bool) -> tuple[Path, P
         tmp_path / "start.sh",
         "#!/bin/bash\n"
         "set -e\n"
+        # As upstream: a nested start.sh runs its command without the user switch.
+        'if [ "${_START_SH_EXECUTED}" = 1 ]; then exec "$@"; fi\n'
         "id -u >/dev/null\n"
         "stat . >/dev/null\n"
         "date +%s >/dev/null\n"
@@ -214,6 +216,30 @@ def test_entrypoint_normalizes_zero_padded_decimal_ids(tmp_path, raw, expected):
     recorded = json.loads(record_file.read_text(encoding="utf-8"))
     assert recorded["NB_UID"] == expected
     assert recorded["NB_GID"] == expected
+
+
+def test_entrypoint_root_ignores_inherited_start_sh_marker(tmp_path):
+    """Otherwise start.sh skips the switch to NB_USER and the command runs as root."""
+    entry, user_ep, record_file = _prepare_entrypoint(tmp_path, simulate_euid=True)
+    _write_exec(user_ep, "#!/bin/sh\necho 'command ran before the user switch'\n")
+    result = subprocess.run(
+        [str(entry), "start-notebook.py"],
+        env={
+            "PATH": DEFAULT_INCOMING_PATH,
+            "START_RECORD": str(record_file),
+            "TEST_EUID": "0",
+            "_START_SH_EXECUTED": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "before the user switch" not in result.stdout
+    assert json.loads(record_file.read_text(encoding="utf-8"))["argv"] == [
+        str(user_ep),
+        "start-notebook.py",
+    ]
 
 
 def test_entrypoint_nonroot_execs_start_sh_directly_without_modifying_path(tmp_path):
@@ -326,7 +352,7 @@ def test_conda_hook_skips_only_entrypoint_root_and_activates_otherwise(tmp_path)
         assert _read_markers(marker_log) == ["conda shell.bash hook"]
 
 
-def _run_before_notebook(tmp_path: Path, *, with_user_path: bool):
+def _run_before_notebook(tmp_path: Path, *, with_user_path: bool, eager_cvmfs: bool = False):
     marker_dir, marker_log = _make_marker_dir(
         tmp_path,
         (
@@ -389,17 +415,23 @@ def _run_before_notebook(tmp_path: Path, *, with_user_path: bool):
     source = source.replace('if [ -d "/proc/sys/fs/binfmt_misc" ]; then', "if false; then")
     source = source.replace('apply_chown_if_needed "/etc/guacamole"', ":")
     source = source.replace('apply_chown_if_needed "/usr/local/tomcat"', ":")
+    system_path = SYSTEM_PATH
+    if eager_cvmfs:
+        system_dir, _, cvmfs = _make_cvmfs_stand_ins(tmp_path)
+        system_path = f"{system_dir}:{SYSTEM_PATH}"
+        source = source.replace("/cvmfs/", f"{cvmfs}/")
+        source = source.replace("/etc/init.d/autofs", str(tmp_path / "no-autofs"))
     hook = tmp_path / "before_notebook.sh"
     hook.write_text(source, encoding="utf-8")
 
-    sudo_record = tmp_path / "sudo-call.json"
+    sudo_record = tmp_path / "sudo-calls.jsonl"
     driver = tmp_path / "driver.sh"
     driver.write_text(
         "sudo() {\n"
         f'  {shlex.quote(sys.executable)} -c '
-        "'import json, os, sys; open(os.environ[\"SUDO_RECORD\"], \"w\").write(json.dumps({"
+        "'import json, os, sys; print(json.dumps({"
         "\"caller_path\": os.environ.get(\"PATH\"), \"args\": sys.argv[1:]"
-        "}))' \"$@\"\n"
+        "}), file=open(os.environ[\"SUDO_RECORD\"], \"a\"))' \"$@\"\n"
         "}\n"
         f'source {shlex.quote(str(hook))}\n'
         "wait\n"
@@ -416,8 +448,8 @@ def _run_before_notebook(tmp_path: Path, *, with_user_path: bool):
         "NB_GID": str(os.getgid()),
         "HOSTNAME": "test-host",
         "TEST_EUID": "0",
-        "CVMFS_DISABLE": "true",
-        "NEURODESKTOP_CVMFS_STARTUP_MODE": "lazy",
+        "CVMFS_DISABLE": "false" if eager_cvmfs else "true",
+        "NEURODESKTOP_CVMFS_STARTUP_MODE": "eager" if eager_cvmfs else "lazy",
         "NEURODESKTOP_SLURM_STARTUP_MODE": "lazy",
         "NEURODESKTOP_SLURM_MODE": "local",
         "NEURODESKTOP_PRINT_ACCESS_URL": "0",
@@ -427,7 +459,7 @@ def _run_before_notebook(tmp_path: Path, *, with_user_path: bool):
         "SUDO_RECORD": str(sudo_record),
     }
     if with_user_path:
-        env["PATH"] = SYSTEM_PATH
+        env["PATH"] = system_path
         env["NEURODESKTOP_USER_PATH"] = user_incoming_path
     else:
         env["PATH"] = f"/custom/tools:{DEFAULT_INCOMING_PATH}"
@@ -452,12 +484,12 @@ def _run_before_notebook(tmp_path: Path, *, with_user_path: bool):
         _read_markers(marker_log),
         final_path,
         json.loads(deferred_record.read_text(encoding="utf-8")),
-        json.loads(sudo_record.read_text(encoding="utf-8")),
+        [json.loads(line) for line in sudo_record.read_text(encoding="utf-8").splitlines()],
     )
 
 
 def test_before_notebook_root_via_entrypoint_avoids_markers_and_preserves_user_path(tmp_path):
-    _, opt_dir, user_incoming_path, markers, final_path, deferred, sudo_call = (
+    _, opt_dir, user_incoming_path, markers, final_path, deferred, (sudo_call,) = (
         _run_before_notebook(tmp_path, with_user_path=True)
     )
     assert markers == []
@@ -472,7 +504,7 @@ def test_before_notebook_root_via_entrypoint_avoids_markers_and_preserves_user_p
 
 def test_before_notebook_root_without_entrypoint_keeps_existing_path_behavior(tmp_path):
     """A direct root start (--entrypoint start.sh) keeps the full user PATH."""
-    home, opt_dir, _, _, final_path, deferred, sudo_call = _run_before_notebook(
+    home, opt_dir, _, _, final_path, deferred, (sudo_call,) = _run_before_notebook(
         tmp_path, with_user_path=False
     )
     entries = final_path.split(":")
@@ -486,43 +518,96 @@ def test_before_notebook_root_without_entrypoint_keeps_existing_path_behavior(tm
     assert sudo_call["args"][-1] == str(opt_dir / "jupyterlab_startup.sh")
 
 
-def test_deferred_startup_root_keeps_system_path_and_avoids_sudo_for_cvmfs_cache(tmp_path):
-    source = repo_path("config/jupyter/deferred_startup.sh").read_text(encoding="utf-8")
-    cvmfs_fn = source.split("start_cvmfs() {", 1)[1].split("\n}\n", 1)[0]
-    assert 'if [ "$EUID" -eq 0 ] || sudo -n true 2>/dev/null; then' in cvmfs_fn
+def _make_cvmfs_stand_ins(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Stand in for the system programs that prepare and mount CVMFS."""
+    system_dir = tmp_path / "system"
+    calls = tmp_path / "cvmfs-calls.log"
+    calls.write_text("", encoding="utf-8")
+    cvmfs = tmp_path / "cvmfs"
+    record = f'printf "%s\\n" "${{0##*/}} $*" >> {shlex.quote(str(calls))}\n'
+    for name, action in {
+        "nslookup": "exit 0\n",
+        "chown": record,
+        "sudo": record + 'exit "${SUDO_STATUS:-0}"\n',
+        "mount": f"/usr/bin/mkdir -p {shlex.quote(str(cvmfs))}/neurodesk.ardc.edu.au/neurodesk-modules\n",
+        "umount": "exit 0\n",
+        "cvmfs_talk": "exit 0\n",
+    }.items():
+        _write_exec(system_dir / name, "#!/bin/sh\n" + action)
+    return system_dir, calls, cvmfs
 
-    res_block = cvmfs_fn.split("# Re-source environment variables", 1)[1].split("_phase_end", 1)[0]
+
+@pytest.mark.parametrize(
+    ("euid", "sudo_status", "expected_calls"),
+    [
+        ("0", "1", ["chown -R cvmfs:root {cache}"]),
+        ("1000", "0", ["sudo -n true", "chown -R cvmfs:root {cache}"]),
+        ("1000", "1", ["sudo -n true"]),
+    ],
+    ids=["root", "user-with-sudo", "user-without-sudo"],
+)
+def test_deferred_cvmfs_sets_cache_owner_and_keeps_root_path(
+    tmp_path, euid, sudo_status, expected_calls
+):
+    system_dir, calls, cvmfs = _make_cvmfs_stand_ins(tmp_path)
     env_copy = tmp_path / "environment_variables.sh"
-    env_copy.write_text(
-        repo_path("config/jupyter/environment_variables.sh").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
-    res_block = res_block.replace("/opt/neurodesktop/environment_variables.sh", str(env_copy))
-    res_block = res_block.replace('"$EUID"', '"$TEST_EUID"')
+    shutil.copy(repo_path("config/jupyter/environment_variables.sh"), env_copy)
+    source = repo_path("config/jupyter/deferred_startup.sh").read_text(encoding="utf-8")
+    start_cvmfs = source[source.index("# ── CVMFS ──") : source.index("# ── Slurm ──")]
+    start_cvmfs = start_cvmfs.replace('"$EUID"', '"$TEST_EUID"')
+    for real, stand_in in (
+        ("/cvmfs/", f"{cvmfs}/"),
+        ("/etc/init.d/autofs", str(tmp_path / "no-autofs")),
+        ("/opt/neurodesktop/environment_variables.sh", str(env_copy)),
+        ("/opt/neurodesktop/", f"{tmp_path}/no-opt/"),
+    ):
+        start_cvmfs = start_cvmfs.replace(real, stand_in)
     home = tmp_path / "home"
     home.mkdir()
+    incoming = f"{system_dir}:{SYSTEM_PATH}"
     result = subprocess.run(
         [
             "/bin/bash",
             "--noprofile",
             "--norc",
             "-c",
-            res_block + '\nprintf "%s" "$PATH"\n',
+            "_phase_start() { :; }\n_phase_end() { :; }\n"
+            + start_cvmfs
+            + '\nstart_cvmfs\nprintf "FINAL_PATH=%s\\n" "$PATH"\n',
         ],
         env={
-            "PATH": SYSTEM_PATH,
+            "PATH": incoming,
             "HOME": str(home),
             "USER": "jovyan",
             "NB_USER": "jovyan",
-            "TEST_EUID": "0",
-            "CVMFS_DISABLE": "true",
+            "TEST_EUID": euid,
+            "SUDO_STATUS": sudo_status,
             "NEURODESKTOP_SLURM_MODE": "local",
         },
         capture_output=True,
         text=True,
-        check=True,
+        timeout=30,
     )
-    assert result.stdout == SYSTEM_PATH
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "CVMFS is ready." in result.stdout
+    assert calls.read_text(encoding="utf-8").splitlines() == [
+        call.format(cache=home / "cvmfs_cache") for call in expected_calls
+    ]
+    final_path = result.stdout.rsplit("FINAL_PATH=", 1)[1].strip()
+    # Only root keeps its path; others take the one from environment_variables.sh.
+    assert (final_path == incoming) == (euid == "0")
+
+
+def test_before_notebook_root_sets_cvmfs_cache_owner_without_sudo(tmp_path):
+    home, _, _, markers, final_path, _, sudo_calls = _run_before_notebook(
+        tmp_path, with_user_path=True, eager_cvmfs=True
+    )
+    calls = (tmp_path / "cvmfs-calls.log").read_text(encoding="utf-8").splitlines()
+    assert f"chown -R cvmfs:root {home}/cvmfs_cache" in calls
+    assert (tmp_path / "cvmfs/neurodesk.ardc.edu.au/neurodesk-modules").is_dir()
+    assert ["-n", "true"] not in [call["args"] for call in sudo_calls]
+    assert markers == []
+    assert final_path == f"{tmp_path}/system:{SYSTEM_PATH}"
 
 
 def _make_fake_conda(tmp_path: Path) -> Path:
@@ -621,7 +706,8 @@ def test_user_entrypoint_restores_path_activates_conda_sets_ps1_and_cleans_helpe
     assert "_NEURODESKTOP_ENV_VARS_TO_UNSET" not in env
 
 
-def test_user_entrypoint_honors_custom_path_and_vars_to_unset(tmp_path):
+@pytest.mark.parametrize("separator", [",", ", ", " ", "\t", "\n", " ,\n"])
+def test_user_entrypoint_honors_custom_path_and_vars_to_unset(tmp_path, separator):
     home = tmp_path / "home"
     home.mkdir()
     conda_dir = _make_fake_conda(tmp_path)
@@ -638,7 +724,9 @@ def test_user_entrypoint_honors_custom_path_and_vars_to_unset(tmp_path):
             "CVMFS_DISABLE": "true",
             "NEURODESKTOP_SLURM_MODE": "local",
             "NEURODESKTOP_USER_PATH": saved_path,
-            "_NEURODESKTOP_ENV_VARS_TO_UNSET": "PS1, CONDA_DEFAULT_ENV, XML_CATALOG_FILES",
+            "_NEURODESKTOP_ENV_VARS_TO_UNSET": separator.join(
+                ("PS1", "CONDA_DEFAULT_ENV", "XML_CATALOG_FILES")
+            ),
         },
         [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
     )
@@ -711,6 +799,14 @@ with open(trace, "a") as stream:
 calls = [json.loads(line) for line in open(trace)]
 failure = os.environ["FAIL_STAGE"]
 restarted = any(call[0] == "restart" for call in calls)
+deferred_done = False
+for call in calls:
+    if call[0] == "start":
+        deferred_done = failure != "deferred-never-finishes"
+    elif "/usr/bin/rm" in call and "/tmp/neurodesktop-deferred-startup.done" in call:
+        deferred_done = False
+    elif call[0] == "restart" and failure != "deferred-stops-after-restart":
+        deferred_done = True
 
 if args[0] == "create":
     if failure == "create":
@@ -721,6 +817,8 @@ elif args[0] == "inspect":
 elif args[0] == "exec":
     if "/usr/bin/curl" in args:
         print("000" if failure == "jupyter-unready" and restarted else "403")
+    elif "/usr/bin/test" in args:
+        sys.exit(0 if deferred_done else 1)
     elif "capture-env" in args:
         if failure == "env-changed" and restarted:
             print("PATH=/usr/bin:/bin")
@@ -802,6 +900,8 @@ def test_root_startup_path_image_check_runs_control_restart_and_env_comparison(
         "env-changed",
         "install-markers",
         "jupyter-unready",
+        "deferred-never-finishes",
+        "deferred-stops-after-restart",
     ],
 )
 def test_root_startup_path_image_check_fails_and_cleans_up(verify_root_startup_path, failure):

@@ -34,9 +34,9 @@ if [ -f /opt/neurodesktop/environment_variables.sh ]; then
 fi
 
 if [ -n "${_NEURODESKTOP_ENV_VARS_TO_UNSET:-}" ]; then
-    IFS=',' read -r -a _nd_unset_vars <<< "${_NEURODESKTOP_ENV_VARS_TO_UNSET}"
+    # start.sh accepts commas and any whitespace, including newlines.
+    IFS=$', \t\n' read -r -d '' -a _nd_unset_vars <<< "${_NEURODESKTOP_ENV_VARS_TO_UNSET}"
     for _nd_var in "${_nd_unset_vars[@]}"; do
-        _nd_var="${_nd_var//[[:space:]]/}"
         if [[ "${_nd_var}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ "${_nd_var}" != "PATH" ]; then
             unset "${_nd_var}"
         fi

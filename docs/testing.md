@@ -974,7 +974,8 @@ container under default Docker permissions, records the Jupyter server's `PATH`,
 (covering `tini`, `start.sh`, `conda`, `stat`, `sudo`, `id`, `date`, `grep`,
 `tr`, `touch`, `mount`, `true`, `curl`, `chown`, and `python3`) and
 `/opt/conda/etc/conda/activate.d/` as the notebook user, verifies a root control
-call is logged, restarts the container, and confirms that no marker ran as UID 0,
+call is logged, restarts the container, waits for the background startup worker
+to finish again, and confirms that no marker ran as UID 0,
 conda activation ran as the notebook user, Jupyter answers, and the server's
 `PATH`, `PS1`, and conda variables match before the restart. PR image acceptance
 runs this check on both amd64 and native arm64 candidates. Checkout tests in

@@ -8,6 +8,7 @@ fi
 
 image_ref=$1
 test_container=""
+deferred_done=/tmp/neurodesktop-deferred-startup.done
 
 cleanup() {
     local status=$?
@@ -50,6 +51,21 @@ wait_for_jupyter() {
         echo "Jupyter did not answer after ${label}." >&2
         return 1
     fi
+}
+
+wait_for_deferred_startup() {
+    local label=$1
+    local i
+
+    for ((i = 1; i <= 60; i++)); do
+        if docker exec -u root "$test_container" /usr/bin/test -f "$deferred_done"; then
+            echo "Background startup finished after ${label}"
+            return 0
+        fi
+        sleep 2
+    done
+    echo "Background startup did not finish after ${label}." >&2
+    return 1
 }
 
 capture_jupyter_env() {
@@ -144,6 +160,7 @@ test_container=$(docker create --shm-size=1gb --user root \
 docker start "$test_container"
 
 wait_for_jupyter "initial start"
+wait_for_deferred_startup "initial start"
 before_env=$(capture_jupyter_env)
 
 # Place harmless marker wrappers in /opt/conda/bin and conda's activate.d as
@@ -206,20 +223,11 @@ if ! printf '%s\n' "$control_log" | grep -qx 'uid=0 id'; then
 fi
 docker exec -u jovyan "$test_container" /bin/sh -eu -c ': > /opt/conda/nd-marker/log'
 
+# /tmp survives a restart, so only a new file proves that the worker ran again.
+docker exec -u root "$test_container" /usr/bin/rm -f "$deferred_done"
 docker restart "$test_container"
 wait_for_jupyter "docker restart"
-
-# Give the background deferred startup worker a moment to finish its pass.
-docker exec -i -u root "$test_container" /bin/sh -eu -s wait-deferred <<'EOF'
-i=0
-while [ "$i" -lt 15 ]; do
-    if [ -f /tmp/neurodesktop-deferred-startup.done ]; then
-        exit 0
-    fi
-    /usr/bin/sleep 1
-    i=$((i + 1))
-done
-EOF
+wait_for_deferred_startup "docker restart"
 
 marker_log=$(docker exec -u root "$test_container" /usr/bin/cat /opt/conda/nd-marker/log)
 if printf '%s\n' "$marker_log" | grep -q '^uid=0 '; then
