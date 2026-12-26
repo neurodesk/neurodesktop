@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -470,6 +471,82 @@ def test_deferred_startup_ignores_the_lock_of_another_user(tmp_path):
     finally:
         os.close(held)
     assert (tmp_path / "first").exists()
+
+
+def test_deferred_startup_clears_stale_done_file_before_waiting_for_jupyter(tmp_path):
+    done = tmp_path / "neurodesktop-deferred-startup.done"
+    done.write_text("from previous run")
+    probing = repr(str(tmp_path / "probing"))
+    release_probe = repr(str(tmp_path / "release-probe"))
+    probe = (
+        "import os, time\n"
+        f"open({probing}, 'w').close()\n"
+        f"while not os.path.exists({release_probe}):\n"
+        "    time.sleep(0.02)\n"
+    )
+    waiting = (
+        '[ ! -e "$DEFERRED_DONE" ] || exit 1\n'
+        'touch "$HOME/started"\n'
+        'until [ -e "$HOME/release" ]; do sleep 0.02; done'
+    )
+    with deferred_worker(tmp_path, waiting, ready=probe) as worker:
+        wait_for(tmp_path / "probing")
+        assert not done.exists()
+        (tmp_path / "release-probe").touch()
+        wait_for(tmp_path / "started")
+        assert not done.exists()
+        (tmp_path / "release").touch()
+        assert worker.wait(timeout=10) == 0
+    assert done.exists()
+
+
+def test_blocked_deferred_worker_preserves_existing_done_file(tmp_path):
+    waiting = 'touch "$HOME/first"; until [ -e "$HOME/release" ]; do sleep 0.02; done'
+    done = tmp_path / "neurodesktop-deferred-startup.done"
+    with deferred_worker(tmp_path, waiting) as first:
+        wait_for(tmp_path / "first")
+        done.write_text("keep")
+        os.utime(done, ns=(100_000_000_000, 200_000_000_000))
+        before = _file_write_metadata(done)
+        with deferred_worker(tmp_path, 'touch "$HOME/second"') as second:
+            assert second.wait(timeout=10) == 0
+        assert done.read_text() == "keep"
+        assert _file_write_metadata(done) == before
+        assert not (tmp_path / "second").exists()
+        (tmp_path / "release").touch()
+        assert first.wait(timeout=10) == 0
+
+
+def test_deferred_startup_survives_unwritable_done_file(tmp_path, monkeypatch):
+    # On a shared /tmp (Apptainer), another user's marker cannot be removed or touched.
+    done = tmp_path / "neurodesktop-deferred-startup.done"
+    done.write_text("stale")
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    real_rm = shutil.which("rm")
+    real_touch = shutil.which("touch")
+    assert real_rm and real_touch
+    for name, real in (("rm", real_rm), ("touch", real_touch)):
+        (commands / name).write_text(
+            "#!/bin/sh\n"
+            'for arg in "$@"; do\n'
+            f'    if [ "$arg" = {shlex.quote(str(done))} ]; then\n'
+            f"        echo '{name}: Operation not permitted' >&2\n"
+            "        exit 1\n"
+            "    fi\n"
+            "done\n"
+            f'exec {shlex.quote(real)} "$@"\n'
+        )
+        (commands / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{commands}:{os.environ['PATH']}")
+
+    with deferred_worker(tmp_path, 'touch "$HOME/ran"') as worker:
+        assert worker.wait(timeout=10) == 0
+
+    assert (tmp_path / "ran").exists()
+    log = (tmp_path / "neurodesktop-deferred-startup.log").read_text()
+    assert f"Could not remove {done}" in log
+    assert f"Could not write {done}" in log
 
 
 def test_home_permissions_protect_cache_and_new_ssh_files(tmp_path):

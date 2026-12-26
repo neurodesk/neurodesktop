@@ -111,6 +111,10 @@ that a service is ready or that its data is complete:
   `slurmctld` does not read that copy, so startup restores the file from it.
   If a file is empty or missing and its copy is unusable, startup reports an
   error and does not start `slurmctld`.
+- **`slurmd` log fallback checks:** Startup records the size of
+  `/var/log/slurm/slurmd.log` before each `slurmd` attempt that can lead to a
+  fallback and inspects only the bytes appended by that attempt, keeping older
+  log content for debugging.
 
 Finished jobs stay in `sacct`, and queued jobs stay in the queue. `slurmctld`
 saves the queue up to five seconds late, so a forced stop can lose the latest
@@ -172,8 +176,8 @@ When cgroup mode is enabled (`NEURODESKTOP_SLURM_USE_CGROUP=1`) and compatible c
 the script writes `cgroup.conf` with `CgroupPlugin=autodetect`, mountpoint `/sys/fs/cgroup`,
 and `IgnoreSystemd=yes`, then prepares `/sys/fs/cgroup/system.slice/<hostname>_slurmstepd.scope`
 before starting `slurmd`.
-If `slurmd` still fails with cgroup scope/mount errors, startup automatically falls back to
-non-cgroup mode and retries once.
+If the `slurmd` command still returns a failure and its log shows cgroup scope/mount errors, startup
+automatically falls back to non-cgroup mode and retries once.
 Startup logs include:
 - `SLURM fallback activated: ...`
 - `slurmd started successfully using non-cgroup fallback (...)`

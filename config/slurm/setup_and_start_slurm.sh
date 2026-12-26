@@ -783,23 +783,25 @@ fi
 export SLURM_CONF="${SLURM_CONF_PATH}"
 
 slurmd_log_indicates_cgroup_failure() {
+    local offset="${1:-0}"
     if [ ! -r /var/log/slurm/slurmd.log ]; then
         return 1
     fi
 
     grep -Eiq \
         "Could not create scope directory .*system\.slice|_slurmstepd\.scope|cgroup.*(read-only|permission denied|no such file)|failed to create cgroup" \
-        /var/log/slurm/slurmd.log
+        < <(tail -c "+$((offset + 1))" /var/log/slurm/slurmd.log 2>/dev/null)
 }
 
 slurmd_log_indicates_disabled_plugin_unsupported() {
+    local offset="${1:-0}"
     if [ ! -r /var/log/slurm/slurmd.log ]; then
         return 1
     fi
 
     grep -Eiq \
         "plugin name for disabled|cannot find cgroup plugin for disabled|cannot create cgroup context for disabled" \
-        /var/log/slurm/slurmd.log
+        < <(tail -c "+$((offset + 1))" /var/log/slurm/slurmd.log 2>/dev/null)
 }
 
 switch_to_non_cgroup_mode() {
@@ -821,9 +823,9 @@ switch_to_non_cgroup_mode() {
 
     if [ -f "${SLURM_CONF_PATH}" ]; then
         sed -i \
-            -e "s/^ProctrackType=.*/ProctrackType=${PROCTRACK_TYPE}/" \
-            -e "s/^TaskPlugin=.*/TaskPlugin=${TASK_PLUGIN}/" \
-            -e "s/^JobAcctGatherType=.*/JobAcctGatherType=${JOBACCT_GATHER_TYPE}/" \
+            -e "s|^ProctrackType=.*|ProctrackType=${PROCTRACK_TYPE}|" \
+            -e "s|^TaskPlugin=.*|TaskPlugin=${TASK_PLUGIN}|" \
+            -e "s|^JobAcctGatherType=.*|JobAcctGatherType=${JOBACCT_GATHER_TYPE}|" \
             "${SLURM_CONF_PATH}"
     fi
 
@@ -968,6 +970,8 @@ start_slurmctld() {
 }
 
 start_slurmd() {
+    local log_size
+
     if ! ensure_cgroup_v2_scope_dirs; then
         if [ "${USE_CGROUP_MODE}" -eq 1 ] && [ "${SLURMD_FALLBACK_ATTEMPTED}" -eq 0 ]; then
             SLURMD_FALLBACK_ATTEMPTED=1
@@ -979,16 +983,18 @@ start_slurmd() {
         fi
     fi
 
+    log_size="$(stat -c %s /var/log/slurm/slurmd.log 2>/dev/null || echo 0)"
     if /opt/neurodesktop/slurm-env/slurmd -N "${NODE_HOSTNAME}" -f "${SLURM_CONF_PATH}" -L /var/log/slurm/slurmd.log; then
         log_slurmd_fallback_success_if_needed
         log_slurmd_legacy_cgroup_compat_success_if_needed
         return 0
     fi
 
-    if [ "${USE_CGROUP_MODE}" -eq 1 ] && [ "${SLURMD_FALLBACK_ATTEMPTED}" -eq 0 ] && slurmd_log_indicates_cgroup_failure; then
+    if [ "${USE_CGROUP_MODE}" -eq 1 ] && [ "${SLURMD_FALLBACK_ATTEMPTED}" -eq 0 ] && slurmd_log_indicates_cgroup_failure "${log_size}"; then
         SLURMD_FALLBACK_ATTEMPTED=1
         echo "[WARN] slurmd failed with cgroup errors; falling back to non-cgroup mode and retrying."
         switch_to_non_cgroup_mode "auto fallback after slurmd cgroup startup failure"
+        log_size="$(stat -c %s /var/log/slurm/slurmd.log 2>/dev/null || echo 0)"
         if /opt/neurodesktop/slurm-env/slurmd -N "${NODE_HOSTNAME}" -f "${SLURM_CONF_PATH}" -L /var/log/slurm/slurmd.log; then
             log_slurmd_fallback_success_if_needed
             log_slurmd_legacy_cgroup_compat_success_if_needed
@@ -996,7 +1002,7 @@ start_slurmd() {
         fi
     fi
 
-    if [ "${SLURMD_LEGACY_CGROUP_COMPAT_ATTEMPTED}" -eq 0 ] && slurmd_log_indicates_disabled_plugin_unsupported; then
+    if [ "${SLURMD_LEGACY_CGROUP_COMPAT_ATTEMPTED}" -eq 0 ] && slurmd_log_indicates_disabled_plugin_unsupported "${log_size}"; then
         SLURMD_LEGACY_CGROUP_COMPAT_ATTEMPTED=1
         switch_to_legacy_cgroup_compat_mode "auto compatibility fallback after unsupported CgroupPlugin=disabled"
         if /opt/neurodesktop/slurm-env/slurmd -N "${NODE_HOSTNAME}" -f "${SLURM_CONF_PATH}" -L /var/log/slurm/slurmd.log; then

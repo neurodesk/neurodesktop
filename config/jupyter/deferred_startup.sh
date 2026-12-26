@@ -34,6 +34,8 @@ elif [ "$lock_status" -ne 0 ]; then
     echo "[deferred] Could not lock $DEFERRED_LOCK. Continuing without it."
 fi
 
+rm -f "$DEFERRED_DONE" || echo "[deferred] Could not remove $DEFERRED_DONE."
+
 # Phase timing helpers
 _phase_start() { _PHASE_T0=$(date +%s%3N); echo "[TIMING] $1 started"; }
 _phase_end()   { local elapsed=$(( $(date +%s%3N) - _PHASE_T0 )); echo "[TIMING] $1 completed in ${elapsed}ms"; }
@@ -212,4 +214,4 @@ if [ -x /opt/neurodesktop/warm_module_cache.sh ]; then
 fi
 wait "$slurm_pid"
 echo "[deferred] Deferred initialization complete."
-touch "$DEFERRED_DONE"
+touch "$DEFERRED_DONE" || echo "[deferred] Could not write $DEFERRED_DONE."

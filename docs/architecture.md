@@ -68,6 +68,10 @@ The startup sequence follows this order (per
    It starts CVMFS and Slurm independently after readiness, or after a
    120-second timeout. CVMFS ranks servers by measured request latency and download speed via
    [`config/jupyter/cvmfs_server_select.sh`](../config/jupyter/cvmfs_server_select.sh).
+   After acquiring its lock, the worker removes any leftover completion marker
+   before waiting for Jupyter so a restarted container does not report
+   completion while CVMFS and Slurm are still starting; marker write or removal
+   errors are logged without failing the worker.
    The worker waits for both components before writing its completion marker;
    that marker records completion of the attempts, not service health.
    A lock admits one worker per user at a time. The kernel releases it when the worker

@@ -6,6 +6,7 @@ stand-ins for the daemons that keep the behavior the script depends on.
 ``scripts/verify_slurm_image.sh`` repeats the restart with the real daemons.
 """
 
+import json
 import os
 import signal
 import socket
@@ -211,6 +212,36 @@ for name in {STATE_FILES!r}:
     change(os.unlink, name + ".new")
 '''
 
+# Appends each attempt's scripted output to -L just like real slurmd does.
+SLURMD = '''
+import json, os, pathlib, sys
+args = sys.argv[1:]
+conf_path = args[args.index("-f") + 1]
+log_path = args[args.index("-L") + 1]
+conf_dir = pathlib.Path(conf_path).parent
+slurm_conf = pathlib.Path(conf_path).read_text() if os.path.exists(conf_path) else ""
+cgroup_conf = (conf_dir / "cgroup.conf").read_text() if (conf_dir / "cgroup.conf").exists() else ""
+proctrack = next(
+    (line.split("=", 1)[1] for line in slurm_conf.splitlines() if line.startswith("ProctrackType=")),
+    "",
+)
+plugin = next(
+    (line.split("=", 1)[1] for line in cgroup_conf.splitlines() if line.startswith("CgroupPlugin=")),
+    "",
+)
+counter = pathlib.Path("slurmd-count")
+index = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(index + 1))
+with open("slurmd-attempts", "a") as stream:
+    stream.write(json.dumps({"attempt": index + 1, "proctrack": proctrack, "plugin": plugin}) + "\\n")
+outcomes = json.loads(os.environ["SLURMD_OUTCOMES"])
+outcome = outcomes[index] if index < len(outcomes) else {"exit": 0, "log": ""}
+if outcome.get("log"):
+    with open(log_path, "a") as stream:
+        stream.write(outcome["log"])
+sys.exit(outcome.get("exit", 0))
+'''
+
 
 # Like mungekey 0.5.16, refuses to overwrite a file and creates it with mode 0600.
 MUNGEKEY = '''
@@ -245,15 +276,16 @@ class Container:
         self.home = root / "home"
         self.system_cnf = root / "etc/mysql/my.cnf"
         for directory in (
-            "bin", "etc/munge", "etc/mysql", "home", "run/mysqld", "var/lib", "var/log/slurm",
-            "var/spool/slurmctld",
+            "bin", "etc/munge", "etc/mysql", "etc/slurm", "home", "run/mysqld", "var/lib",
+            "var/log/slurm", "var/spool/slurmctld",
         ):
             (root / directory).mkdir(parents=True)
         self.system_cnf.write_text("[mysqld]\nexpire_logs_days=10\n")
         (root / "bin/mariadb_options.py").write_text(MARIADB_OPTIONS)
         for name, body in {"mariadbd": MARIADBD, "mariadb-admin": MARIADB_ADMIN,
                            "mariadb-install-db": INSTALL_DB, "mysql": MYSQL,
-                           "slurmctld": SLURMCTLD, "mungekey": MUNGEKEY}.items():
+                           "slurmctld": SLURMCTLD, "slurmd": SLURMD,
+                           "mungekey": MUNGEKEY}.items():
             self.command(name, f"#!{sys.executable}\n{body}")
         self.command("chown", "#!/bin/sh\nexit 0\n")
         self.command("pgrep", "#!/bin/sh\nexit 1\n")
@@ -326,6 +358,54 @@ class Container:
                               "if pgrep -x slurmd ")
         return self.finish(f"SLURM_CONF_PATH=slurm.conf\n{functions}\n{launch}",
                            USE_SLURMDBD=str(use_slurmdbd), **env)
+
+    def start_slurmd(self, outcomes, *, use_cgroup=1, cgroup_plugin="autodetect"):
+        for name in ("slurmd-count", "slurmd-attempts"):
+            (self.root / name).unlink(missing_ok=True)
+        etc = self.root / "etc/slurm"
+        proctrack = "proctrack/cgroup" if use_cgroup else "proctrack/linuxproc"
+        task_plugin = "task/cgroup" if use_cgroup else "task/none"
+        jobacct = "jobacct_gather/cgroup" if use_cgroup else "jobacct_gather/none"
+        (etc / "slurm.conf").write_text(
+            f"ProctrackType={proctrack}\n"
+            f"TaskPlugin={task_plugin}\n"
+            f"JobAcctGatherType={jobacct}\n"
+        )
+        (etc / "cgroup.conf").write_text(
+            f"CgroupPlugin={cgroup_plugin}\n"
+            "CgroupMountpoint=cgroup\n"
+        )
+        helpers = self.section(
+            'export SLURM_CONF="${SLURM_CONF_PATH}"',
+            "node_has_bad_state() {",
+        )
+        launch = self.section(
+            "start_slurmd() {",
+            "wait_for_healthy_node() {",
+        ).replace("/opt/neurodesktop/slurm-env/slurmd", "bin/slurmd")
+        setup = (
+            "NODE_HOSTNAME=testnode\n"
+            "NODE_HOSTNAME_FULL=testnode\n"
+            "SLURM_CONF_PATH=etc/slurm/slurm.conf\n"
+            "SLURM_CGROUP_CONF_PATH=etc/slurm/cgroup.conf\n"
+            f"USE_CGROUP_MODE={use_cgroup}\n"
+            "CGROUP_DISABLE_REASON=''\n"
+            "AFFINITY_TASK_PLUGIN=task/none\n"
+            "CGROUP_MOUNTPOINT=cgroup\n"
+            "SLURMD_FALLBACK_ATTEMPTED=0\n"
+            "SLURMD_FALLBACK_REASON=''\n"
+            "SLURMD_LEGACY_CGROUP_COMPAT_ATTEMPTED=0\n"
+            "SLURMD_LEGACY_CGROUP_COMPAT_REASON=''\n"
+            "LEGACY_CGROUP_COMPAT_PLUGIN=cgroup/v1\n"
+            "LEGACY_CGROUP_COMPAT_MOUNTPOINT=tmp-cgroup\n"
+        )
+        return self.finish(
+            f"{setup}{helpers}\n{launch}\nstart_slurmd\n",
+            SLURMD_OUTCOMES=json.dumps(outcomes),
+        )
+
+    def slurmd_attempts(self):
+        return [json.loads(line) for line in self.lines("slurmd-attempts")]
 
     def finish(self, script, **env):
         # The status file outlives the shell, which keeps running so that its
@@ -562,6 +642,137 @@ def test_controller_still_refuses_to_start_on_a_foreign_registration(container):
     assert status != 0
     assert "CLUSTER ID MISMATCH" in output
     assert saved_state(container, "job_state") == {"job_state": "saved job_state"}
+
+
+def test_current_cgroup_failure_rewrites_slurm_conf_and_retries_slurmd(container):
+    log_path = container.root / "var/log/slurm/slurmd.log"
+    older_log = "[2026-01-01] slurmd version 25.11.2 started\n"
+    log_path.write_text(older_log)
+    status, output = container.start_slurmd(
+        [
+            {"exit": 1, "log": "[2026-01-02] error: failed to create cgroup\n"},
+            {"exit": 0, "log": "[2026-01-02] slurmd started in non-cgroup mode\n"},
+        ],
+        use_cgroup=1,
+    )
+    assert status == 0, output
+    assert "SLURM fallback activated" in output
+    assert container.slurmd_attempts() == [
+        {"attempt": 1, "proctrack": "proctrack/cgroup", "plugin": "autodetect"},
+        {"attempt": 2, "proctrack": "proctrack/linuxproc", "plugin": "cgroup/v1"},
+    ]
+    slurm_conf = (container.root / "etc/slurm/slurm.conf").read_text()
+    assert "ProctrackType=proctrack/linuxproc\n" in slurm_conf
+    assert "TaskPlugin=task/none\n" in slurm_conf
+    assert "JobAcctGatherType=jobacct_gather/none\n" in slurm_conf
+    log_text = log_path.read_text()
+    assert log_text.startswith(older_log)
+    assert "slurmd started in non-cgroup mode" in log_text
+
+
+@pytest.mark.parametrize(
+    "stale_log",
+    [
+        "[2026-01-01] error: Could not create scope directory /sys/fs/cgroup/system.slice/node_slurmstepd.scope\n",
+        "[2026-01-01] error: failed to create cgroup",
+    ],
+    ids=["with-newline", "without-trailing-newline"],
+)
+def test_stale_cgroup_error_in_slurmd_log_does_not_disable_cgroup_mode(container, stale_log):
+    log_path = container.root / "var/log/slurm/slurmd.log"
+    log_path.write_text(stale_log)
+    status, output = container.start_slurmd(
+        [
+            {"exit": 1, "log": "[2026-01-02] fatal: Unable to bind listen port (6818)\n"},
+            {"exit": 0, "log": "[2026-01-02] slurmd started after wrong fallback\n"},
+        ],
+        use_cgroup=1,
+    )
+    assert status != 0, output
+    assert "SLURM fallback activated" not in output
+    assert container.slurmd_attempts() == [
+        {"attempt": 1, "proctrack": "proctrack/cgroup", "plugin": "autodetect"}
+    ]
+    assert "ProctrackType=proctrack/cgroup" in (container.root / "etc/slurm/slurm.conf").read_text()
+    assert stale_log in log_path.read_text()
+
+
+def test_stale_disabled_plugin_error_in_slurmd_log_does_not_trigger_legacy_compat(container):
+    log_path = container.root / "var/log/slurm/slurmd.log"
+    stale_log = "[2026-01-01] error: cannot find cgroup plugin for disabled\n"
+    log_path.write_text(stale_log)
+    status, output = container.start_slurmd(
+        [
+            {"exit": 1, "log": "[2026-01-02] fatal: munge credential decode failed\n"},
+            {"exit": 0, "log": "[2026-01-02] slurmd started after wrong fallback\n"},
+        ],
+        use_cgroup=0,
+        cgroup_plugin="disabled",
+    )
+    assert status != 0, output
+    assert "Legacy cgroup compatibility fallback activated" not in output
+    assert container.slurmd_attempts() == [
+        {"attempt": 1, "proctrack": "proctrack/linuxproc", "plugin": "disabled"}
+    ]
+    assert "CgroupPlugin=disabled" in (container.root / "etc/slurm/cgroup.conf").read_text()
+    assert stale_log in log_path.read_text()
+
+
+def test_current_disabled_plugin_error_triggers_legacy_compat_after_old_log(container):
+    log_path = container.root / "var/log/slurm/slurmd.log"
+    older_log = "[2026-01-01] slurmd version 25.11.2 started\n"
+    log_path.write_text(older_log)
+    status, output = container.start_slurmd(
+        [
+            {"exit": 1, "log": "[2026-01-02] error: cannot find cgroup plugin for disabled\n"},
+            {"exit": 0, "log": "[2026-01-02] slurmd started in legacy compat mode\n"},
+        ],
+        use_cgroup=0,
+        cgroup_plugin="disabled",
+    )
+    assert status == 0, output
+    assert "Legacy cgroup compatibility fallback activated" in output
+    assert container.slurmd_attempts() == [
+        {"attempt": 1, "proctrack": "proctrack/linuxproc", "plugin": "disabled"},
+        {"attempt": 2, "proctrack": "proctrack/linuxproc", "plugin": "cgroup/v1"},
+    ]
+    assert "CgroupPlugin=cgroup/v1" in (container.root / "etc/slurm/cgroup.conf").read_text()
+    assert log_path.read_text().startswith(older_log)
+
+
+def test_second_slurmd_attempt_checks_only_its_own_log_output(container):
+    log_path = container.root / "var/log/slurm/slurmd.log"
+    older_log = "[2026-01-01] slurmd version 25.11.2 started\n"
+    log_path.write_text(older_log)
+    status, output = container.start_slurmd(
+        [
+            {"exit": 1, "log": "[2026-01-02] error: failed to create cgroup\n"
+                               "[2026-01-02] error: cannot find cgroup plugin for disabled\n"},
+            {"exit": 1, "log": "[2026-01-02] fatal: Address already in use\n"},
+            {"exit": 0, "log": "[2026-01-02] wrong third attempt\n"},
+        ],
+        use_cgroup=1,
+    )
+    assert status != 0, output
+    assert "Legacy cgroup compatibility fallback activated" not in output
+    assert container.slurmd_attempts() == [
+        {"attempt": 1, "proctrack": "proctrack/cgroup", "plugin": "autodetect"},
+        {"attempt": 2, "proctrack": "proctrack/linuxproc", "plugin": "cgroup/v1"},
+    ]
+    assert log_path.read_text().startswith(older_log)
+
+    status, output = container.start_slurmd(
+        [
+            {"exit": 1, "log": "[2026-01-03] error: failed to create cgroup\n"},
+            {"exit": 1, "log": "[2026-01-03] error: cannot find cgroup plugin for disabled\n"},
+            {"exit": 0, "log": "[2026-01-03] slurmd started on third attempt\n"},
+        ],
+        use_cgroup=1,
+    )
+    assert status == 0, output
+    assert "Legacy cgroup compatibility fallback activated" in output
+    assert len(container.slurmd_attempts()) == 3
+    assert log_path.read_text().startswith(older_log)
 
 
 def test_munge_key_is_created_per_container_with_private_permissions(tmp_path):
