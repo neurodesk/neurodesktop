@@ -177,8 +177,15 @@ When cgroup mode is enabled (`NEURODESKTOP_SLURM_USE_CGROUP=1`) and compatible c
 the script writes `cgroup.conf` with `CgroupPlugin=autodetect`, mountpoint `/sys/fs/cgroup`,
 and `IgnoreSystemd=yes`, then prepares `/sys/fs/cgroup/system.slice/<hostname>_slurmstepd.scope`
 before starting `slurmd`.
-If the `slurmd` command still returns a failure and its log shows cgroup scope/mount errors, startup
-automatically falls back to non-cgroup mode and retries once.
+Because `slurmd` daemonizes and returns 0 before finishing initialization, startup waits about
+10 seconds until `slurmd` answers `scontrol show slurmd` or exits (ignoring unreaped zombies).
+If `slurmd` returns a failure or exits during that window and the log bytes from that attempt show
+cgroup mountpoint, controller, scope, or plugin initialization errors, startup automatically switches
+to non-cgroup mode, reconfigures `slurmctld` if running, and retries once.
+Non-cgroup failures after `slurmd` daemonizes leave cgroup mode configured and continue to the normal
+node health check and forced restart. Re-running `setup_and_start_slurm.sh` in cgroup mode stops an
+already running `slurmd` (failing with an error if it cannot be stopped) and restarts it through the
+same check instead of sending `SIGHUP`.
 Startup logs include:
 - `SLURM fallback activated: ...`
 - `slurmd started successfully using non-cgroup fallback (...)`

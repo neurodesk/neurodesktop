@@ -219,8 +219,10 @@ for name in {STATE_FILES!r}:
 '''
 
 # Appends each attempt's scripted output to -L just like real slurmd does.
+# When an outcome sets "daemon": true, mimics real slurmd returning 0 after
+# forking while the child initializes, logs, writes SlurmdPidFile, or exits.
 SLURMD = '''
-import json, os, pathlib, sys
+import json, os, pathlib, signal, sys, time
 args = sys.argv[1:]
 conf_path = args[args.index("-f") + 1]
 log_path = args[args.index("-L") + 1]
@@ -229,6 +231,10 @@ slurm_conf = pathlib.Path(conf_path).read_text() if os.path.exists(conf_path) el
 cgroup_conf = (conf_dir / "cgroup.conf").read_text() if (conf_dir / "cgroup.conf").exists() else ""
 proctrack = next(
     (line.split("=", 1)[1] for line in slurm_conf.splitlines() if line.startswith("ProctrackType=")),
+    "",
+)
+pid_file = next(
+    (line.split("=", 1)[1] for line in slurm_conf.splitlines() if line.startswith("SlurmdPidFile=")),
     "",
 )
 plugin = next(
@@ -242,10 +248,188 @@ with open("slurmd-attempts", "a") as stream:
     stream.write(json.dumps({"attempt": index + 1, "proctrack": proctrack, "plugin": plugin}) + "\\n")
 outcomes = json.loads(os.environ["SLURMD_OUTCOMES"])
 outcome = outcomes[index] if index < len(outcomes) else {"exit": 0, "log": ""}
+
+if outcome.get("daemon"):
+    delay = outcome.get("delay", 0.05)
+    listen = outcome.get("listen", False)
+    write_pid = outcome.get("write_pid", listen)
+    stay_alive = outcome.get("stay_alive", listen)
+    zombie = outcome.get("zombie", False)
+    wait_for_probe = outcome.get("wait_for_probe", False)
+    term_mode = outcome.get("term_mode")
+
+    class SlowTerm(BaseException):
+        pass
+
+    def detach_stdio():
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+        if devnull > 2:
+            os.close(devnull)
+
+    def clear_listening():
+        marker = pathlib.Path("slurmd-listening")
+        try:
+            if marker.read_text().strip() == str(os.getpid()):
+                marker.unlink()
+        except OSError:
+            pass
+
+    def run_daemon():
+        detach_stdio()
+        if delay:
+            time.sleep(delay)
+        if write_pid and pid_file:
+            pathlib.Path(pid_file).write_text(f"{os.getpid()}\\n")
+        if wait_for_probe:
+            needed = int(wait_for_probe)
+            deadline = time.monotonic() + 5
+            calls = pathlib.Path("slurmd-show-calls")
+            while time.monotonic() < deadline:
+                if calls.exists() and len(calls.read_text().splitlines()) >= needed:
+                    break
+                time.sleep(0.01)
+        if outcome.get("log"):
+            with open(log_path, "a") as stream:
+                stream.write(outcome["log"])
+        if listen:
+            pathlib.Path("slurmd-listening").write_text(f"{os.getpid()}\\n")
+        if stay_alive:
+            try:
+                time.sleep(60)
+            except SlowTerm:
+                time.sleep(0.05)
+        if listen:
+            clear_listening()
+        os._exit(outcome.get("exit", 0))
+
+    if term_mode == "ignore":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    elif term_mode == "slow":
+        def on_term(*_):
+            raise SlowTerm()
+        signal.signal(signal.SIGTERM, on_term)
+    else:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if zombie:
+        read_fd, write_fd = os.pipe()
+        holder = os.fork()
+        if holder == 0:
+            os.close(read_fd)
+            detach_stdio()
+            child = os.fork()
+            if child == 0:
+                os.close(write_fd)
+                run_daemon()
+            os.write(write_fd, f"{child}\\n".encode())
+            os.close(write_fd)
+            time.sleep(60)
+            os._exit(0)
+        os.close(write_fd)
+        child_pid = os.read(read_fd, 64).decode().strip()
+        os.close(read_fd)
+        with open("slurmd-pids", "a") as stream:
+            stream.write(f"{child_pid}\\n")
+        os._exit(0)
+
+    child = os.fork()
+    if child == 0:
+        run_daemon()
+    with open("slurmd-pids", "a") as stream:
+        stream.write(f"{child}\\n")
+    os._exit(0)
+
 if outcome.get("log"):
     with open(log_path, "a") as stream:
         stream.write(outcome["log"])
 sys.exit(outcome.get("exit", 0))
+'''
+
+# Stand-in pgrep that matches recorded PIDs whose /proc/<pid> still exists,
+# including unreaped zombies (matching real pgrep -x behavior).
+PGREP_SLURM = '''
+import os, pathlib, sys
+name = sys.argv[-1]
+pid_file = pathlib.Path(f"{name}-pids")
+found = []
+if pid_file.exists():
+    for line in pid_file.read_text().splitlines():
+        pid = line.strip()
+        if pid.isdigit() and os.path.exists(f"/proc/{pid}"):
+            found.append(pid)
+if found:
+    print("\\n".join(found))
+    sys.exit(0)
+sys.exit(1)
+'''
+
+PKILL_SLURM = '''
+import os, pathlib, signal, sys
+args = sys.argv[1:]
+if "-HUP" in args:
+    sig = signal.SIGHUP
+elif "-KILL" in args:
+    sig = signal.SIGKILL
+else:
+    sig = signal.SIGTERM
+name = args[-1]
+with open("pkill-calls", "a") as stream:
+    stream.write(" ".join(args) + "\\n")
+if os.environ.get("PKILL_DENIED") == "1":
+    sys.exit(1)
+pid_file = pathlib.Path(f"{name}-pids")
+signalled = False
+if pid_file.exists():
+    for line in pid_file.read_text().splitlines():
+        pid = line.strip()
+        if pid.isdigit():
+            try:
+                os.kill(int(pid), sig)
+                signalled = True
+            except ProcessLookupError:
+                pass
+sys.exit(0 if signalled else 1)
+'''
+
+# Models a slurmctld that keeps reporting the node IDLE even if slurmd exits
+# (as real slurmctld does until SlurmdTimeout=300 expires), and answers
+# `show slurmd` only while a stand-in slurmd is actively listening.
+SCONTROL_SLURM = '''
+import os, pathlib, sys
+args = sys.argv[1:]
+if args[:1] == ["ping"]:
+    print("Slurmctld(primary) at testnode is UP")
+elif args[:2] == ["show", "node"]:
+    state = os.environ.get("NODE_STATE", "IDLE")
+    if state != "IDLE" and pathlib.Path("slurmd-attempts").exists():
+        state = "IDLE"
+    print(f"NodeName=testnode State={state}")
+elif args[:2] == ["show", "slurmd"]:
+    with open("slurmd-show-calls", "a") as stream:
+        stream.write("show\\n")
+    try:
+        pid = pathlib.Path("slurmd-listening").read_text().strip()
+        if pid.isdigit():
+            state = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[-1][:1]
+            if state not in ("", "Z", "X"):
+                print("Active Features = (null)")
+                sys.exit(0)
+    except OSError:
+        pass
+    sys.exit(1)
+elif args[:1] == ["reconfigure"]:
+    conf = pathlib.Path("etc/slurm/slurm.conf").read_text()
+    proctrack = next(
+        (line.split("=", 1)[1] for line in conf.splitlines() if line.startswith("ProctrackType=")),
+        "",
+    )
+    with open("slurmctld-reconfigures", "a") as stream:
+        stream.write(proctrack + "\\n")
+sys.exit(0)
 '''
 
 
@@ -282,8 +466,8 @@ class Container:
         self.home = root / "home"
         self.system_cnf = root / "etc/mysql/my.cnf"
         for directory in (
-            "bin", "etc/munge", "etc/mysql", "etc/slurm", "home", "run/mysqld", "var/lib",
-            "var/log/slurm", "var/spool/slurmctld",
+            "bin", "etc/munge", "etc/mysql", "etc/slurm", "home", "run/mysqld", "run/slurm",
+            "var/lib", "var/log/slurm", "var/spool/slurmctld",
         ):
             (root / directory).mkdir(parents=True)
         self.system_cnf.write_text("[mysqld]\nexpire_logs_days=10\n")
@@ -361,13 +545,11 @@ class Container:
     def start_slurmctld(self, use_slurmdbd=1, **env):
         functions = self.section("node_has_bad_state() {", "start_slurmd() {")
         launch = self.section("if pgrep -x slurmctld >/dev/null 2>&1; then\n    scontrol",
-                              "if pgrep -x slurmd ")
+                              "if slurmd_is_running; then")
         return self.finish(f"SLURM_CONF_PATH=slurm.conf\n{functions}\n{launch}",
                            USE_SLURMDBD=str(use_slurmdbd), **env)
 
-    def start_slurmd(self, outcomes, *, use_cgroup=1, cgroup_plugin="autodetect"):
-        for name in ("slurmd-count", "slurmd-attempts"):
-            (self.root / name).unlink(missing_ok=True)
+    def _slurmd_setup_preamble(self, *, use_cgroup, cgroup_plugin):
         etc = self.root / "etc/slurm"
         proctrack = "proctrack/cgroup" if use_cgroup else "proctrack/linuxproc"
         task_plugin = "task/cgroup" if use_cgroup else "task/none"
@@ -376,24 +558,19 @@ class Container:
             f"ProctrackType={proctrack}\n"
             f"TaskPlugin={task_plugin}\n"
             f"JobAcctGatherType={jobacct}\n"
+            "SlurmdPidFile=run/slurm/slurmd.pid\n"
         )
         (etc / "cgroup.conf").write_text(
             f"CgroupPlugin={cgroup_plugin}\n"
             "CgroupMountpoint=cgroup\n"
         )
-        helpers = self.section(
-            'export SLURM_CONF="${SLURM_CONF_PATH}"',
-            "node_has_bad_state() {",
-        )
-        launch = self.section(
-            "start_slurmd() {",
-            "wait_for_healthy_node() {",
-        ).replace("/opt/neurodesktop/slurm-env/slurmd", "bin/slurmd")
-        setup = (
+        return (
             "NODE_HOSTNAME=testnode\n"
             "NODE_HOSTNAME_FULL=testnode\n"
             "SLURM_CONF_PATH=etc/slurm/slurm.conf\n"
             "SLURM_CGROUP_CONF_PATH=etc/slurm/cgroup.conf\n"
+            "SLURMCTLD_PID_FILE=run/slurm/slurmctld.pid\n"
+            "SLURMD_PID_FILE=run/slurm/slurmd.pid\n"
             f"USE_CGROUP_MODE={use_cgroup}\n"
             "CGROUP_DISABLE_REASON=''\n"
             "AFFINITY_TASK_PLUGIN=task/none\n"
@@ -405,9 +582,56 @@ class Container:
             "LEGACY_CGROUP_COMPAT_PLUGIN=cgroup/v1\n"
             "LEGACY_CGROUP_COMPAT_MOUNTPOINT=tmp-cgroup\n"
         )
+
+    def start_slurmd(
+        self, outcomes, *, use_cgroup=1, cgroup_plugin="autodetect", before="", after="",
+    ):
+        for name in (
+            "slurmd-count", "slurmd-attempts", "slurmd-pids", "slurmd-listening",
+            "slurmd-show-calls", "sleep-calls",
+        ):
+            (self.root / name).unlink(missing_ok=True)
+        self.command("pgrep", f"#!{sys.executable}\n{PGREP_SLURM}")
+        self.command("scontrol", f"#!{sys.executable}\n{SCONTROL_SLURM}")
+        setup = self._slurmd_setup_preamble(
+            use_cgroup=use_cgroup, cgroup_plugin=cgroup_plugin,
+        )
+        helpers = self.section(
+            'export SLURM_CONF="${SLURM_CONF_PATH}"',
+            "node_has_bad_state() {",
+        )
+        launch = self.section(
+            "start_slurmd() {",
+            "wait_for_healthy_node() {",
+        ).replace("/opt/neurodesktop/slurm-env/slurmd", "bin/slurmd")
         return self.finish(
-            f"{setup}{helpers}\n{launch}\nstart_slurmd\n",
+            f"{setup}{helpers}\n{launch}\n{before}\nstart_slurmd\n{after}\n",
             SLURMD_OUTCOMES=json.dumps(outcomes),
+        )
+
+    def run_slurm_daemon_startup(
+        self, outcomes, *, use_cgroup=1, cgroup_plugin="autodetect", before="", after="", **env,
+    ):
+        for name in (
+            "slurmd-count", "slurmd-attempts", "slurmd-pids", "slurmd-listening",
+            "slurmd-show-calls", "slurmctld-pids", "pkill-calls", "slurmctld-reconfigures",
+            "sleep-calls",
+        ):
+            (self.root / name).unlink(missing_ok=True)
+        self.command("pgrep", f"#!{sys.executable}\n{PGREP_SLURM}")
+        self.command("pkill", f"#!{sys.executable}\n{PKILL_SLURM}")
+        self.command("scontrol", f"#!{sys.executable}\n{SCONTROL_SLURM}")
+        setup = self._slurmd_setup_preamble(
+            use_cgroup=use_cgroup, cgroup_plugin=cgroup_plugin,
+        )
+        body = self.section(
+            'export SLURM_CONF="${SLURM_CONF_PATH}"',
+            "# Set up accounting associations",
+        ).replace("/opt/neurodesktop/slurm-env/slurmd", "bin/slurmd")
+        return self.finish(
+            f"{setup}{before}\n{body}\n{after}\n",
+            SLURMD_OUTCOMES=json.dumps(outcomes),
+            **env,
         )
 
     def slurmd_attempts(self):
@@ -779,6 +1003,313 @@ def test_second_slurmd_attempt_checks_only_its_own_log_output(container):
     assert "Legacy cgroup compatibility fallback activated" in output
     assert len(container.slurmd_attempts()) == 3
     assert log_path.read_text().startswith(older_log)
+
+
+CGROUP_FAILURE_LOG_A = (
+    "[2026-12-26] error: The cgroup mountpoint /tmp/fake-cg is not mounted\n"
+    "[2026-12-26] fatal: /tmp/fake-cg is not a valid cgroup2 mountpoint\n"
+)
+CGROUP_FAILURE_LOG_B = (
+    "[2026-12-26] error: Cannot enable cpuset in /sys/fs/cgroup/cgroup.subtree_control: Device or resource busy\n"
+    "[2026-12-26] error: Controller cpuset is not enabled!\n"
+    "[2026-12-26] error: ConstrainSwapSpace is enabled but there is no support for swap in the memory cgroup controller.\n"
+    "[2026-12-26] error: Couldn't load specified plugin name for task/cgroup: Plugin init() callback failed\n"
+    "[2026-12-26] error: cannot create task context for task/cgroup\n"
+    "[2026-12-26] error: slurmd initialization failed\n"
+)
+CGROUP_FAILURE_LOG_C = (
+    "[2026-12-26] error: Unable to move process 323 from /sys/fs/cgroup to /sys/fs/cgroup/system cgroup.\n"
+    "[2026-12-26] error: cannot setup the scope for cgroup\n"
+    "[2026-12-26] error: Unable to initialize cgroup plugin\n"
+    "[2026-12-26] error: slurmd initialization failed\n"
+)
+CGROUP_FAILURE_LOG_D = (
+    "[2026-12-26] fatal: cgroup_g_initialize: Trying to initialize cgroups but "
+    "CgroupPlugin=disabled is set in cgroup.conf. Please, unset any configuration "
+    "that is using cgroups.\n"
+)
+
+
+@pytest.mark.parametrize(
+    "failure_log, zombie",
+    [
+        pytest.param(CGROUP_FAILURE_LOG_A, False, id="unmounted-mountpoint"),
+        pytest.param(CGROUP_FAILURE_LOG_B, False, id="controllers-not-enabled"),
+        pytest.param(CGROUP_FAILURE_LOG_C, False, id="cannot-setup-scope"),
+        pytest.param(CGROUP_FAILURE_LOG_C, True, id="unreaped-zombie"),
+        pytest.param(CGROUP_FAILURE_LOG_D, False, id="plugin-disabled"),
+    ],
+)
+def test_daemon_slurmd_cgroup_failure_after_zero_return_falls_back(
+    container, failure_log, zombie,
+):
+    log_path = container.root / "var/log/slurm/slurmd.log"
+    older_log = "[2026-01-01] slurmd version 25.11.2 started\n"
+    log_path.write_text(older_log)
+    status, output = container.start_slurmd(
+        [
+            {"daemon": True, "delay": 0.05, "exit": 1, "zombie": zombie, "log": failure_log},
+            {"daemon": True, "delay": 0.01, "listen": True, "log": "[2026-12-26] slurmd non-cgroup started\n"},
+        ],
+        use_cgroup=1,
+    )
+    assert status == 0, output
+    assert "SLURM fallback activated" in output
+    assert container.slurmd_attempts() == [
+        {"attempt": 1, "proctrack": "proctrack/cgroup", "plugin": "autodetect"},
+        {"attempt": 2, "proctrack": "proctrack/linuxproc", "plugin": "cgroup/v1"},
+    ]
+    slurm_conf = (container.root / "etc/slurm/slurm.conf").read_text()
+    assert "ProctrackType=proctrack/linuxproc\n" in slurm_conf
+    assert "TaskPlugin=task/none\n" in slurm_conf
+    assert "JobAcctGatherType=jobacct_gather/none\n" in slurm_conf
+    assert log_path.read_text().startswith(older_log)
+
+
+def test_daemon_slurmd_working_cgroup_mode_stays_enabled(container):
+    status, output = container.start_slurmd(
+        [{"daemon": True, "delay": 0.06, "listen": True}],
+        use_cgroup=1,
+    )
+    assert status == 0, output
+    assert "SLURM fallback activated" not in output
+    assert container.slurmd_attempts() == [
+        {"attempt": 1, "proctrack": "proctrack/cgroup", "plugin": "autodetect"},
+    ]
+    assert "ProctrackType=proctrack/cgroup\n" in (container.root / "etc/slurm/slurm.conf").read_text()
+    assert (container.root / "slurmd-listening").read_text().strip().isdigit()
+
+
+@pytest.mark.parametrize(
+    "first_outcome",
+    [
+        pytest.param(
+            {
+                "daemon": True, "delay": 0.04, "exit": 1,
+                "log": (
+                    "[2026-12-26] fatal: munge credential decode failed\n"
+                    "[2026-12-26] error: slurmd initialization failed\n"
+                ),
+            },
+            id="munge-before-listen",
+        ),
+        pytest.param(
+            {
+                "daemon": True, "delay": 0, "write_pid": True, "wait_for_probe": True,
+                "exit": 1, "log": "[2026-12-26] fatal: Unable to bind listen port (6818)\n",
+            },
+            id="port-in-use-after-pid",
+        ),
+    ],
+)
+def test_daemon_slurmd_non_cgroup_failure_retries_in_cgroup_mode(container, first_outcome):
+    log_path = container.root / "var/log/slurm/slurmd.log"
+    log_path.write_text(CGROUP_FAILURE_LOG_A)
+    status, output = container.run_slurm_daemon_startup(
+        [
+            first_outcome,
+            {"daemon": True, "delay": 0.02, "listen": True},
+        ],
+        use_cgroup=1,
+        before=(
+            "sleep 60 &\n"
+            "echo $! > slurmctld-pids\n"
+            'sleep() { [ "${1:-}" = "1" ] && command sleep 0.01 || command sleep "$@"; }\n'
+        ),
+        after="unset -f sleep",
+    )
+    assert status == 0, output
+    assert "SLURM fallback activated" not in output
+    assert "Forcing slurmd restart" in output
+    assert container.slurmd_attempts() == [
+        {"attempt": 1, "proctrack": "proctrack/cgroup", "plugin": "autodetect"},
+        {"attempt": 2, "proctrack": "proctrack/cgroup", "plugin": "autodetect"},
+    ]
+    assert "ProctrackType=proctrack/cgroup\n" in (container.root / "etc/slurm/slurm.conf").read_text()
+    assert log_path.read_text().startswith(CGROUP_FAILURE_LOG_A)
+
+
+def test_daemon_slurmd_timeout_then_port_error_retries_in_cgroup_mode(container):
+    status, output = container.run_slurm_daemon_startup(
+        [
+            {
+                "daemon": True, "delay": 0, "write_pid": True, "wait_for_probe": 4,
+                "exit": 1, "log": "[2026-12-26] fatal: Unable to bind listen port (6818)\n",
+            },
+            {"daemon": True, "delay": 0.02, "listen": True},
+        ],
+        use_cgroup=1,
+        before=(
+            "sleep 60 &\n"
+            "echo $! > slurmctld-pids\n"
+            'sleep() {\n'
+            '    if [ "${1:-}" = "0.05" ]; then\n'
+            '        command sleep 0.01\n'
+            '        SECONDS=$((SECONDS + 4))\n'
+            '    elif [ "${1:-}" = "1" ]; then\n'
+            '        command sleep 0.01\n'
+            '    else\n'
+            '        command sleep "$@"\n'
+            '    fi\n'
+            '}\n'
+        ),
+        after="unset -f sleep",
+    )
+    assert status == 0, output
+    assert "SLURM fallback activated" not in output
+    assert "Forcing slurmd restart" in output
+    assert container.slurmd_attempts() == [
+        {"attempt": 1, "proctrack": "proctrack/cgroup", "plugin": "autodetect"},
+        {"attempt": 2, "proctrack": "proctrack/cgroup", "plugin": "autodetect"},
+    ]
+    assert "ProctrackType=proctrack/cgroup\n" in (container.root / "etc/slurm/slurm.conf").read_text()
+    assert "Unable to bind listen port" in (container.root / "var/log/slurm/slurmd.log").read_text()
+
+
+def test_unsignallable_slurmd_stops_cgroup_setup_but_continues_default_mode(container):
+    seed_unsignallable = (
+        "sleep 60 &\n"
+        "echo $! > slurmctld-pids\n"
+        "sleep 60 &\n"
+        "echo $! > slurmd-pids\n"
+        "echo $! > run/slurm/slurmd.pid\n"
+        'sleep() { [ "${1:-}" = "60" ] || echo "$*" >> sleep-calls; command sleep "$@"; }\n'
+    )
+    status, output = container.run_slurm_daemon_startup(
+        [{"exit": 0}],
+        use_cgroup=1,
+        before=seed_unsignallable,
+        after="unset -f sleep",
+        PKILL_DENIED="1",
+    )
+    assert status != 0, output
+    assert "[ERROR]" in output
+    assert container.slurmd_attempts() == []
+    assert (container.root / "run/slurm/slurmd.pid").read_text().strip().isdigit()
+    assert container.lines("sleep-calls") == []
+
+    status, output = container.run_slurm_daemon_startup(
+        [{"exit": 0}],
+        use_cgroup=0,
+        cgroup_plugin="cgroup/v1",
+        before=seed_unsignallable,
+        after="unset -f sleep",
+        PKILL_DENIED="1",
+        NODE_STATE="DOWN",
+    )
+    assert status == 0, output
+    assert container.slurmd_attempts() == [
+        {"attempt": 1, "proctrack": "proctrack/linuxproc", "plugin": "cgroup/v1"},
+    ]
+    assert not (container.root / "run/slurm/slurmd.pid").exists()
+    assert container.lines("sleep-calls") == []
+
+
+def test_default_non_cgroup_mode_does_not_wait_for_slurmd(container):
+    status, output = container.start_slurmd(
+        [{"daemon": True, "delay": 60, "listen": False, "stay_alive": True}],
+        use_cgroup=0,
+        before='sleep() { echo "$*" >> sleep-calls; command sleep "$@"; }',
+        after="unset -f sleep",
+    )
+    assert status == 0, output
+    assert container.lines("sleep-calls") == []
+    assert container.lines("slurmd-show-calls") == []
+
+
+def seed_prior_daemons(prior_state):
+    """Bash snippet starting a running slurmctld and an earlier stand-in slurmd."""
+    if prior_state == "zombie":
+        outcome = {"daemon": True, "delay": 0, "exit": 1, "zombie": True}
+        wait = (
+            'old_pid="$(cat slurmd-pids)"\n'
+            'echo "${old_pid}" > run/slurm/slurmd.pid\n'
+            'until grep -q ") Z " "/proc/${old_pid}/stat" 2>/dev/null; do command sleep 0.01; done\n'
+        )
+    else:
+        outcome = {"daemon": True, "delay": 0, "listen": True}
+        if prior_state in ("slow-term", "ignore-term"):
+            outcome["term_mode"] = prior_state.split("-", 1)[0]
+        wait = (
+            'until [ -s slurmd-listening ]; do command sleep 0.01; done\n'
+            'old_pid="$(cat slurmd-listening)"\n'
+        )
+    return (
+        "sleep 60 &\n"
+        "echo $! > slurmctld-pids\n"
+        f"SLURMD_OUTCOMES='{json.dumps([outcome])}' "
+        "bin/slurmd -N testnode -f etc/slurm/slurm.conf -L var/log/slurm/slurmd.log\n"
+        f"{wait}"
+        "rm -f slurmd-count slurmd-attempts\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "prior_state, expected_pkill",
+    [
+        pytest.param("running", ["-TERM -x slurmd"], id="exits-on-term"),
+        pytest.param("slow-term", ["-TERM -x slurmd"], id="slow-term"),
+        pytest.param("ignore-term", ["-TERM -x slurmd", "-KILL -x slurmd"], id="needs-kill"),
+        pytest.param("zombie", [], id="zombie"),
+    ],
+)
+def test_second_setup_run_after_fallback_survives_with_healthy_controller_state(
+    container, prior_state, expected_pkill,
+):
+    first_outcome = (
+        {"daemon": True, "delay": 0.05, "exit": 1, "zombie": True, "log": CGROUP_FAILURE_LOG_C}
+        if prior_state == "zombie"
+        else {"daemon": True, "delay": 0.05, "exit": 1, "log": CGROUP_FAILURE_LOG_B}
+    )
+    fast_stop_sleep = (
+        'sleep() {\n'
+        '    if [ "${1:-}" = "0.1" ]; then\n'
+        '        command sleep 0.01\n'
+        '        SECONDS=$((SECONDS + 1))\n'
+        '    else\n'
+        '        command sleep "$@"\n'
+        '    fi\n'
+        '}\n'
+    )
+    status, output = container.run_slurm_daemon_startup(
+        [
+            first_outcome,
+            {"daemon": True, "delay": 0, "listen": True},
+        ],
+        use_cgroup=1,
+        before=seed_prior_daemons(prior_state) + (fast_stop_sleep if prior_state == "ignore-term" else ""),
+        after=(
+            "unset -f sleep\n"
+            'if ! slurmd_is_running; then echo "slurmd not running after setup" >&2; exit 1; fi\n'
+            '_old_stat=""\n'
+            'if { IFS= read -r _old_stat < "/proc/${old_pid}/stat"; } 2>/dev/null; then\n'
+            '    case "${_old_stat##*) }" in\n'
+            '        Z\\ *|X\\ *) ;;\n'
+            '        *) echo "old slurmd still running" >&2; exit 1 ;;\n'
+            '    esac\n'
+            'fi\n'
+        ),
+    )
+    assert status == 0, output
+    assert "SLURM fallback activated" in output
+    assert container.slurmd_attempts() == [
+        {"attempt": 1, "proctrack": "proctrack/cgroup", "plugin": "autodetect"},
+        {"attempt": 2, "proctrack": "proctrack/linuxproc", "plugin": "cgroup/v1"},
+    ]
+    assert "ProctrackType=proctrack/linuxproc\n" in (container.root / "etc/slurm/slurm.conf").read_text()
+    assert container.lines("slurmctld-reconfigures") == ["proctrack/cgroup", "proctrack/linuxproc"]
+    assert container.lines("pkill-calls") == expected_pkill
+
+
+def test_second_setup_run_in_non_cgroup_mode_reloads_with_hup(container):
+    status, output = container.run_slurm_daemon_startup(
+        [],
+        use_cgroup=0,
+        before=seed_prior_daemons("running"),
+    )
+    assert status == 0, output
+    assert container.lines("pkill-calls") == ["-HUP -x slurmd"]
+    assert container.slurmd_attempts() == []
 
 
 def test_munge_key_is_created_per_container_with_private_permissions(tmp_path):

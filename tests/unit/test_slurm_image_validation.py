@@ -34,8 +34,15 @@ elif "[ -e /etc/munge/munge.key ]" in command:
 elif "check-munge-key" in args:
     stage = "munge-key-" + args[args.index("check-munge-key") + 1]
 elif args[-1] == "/opt/neurodesktop/setup_and_start_slurm.sh":
-    restarted = any(call[0] == "start" for call in calls)
-    stage = "restarted-setup" if restarted else "setup"
+    if "NEURODESKTOP_SLURM_USE_CGROUP=1" in args:
+        stage = "cgroup-fallback-setup"
+        if failure != "no-fallback-message":
+            output = "[WARN] SLURM fallback activated: auto fallback"
+    else:
+        restarted = any(call[0] == "start" for call in calls)
+        stage = "restarted-setup" if restarted else "setup"
+elif "proctrack/linuxproc" in command:
+    stage = "cgroup-fallback-config"
 elif "check-accounting" in args:
     stage = "accounting " + " ".join(args[args.index("check-accounting") + 1:])
 elif "sbatch" in command:
@@ -98,13 +105,19 @@ def test_slurm_image_validation_restarts_before_the_suites_and_cleans_up(validat
         "job", "held-job", "complete-state",
         "stop", "start", "restarted-setup", "munge-key-cmp", "accounting 1 2",
         "queue", "job",
-        "tests", "tests", "cleanup",
+        "tests", "tests",
+        "stop", "start", "cgroup-fallback-setup", "cgroup-fallback-config", "job",
+        "cleanup",
     ]
-    assert calls[-3:] == [
-        ["exec", "--user", "jovyan", name, "pytest", "/opt/tests/test_slurm.py", "-v"],
-        ["exec", name, "pytest", "/opt/tests/test_slurm_multiuser.py", "-v"],
-        ["rm", "-f", name],
-    ]
+    assert ["exec", "--user", "jovyan", name, "pytest", "/opt/tests/test_slurm.py", "-v"] in calls
+    assert ["exec", name, "pytest", "/opt/tests/test_slurm_multiuser.py", "-v"] in calls
+    assert [
+        "exec", "-e", "NEURODESKTOP_SLURM_USE_CGROUP=1",
+        "-e", "NEURODESKTOP_SLURM_CGROUP_MOUNTPOINT=/tmp/nd-fake-cgroup",
+        name, "/opt/neurodesktop/setup_and_start_slurm.sh",
+    ] in calls
+    assert "SLURM fallback activated" in result.stdout
+    assert calls[-1] == ["rm", "-f", name]
 
 
 @pytest.mark.parametrize("failure, status, last", [
@@ -121,6 +134,9 @@ def test_slurm_image_validation_restarts_before_the_suites_and_cleans_up(validat
     ("reused-id", 1, "job"),
     ("lost-queue", 1, "queue"),
     ("tests", 37, "tests"),
+    ("cgroup-fallback-setup", 37, "cgroup-fallback-setup"),
+    ("no-fallback-message", 1, "cgroup-fallback-setup"),
+    ("cgroup-fallback-config", 37, "cgroup-fallback-config"),
     ("cleanup", 1, "cleanup"),
 ])
 def test_slurm_image_validation_stops_at_the_first_failure(validate, failure, status, last):

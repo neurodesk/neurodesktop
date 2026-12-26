@@ -149,3 +149,27 @@ record_job
 
 docker exec --user jovyan "$slurm_container" pytest /opt/tests/test_slurm.py -v
 docker exec "$slurm_container" pytest /opt/tests/test_slurm_multiuser.py -v
+
+# Requesting cgroup mode on a writable non-cgroup directory must fall back to
+# non-cgroup mode after real slurmd daemonizes and exits, and still run jobs.
+docker stop "$slurm_container"
+docker start "$slurm_container"
+docker exec "$slurm_container" mkdir -p /tmp/nd-fake-cgroup
+fallback_status=0
+fallback_output=$(docker exec -e NEURODESKTOP_SLURM_USE_CGROUP=1 \
+    -e NEURODESKTOP_SLURM_CGROUP_MOUNTPOINT=/tmp/nd-fake-cgroup \
+    "$slurm_container" /opt/neurodesktop/setup_and_start_slurm.sh 2>&1) || fallback_status=$?
+printf '%s\n' "$fallback_output"
+if [ "$fallback_status" -ne 0 ]; then
+    exit "$fallback_status"
+fi
+if ! grep -Fq "SLURM fallback activated" <<< "$fallback_output"; then
+    echo "Slurm setup did not report a cgroup fallback." >&2
+    exit 1
+fi
+docker exec "$slurm_container" bash -c '
+    if ! scontrol show config | grep -Eq "^ProctrackType += proctrack/linuxproc$"; then
+        echo "Slurm did not fall back to proctrack/linuxproc after a cgroup startup failure." >&2
+        exit 1
+    fi'
+record_job

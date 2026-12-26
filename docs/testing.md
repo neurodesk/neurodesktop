@@ -1396,9 +1396,12 @@ smaller test nodes use their configured limits. Run it in a Docker container
 without `CAP_SYS_ADMIN` under the default seccomp policy to cover the denied
 PID-namespace path. Privileged image checks alone cannot exercise that denial.
 `bash scripts/verify_slurm_image.sh IMAGE` creates a disposable container with
-default Docker permissions and bootstraps local Slurm as root. It then restarts the
-container twice, runs the Slurm tests as the notebook user, and runs
-`test_slurm_multiuser.py` as root.
+default Docker permissions and bootstraps local Slurm as root. It restarts the
+container twice to check state recovery, runs the Slurm tests as the notebook
+user and `test_slurm_multiuser.py` as root, and then restarts once more with
+`NEURODESKTOP_SLURM_USE_CGROUP=1` against a writable non-cgroup directory to
+confirm that real `slurmd` falls back to `proctrack/linuxproc` after daemonizing
+and completes a recorded job.
 
 The first restart follows `docker kill` before the first `slurmctld` checkpoint, so
 the MariaDB socket is stale and the controller state is incomplete. The second
@@ -1417,7 +1420,9 @@ stand-ins, including atomic MUNGE key creation, interrupted key creation, existi
 key preservation, interrupted database creation, a database that cannot start, an
 interrupted queue save, data that must never be cleared, option-file isolation
 across `mariadb-install-db`/`mysql_install_db`, `mariadbd`, `mariadb-admin`, and
-`mysql`, and per-attempt `slurmd` log fallback checks.
+`mysql`, and `slurmd` cgroup fallback behavior for both direct exits and
+daemonizing starts (including unreaped zombies, non-cgroup port and startup
+failures, and repeated setup runs with slow-to-stop workers).
 
 The multi-user test creates
 two temporary users with distinct login profiles, checks all export modes and
