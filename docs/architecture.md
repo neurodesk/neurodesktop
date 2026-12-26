@@ -51,13 +51,21 @@ The startup sequence follows this order (per
    [`config/jupyter/10activate-conda-env.sh`](../config/jupyter/10activate-conda-env.sh)
    returns early for that root path so conda activation and
    `/opt/conda/etc/conda/activate.d` run in `user_entrypoint.sh` after
-   `start.sh` drops privileges to `NB_USER`, where `user_entrypoint.sh`
-   restores `PATH`, activates conda, and sources `environment_variables.sh`
-   before execing the command. Hooks in `start-notebook.d` and
-   `before-notebook.d` that run as root get the same system `PATH`, so an added
-   hook must name programs in `/opt/conda/bin` or `/usr/local/bin` by full path.
-   Two setups are not covered: with `NB_USER=root` the command and its conda
-   activation run as root, and overriding the container entry point skips
+   `start.sh` drops privileges to `NB_USER`. `user_entrypoint.sh` restores
+   `PATH` in the order set by `environment_variables.sh` and execs the command
+   with every other variable that root startup exported.
+
+   Hooks in `start-notebook.d` and `before-notebook.d` that run as root get the
+   same system `PATH`, and the variables they export, including directories they
+   add to `PATH`, reach the command. An added root hook must name programs in
+   `/usr/local/bin` by full path and must not run programs from `/opt/conda`,
+   which the notebook user can change. Run work that needs conda as `NB_USER`
+   instead.
+
+   Three setups are not covered. With `NB_USER=root` the command and its conda
+   activation run as root. With unrestricted sudo (`GRANT_SUDO=yes`) the
+   notebook user can run any program as root, and sudo searches
+   `/opt/conda/bin` first. Overriding the container entry point skips
    `entrypoint.sh`.
 2. [`config/jupyter/start_notebook.sh`](../config/jupyter/start_notebook.sh)
    sets ownership permissions for the home directory.

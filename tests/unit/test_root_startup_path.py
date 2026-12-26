@@ -683,6 +683,7 @@ def test_user_entrypoint_restores_path_activates_conda_sets_ps1_and_cleans_helpe
             "CVMFS_DISABLE": "true",
             "NEURODESKTOP_SLURM_MODE": "local",
             "OLLAMA_HOST": "http://127.0.0.1:11434",
+            "PS1": r"\u@neurodesktop-$NEURODESKTOP_VERSION:\w$ ",
             "NEURODESKTOP_USER_PATH": saved_path,
         },
         probe,
@@ -704,6 +705,54 @@ def test_user_entrypoint_restores_path_activates_conda_sets_ps1_and_cleans_helpe
     assert env["OLLAMA_HOST"] == "http://127.0.0.1:11434"
     assert "NEURODESKTOP_USER_PATH" not in env
     assert "_NEURODESKTOP_ENV_VARS_TO_UNSET" not in env
+
+
+@pytest.mark.parametrize(
+    ("hook_path", "expected"),
+    [
+        (f"/hook/bin:{SYSTEM_PATH}", "/hook/bin:{user_path}"),
+        (f"{SYSTEM_PATH}:/hook/bin", "{user_path}:/hook/bin"),
+        ("/hook/bin:/usr/bin:/bin", "/hook/bin:/usr/bin:/bin"),
+    ],
+    ids=["prepended", "appended", "replaced"],
+)
+def test_user_entrypoint_keeps_environment_changes_of_root_hooks(tmp_path, hook_path, expected):
+    home = tmp_path / "home"
+    home.mkdir()
+    conda_dir = _make_fake_conda(tmp_path)
+    hook_env = {
+        "MODULEPATH": "/hook/modules",
+        "CVMFS_DISABLE": "false",
+        "APPTAINER_BINDPATH": "/hook/data",
+        "PS1": "(base) hook & prompt\n> ",
+    }
+
+    def run(path, extra):
+        result = _run_user_entrypoint(
+            tmp_path,
+            {
+                "PATH": path,
+                "HOME": str(home),
+                "USER": "jovyan",
+                "NB_USER": "jovyan",
+                "CONDA_DIR": str(conda_dir),
+                "NEURODESKTOP_SLURM_MODE": "local",
+                "NEURODESKTOP_USER_PATH": f"{conda_dir}/bin:/usr/local/bin:{SYSTEM_PATH}",
+                **extra,
+            },
+            [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    without_hook = run(SYSTEM_PATH, {})
+    # Nothing that root startup left unset, or a hook removed, comes back.
+    assert not {"PS1", "MODULEPATH", "APPTAINER_BINDPATH", "SLURM_CONF"} & set(without_hook)
+
+    env = run(hook_path, hook_env)
+    assert env["PATH"] == expected.format(user_path=without_hook["PATH"])
+    assert {name: env[name] for name in hook_env} == hook_env
+    assert env["CONDA_DEFAULT_ENV"] == "base"
 
 
 @pytest.mark.parametrize("separator", [",", ", ", " ", "\t", "\n", " ,\n"])
