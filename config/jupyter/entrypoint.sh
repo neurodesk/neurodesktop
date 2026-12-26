@@ -3,11 +3,8 @@
 # Non-root starts delegate directly to docker-stacks' start.sh.
 set -e
 
-START_SH="/usr/local/bin/start.sh"
-USER_ENTRYPOINT="/opt/neurodesktop/user_entrypoint.sh"
-
 if [ "${EUID}" -ne 0 ]; then
-    exec "${START_SH}" "$@"
+    exec /usr/local/bin/start.sh "$@"
 fi
 
 # An inherited value makes start.sh run the command at once, still as root.
@@ -29,4 +26,4 @@ if [ -n "${JUPYTER_ENV_VARS_TO_UNSET:-}" ]; then
 fi
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
 
-exec "${START_SH}" "${USER_ENTRYPOINT}" "$@"
+exec /usr/local/bin/start.sh /opt/neurodesktop/user_entrypoint.sh "$@"

@@ -989,7 +989,7 @@ elif args[0] == "exec":
         if failure == "env-changed" and restarted:
             print("PATH=/usr/bin:/bin")
         else:
-            print("CONDA_DEFAULT_ENV=base\nPATH=/usr/local/sbin:/opt/conda/bin\nPS1=\\u@nd")
+            print("CONDA_DEFAULT_ENV=base\nPATH=/usr/local/sbin:/opt/conda/bin\nPS1=\\u@neurodesktop")
     elif "/usr/bin/cat" in args and "/opt/conda/nd-marker/log" in args:
         if not restarted:
             print("" if failure == "control-missing" else "uid=0 id")
