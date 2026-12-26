@@ -66,10 +66,11 @@ is used and no user-account associations exist.
 To fix this, the startup script brings up a minimal **MariaDB + slurmdbd** stack:
 
 1. **MariaDB** starts socket-only (`--skip-networking`) — no TCP port is exposed.
-   Data-directory initialization and `mariadbd` read only the system
-   configuration rooted at `/etc/mysql/my.cnf` (or run with `--no-defaults` if
-   that file is absent), and the setup client commands run with
-   `--no-defaults`, so root services do not read user option files.
+   Data-directory initialization passes `--basedir=/usr` so it uses the
+   installed MariaDB utilities, and both initialization and `mariadbd` read
+   only the system configuration rooted at `/etc/mysql/my.cnf` (or run with
+   `--no-defaults` if that file is absent). The setup client commands run
+   with `--no-defaults`, so root services do not read user option files.
 2. A `slurm_acct_db` database is created with a passwordless local `slurm` user.
 3. **slurmdbd** starts and connects to MariaDB via the Unix socket.
 4. After `slurmctld` and `slurmd` are running, `sacctmgr` creates:
