@@ -1350,3 +1350,58 @@ def test_freshness_reads_stay_within_request_timeout_and_deadline(mirrors, trans
     assert benchmark.view(lagging.base) is None
     assert selector.stale_bases(benchmark, views) == set()
     assert time.monotonic() - started < 1
+
+
+@pytest.mark.parametrize("config_var", ["HOME", "CURL_HOME", "XDG_CONFIG_HOME"])
+def test_probes_ignore_user_curl_config(tmp_path, mock_repo, config_var):
+    marker = "neurodesktop-curlrc-marker"
+    user_agents = []
+    lock = threading.Lock()
+
+    class _RecordingHandler(_QuietHandler):
+        def do_GET(self):
+            with lock:
+                user_agents.append(self.headers.get("User-Agent", ""))
+            super().do_GET()
+
+    home = tmp_path / "home"
+    home.mkdir()
+    config_dir = home if config_var == "HOME" else tmp_path / config_var.lower()
+    config_dir.mkdir(exist_ok=True)
+    # curl looks for XDG_CONFIG_HOME/curlrc, but for .curlrc in the other two.
+    config_name = "curlrc" if config_var == "XDG_CONFIG_HOME" else ".curlrc"
+    (config_dir / config_name).write_text(f'user-agent = "{marker}"\n', encoding="utf-8")
+
+    env = os.environ.copy()
+    env.pop("CURL_HOME", None)
+    env.pop("XDG_CONFIG_HOME", None)
+    env.update(
+        {
+            "HOME": str(home),
+            "NEURODESKTOP_CVMFS_TARGET_CONFIG": str(tmp_path / "repo.conf"),
+            "NEURODESKTOP_CVMFS_CACHE_FILE": str(tmp_path / "selection.env"),
+        }
+    )
+    if config_var != "HOME":
+        env[config_var] = str(config_dir)
+
+    server, base = _start_server(mock_repo, _RecordingHandler)
+    try:
+        env["NEURODESKTOP_CVMFS_HOST_POOL"] = base
+        proc = subprocess.run(
+            ["bash", _script_path()],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0, proc.stdout
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert user_agents
+    assert all(
+        ua.startswith("curl/") and marker not in ua for ua in user_agents
+    ), user_agents
