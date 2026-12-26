@@ -6,27 +6,29 @@
 That spawns ``conda info --json`` synchronously (~1.2-4.3 s warm, ~5-10 s cold)
 before Jupyter Server binds port 8888.
 
-This build-time patch makes two coordinated exact-anchor changes:
+This build-time patch makes three coordinated exact-anchor changes:
 
 1. In ``nb_conda_kernels/manager.py``, when ``kernelspec_path`` is ``None``
    (Jupyter Server's default dynamic mode), start a single daemon warm-up thread
    during ``__init__()`` so ``conda info --json`` overlaps with extension
-   loading. Concurrent first readers coordinate through a lock and join that
-   single warm-up thread once without spawning duplicate ``conda`` subprocesses
-   or returning an uninitialized ``None`` cache. The background worker relies on
-   ``subprocess.check_output()`` to reap its own child rather than calling
-   upstream's process-wide ``wait_for_child_processes_cleanup()``, which would
-   race with unrelated subprocesses started concurrently during boot. Eager
-   initialization is preserved whenever ``kernelspec_path`` is set.
+   loading. Guard the full ``_conda_info`` state machine (initial collection,
+   async refresh scheduling, and refresh collection) with a lock so concurrent
+   readers never spawn duplicate ``conda`` subprocesses or see an uninitialized
+   ``None`` cache. Rely on ``subprocess.check_output()`` to reap its own child
+   rather than calling upstream's process-wide ``wait_for_child_processes_cleanup()``
+   from a background thread. Eager initialization is preserved whenever
+   ``kernelspec_path`` is set.
 
 2. In ``jupyter_server/services/kernelspecs/handlers.py``, offload synchronous
    ``ksm.get_all_specs`` and ``ksm.get_kernel_spec`` calls to
-   ``asyncio.to_thread`` (while still awaiting coroutine functions directly), so
-   even an early ``/api/kernelspecs`` request arriving before warm-up finishes
-   cannot block Tornado's event loop.
+   ``asyncio.to_thread`` (while awaiting coroutine functions directly), so
+   early ``/api/kernelspecs`` requests cannot block Tornado's event loop.
+
+3. In ``jupyter_server/kernelspecs/handlers.py``, apply the same
+   ``asyncio.to_thread`` offloading in ``KernelSpecResourceHandler.get()``.
 
 Exact anchors make a future package update fail loudly instead of silently
-retaining or misapplying either workaround.
+retaining or misapplying any workaround.
 """
 
 from __future__ import annotations
@@ -109,6 +111,29 @@ CONDA_INFO_BEFORE = """\
             self.log.error("nb_conda_kernels | couldn't call conda:\\n%s", err)
           self._conda_info_cache = conda_info
           self._conda_info_cache_expiry = time.time() + CACHE_TIMEOUT
+
+        # subprocess just finished
+        elif t and not t.is_alive():
+          t.join()
+          conda_info = t.out
+          if conda_info is None:
+            self.log.error("nb_conda_kernels | couldn't call conda:\\n%s", t.err)
+          else:
+            self.log.debug("nb_conda_kernels | collected conda info (async call)")
+          self._conda_info_cache = conda_info
+          self._conda_info_cache_expiry = time.time() + CACHE_TIMEOUT
+          self._conda_info_cache_thread = None
+
+        # cache expired
+        elif not t and expiry < time.time():
+          self.log.debug("nb_conda_kernels | refreshing conda info (async call)")
+          t = CondaInfoThread()
+          t.start()
+          self._conda_info_cache_thread = t
+
+        # else, just return cache
+
+        return self._conda_info_cache
 """
 
 CONDA_INFO_AFTER = f"""\
@@ -154,29 +179,50 @@ CONDA_INFO_AFTER = f"""\
         get_conda_info_data = self._get_conda_info_data
 
         class CondaInfoThread(threading.Thread):
+          daemon = True
+
           def run(self):
             self.out, self.err = get_conda_info_data()
 
-        expiry = self._conda_info_cache_expiry
-        t = self._conda_info_cache_thread
+        with self._conda_info_cache_lock:
+          expiry = self._conda_info_cache_expiry
+          t = self._conda_info_cache_thread
 
-        # cache is empty
-        if expiry is None:
-          with self._conda_info_cache_lock:
-            if self._conda_info_cache_expiry is None:
-              warmup = self._conda_info_cache_thread
-              if warmup is not None:
-                self.log.debug("nb_conda_kernels | collecting initial conda info (background warmup)")
-                warmup.join()
-                conda_info, err = warmup.out, warmup.err
-                self._conda_info_cache_thread = None
-              else:
-                self.log.debug("nb_conda_kernels | refreshing conda info (blocking call)")
-                conda_info, err = get_conda_info_data()
-              if conda_info is None:
-                self.log.error("nb_conda_kernels | couldn't call conda:\\n%s", err)
-              self._conda_info_cache = conda_info
-              self._conda_info_cache_expiry = time.time() + CACHE_TIMEOUT
+          # cache is empty
+          if expiry is None:
+            if t is not None:
+              self.log.debug("nb_conda_kernels | collecting initial conda info (background warmup)")
+              t.join()
+              conda_info, err = t.out, t.err
+              self._conda_info_cache_thread = None
+            else:
+              self.log.debug("nb_conda_kernels | refreshing conda info (blocking call)")
+              conda_info, err = get_conda_info_data()
+            if conda_info is None:
+              self.log.error("nb_conda_kernels | couldn't call conda:\\n%s", err)
+            self._conda_info_cache = conda_info
+            self._conda_info_cache_expiry = time.time() + CACHE_TIMEOUT
+
+          # subprocess just finished
+          elif t and not t.is_alive():
+            t.join()
+            conda_info = t.out
+            if conda_info is None:
+              self.log.error("nb_conda_kernels | couldn't call conda:\\n%s", t.err)
+            else:
+              self.log.debug("nb_conda_kernels | collected conda info (async call)")
+            self._conda_info_cache = conda_info
+            self._conda_info_cache_expiry = time.time() + CACHE_TIMEOUT
+            self._conda_info_cache_thread = None
+
+          # cache expired
+          elif not t and expiry < time.time():
+            self.log.debug("nb_conda_kernels | refreshing conda info (async call)")
+            t = CondaInfoThread()
+            self._conda_info_cache_thread = t
+            t.start()
+
+          return self._conda_info_cache
 """
 
 HANDLERS_IMPORT_BEFORE = """\
@@ -220,6 +266,34 @@ HANDLERS_SINGLE_SPEC_AFTER = f"""\
         except KeyError as e:
 """
 
+RESOURCE_IMPORT_BEFORE = """\
+import mimetypes
+"""
+
+RESOURCE_IMPORT_AFTER = f"""\
+import asyncio  # {MARKER}
+import inspect
+import mimetypes
+"""
+
+RESOURCE_SPEC_BEFORE = """\
+        try:
+            kspec = await ensure_async(ksm.get_kernel_spec(kernel_name))
+            self.root = kspec.resource_dir
+"""
+
+RESOURCE_SPEC_AFTER = f"""\
+        try:
+            # {MARKER}
+            if inspect.iscoroutinefunction(ksm.get_kernel_spec):
+                kspec = await ksm.get_kernel_spec(kernel_name)
+            else:
+                kspec = await ensure_async(
+                    await asyncio.to_thread(ksm.get_kernel_spec, kernel_name)
+                )
+            self.root = kspec.resource_dir
+"""
+
 
 def installed_package_dir() -> Path:
     """Locate nb_conda_kernels without importing its manager."""
@@ -229,17 +303,21 @@ def installed_package_dir() -> Path:
     return Path(next(iter(spec.submodule_search_locations)))
 
 
-def installed_kernelspec_handlers_path() -> Path:
-    """Locate jupyter_server's kernelspecs handlers without importing the server."""
+def _installed_jupyter_server_dir() -> Path:
     spec = importlib.util.find_spec("jupyter_server")
     if spec is None or not spec.submodule_search_locations:
         raise ValueError("jupyter_server is not installed")
-    return (
-        Path(next(iter(spec.submodule_search_locations)))
-        / "services"
-        / "kernelspecs"
-        / "handlers.py"
-    )
+    return Path(next(iter(spec.submodule_search_locations)))
+
+
+def installed_kernelspec_handlers_path() -> Path:
+    """Locate jupyter_server's services kernelspecs handlers without importing."""
+    return _installed_jupyter_server_dir() / "services" / "kernelspecs" / "handlers.py"
+
+
+def installed_resource_handlers_path() -> Path:
+    """Locate jupyter_server's kernelspecs resource handler without importing."""
+    return _installed_jupyter_server_dir() / "kernelspecs" / "handlers.py"
 
 
 def _plan_manager_patch(manager_path: Path) -> str | None:
@@ -288,8 +366,34 @@ def _plan_handlers_patch(handlers_path: Path) -> str | None:
     return text
 
 
-def patch_package(package_dir: Path, handlers_path: Path | None = None) -> bool:
-    """Patch *package_dir* (and optionally *handlers_path*) atomically."""
+def _plan_resource_handlers_patch(resource_path: Path) -> str | None:
+    text = resource_path.read_text(encoding="utf-8")
+    if MARKER in text:
+        return None
+    seams = (
+        ("kernelspec resource handler import", RESOURCE_IMPORT_BEFORE, RESOURCE_IMPORT_AFTER),
+        (
+            "KernelSpecResourceHandler.get_kernel_spec",
+            RESOURCE_SPEC_BEFORE,
+            RESOURCE_SPEC_AFTER,
+        ),
+    )
+    for name, before, after in seams:
+        if text.count(before) != 1:
+            raise ValueError(
+                f"{name} anchor did not match exactly once; "
+                "reassess the async kernelspec resource handler workaround"
+            )
+        text = text.replace(before, after)
+    return text
+
+
+def patch_package(
+    package_dir: Path,
+    handlers_path: Path | None = None,
+    resource_handlers_path: Path | None = None,
+) -> bool:
+    """Patch *package_dir* (and optionally handler files) atomically."""
     writes: dict[Path, str] = {}
 
     manager_path = Path(package_dir) / "manager.py"
@@ -303,6 +407,12 @@ def patch_package(package_dir: Path, handlers_path: Path | None = None) -> bool:
         if new_handlers is not None:
             writes[resolved_handlers] = new_handlers
 
+    if resource_handlers_path is not None:
+        resolved_resource = Path(resource_handlers_path)
+        new_resource = _plan_resource_handlers_patch(resolved_resource)
+        if new_resource is not None:
+            writes[resolved_resource] = new_resource
+
     for path, content in writes.items():
         path.write_text(content, encoding="utf-8")
     return bool(writes)
@@ -315,8 +425,17 @@ def main() -> int:
         if len(sys.argv) > 2
         else (installed_kernelspec_handlers_path() if len(sys.argv) <= 1 else None)
     )
+    resource_handlers_path = (
+        Path(sys.argv[3])
+        if len(sys.argv) > 3
+        else (installed_resource_handlers_path() if len(sys.argv) <= 1 else None)
+    )
     try:
-        changed = patch_package(package_dir, handlers_path=handlers_path)
+        changed = patch_package(
+            package_dir,
+            handlers_path=handlers_path,
+            resource_handlers_path=resource_handlers_path,
+        )
     except (OSError, ValueError) as exc:
         print(f"ERROR: failed to patch nb_conda_kernels: {exc}", file=sys.stderr)
         return 1

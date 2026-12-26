@@ -1423,12 +1423,12 @@ def test_activate_conda_base_defines_working_conda_shell_function(tmp_path):
     assert lines == ["function", "conda-cli:--version", "env=custom-env"]
 
 
-@pytest.mark.parametrize("mode", ["noglob", "conda-function"])
+@pytest.mark.parametrize("mode", ["noglob", "globignore", "conda-function"])
 def test_activate_conda_base_falls_back_on_noglob_or_conda_shell_function(
     tmp_path, mode
 ):
-    """Inherited `set -f` or a caller-defined `conda()` function must bypass
-    fast activation and use `eval "$(conda shell.bash hook)"`."""
+    """Inherited `set -f`, non-empty `GLOBIGNORE`, or a caller-defined `conda()`
+    function must bypass fast activation and use `eval "$(conda shell.bash hook)"`."""
     home = tmp_path / "home"
     home.mkdir()
     conda_dir = _make_fake_conda(tmp_path)
@@ -1453,8 +1453,13 @@ def test_activate_conda_base_falls_back_on_noglob_or_conda_shell_function(
         encoding="utf-8",
     )
 
+    extra_env = {}
     if mode == "noglob":
         prelude = "set -f;"
+        expected = "file-conda"
+    elif mode == "globignore":
+        prelude = ""
+        extra_env["GLOBIGNORE"] = "*.sh"
         expected = "file-conda"
     else:
         prelude = (
@@ -1475,6 +1480,7 @@ def test_activate_conda_base_falls_back_on_noglob_or_conda_shell_function(
             "PATH": f"{conda_dir}/bin:{SYSTEM_PATH}",
             "HOME": str(home),
             "CONDA_DIR": str(conda_dir),
+            **extra_env,
         },
         capture_output=True,
         text=True,
