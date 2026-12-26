@@ -183,8 +183,9 @@ class Benchmark:
             body = Path(directory) / "body"
             try:
                 curl_bin = "/usr/bin/curl" if os.geteuid() == 0 and os.path.exists("/usr/bin/curl") else "curl"
+                # Keep --disable as curl's first argument so probes ignore user curl configuration.
                 proc = subprocess.run(
-                    [curl_bin, "--silent", "--show-error", "--fail", "--noproxy", "*",
+                    [curl_bin, "--disable", "--silent", "--show-error", "--fail", "--noproxy", "*",
                      "--connect-timeout", str(min(3, limit)), "--max-time", str(limit),
                      "--max-filesize", str(MAX_BYTES), "--output", str(body),
                      "--write-out",

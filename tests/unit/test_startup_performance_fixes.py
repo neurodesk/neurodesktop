@@ -289,3 +289,66 @@ def test_ollama_guard_keeps_reachable_host(tmp_path):
         server.server_close()
 
     assert f"RESULT_OLLAMA_HOST=http://127.0.0.1:{port}" in output, output
+
+
+@pytest.mark.parametrize("config_var", ["HOME", "CURL_HOME", "XDG_CONFIG_HOME"])
+def test_ollama_guard_ignores_user_curl_config(tmp_path, config_var):
+    marker = "neurodesktop-curlrc-marker"
+    received = []
+
+    class RecordingHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            received.append((self.path, self.headers.get("User-Agent", "")))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    home = tmp_path / "home"
+    home.mkdir()
+    config_dir = home if config_var == "HOME" else tmp_path / config_var.lower()
+    config_dir.mkdir(exist_ok=True)
+    # curl looks for XDG_CONFIG_HOME/curlrc, but for .curlrc in the other two.
+    config_name = "curlrc" if config_var == "XDG_CONFIG_HOME" else ".curlrc"
+    (config_dir / config_name).write_text(f'user-agent = "{marker}"\n', encoding="utf-8")
+
+    env = os.environ.copy()
+    env.pop("CURL_HOME", None)
+    env.pop("XDG_CONFIG_HOME", None)
+    # The guard honors proxy variables, so keep an inherited proxy out of the test.
+    env["no_proxy"] = env["NO_PROXY"] = "127.0.0.1"
+    env["HOME"] = str(home)
+    if config_var != "HOME":
+        env[config_var] = str(config_dir)
+
+    driver = tmp_path / "driver.sh"
+    driver.write_text(
+        f"source {shlex.quote(str(OLLAMA_GUARD))}\n"
+        'echo "RESULT_OLLAMA_HOST=${OLLAMA_HOST}"\n',
+        encoding="utf-8",
+    )
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), RecordingHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env["OLLAMA_HOST"] = f"http://127.0.0.1:{port}"
+        result = subprocess.run(
+            ["bash", str(driver)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert f"RESULT_OLLAMA_HOST=http://127.0.0.1:{port}" in result.stdout, result.stdout
+    assert len(received) == 1, received
+    path, user_agent = received[0]
+    assert path == "/api/version"
+    assert user_agent.startswith("curl/") and marker not in user_agent, user_agent

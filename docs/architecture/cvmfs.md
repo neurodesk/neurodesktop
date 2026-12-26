@@ -73,7 +73,8 @@ cold path. The client's local CVMFS cache already serves the user's own repeat
 reads. Edge hits depend on other Neurodesk users behind the same CDN location,
 which varies by region and which a repeated probe would only measure after
 warming the edge itself. All HTTP probes use direct connections,
-matching the image's `CVMFS_HTTP_PROXY=DIRECT` configuration. Downloads must
+matching the image's `CVMFS_HTTP_PROXY=DIRECT` configuration, and ignore user
+curl configuration files. Downloads must
 finish successfully with HTTP 200 and match the catalog's content hash.
 These hashes detect corrupted transfers; the CVMFS client still verifies
 repository signatures when mounting. Requests, object size, catalog expansion,
