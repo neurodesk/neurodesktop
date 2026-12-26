@@ -41,6 +41,10 @@ _nd_can_fast_activate_conda_base() {
     local conda_root="/opt/conda"
     local default_condarc="/opt/neurodesktop/default-condarc"
     local conda_exe
+    # Inherited `set -f` (noglob) disables pathname expansion for condarc.d / activate.d.
+    [[ $- != *f* ]] || return 1
+    # Respect any caller-defined shell function or alias named `conda`.
+    [ "$(type -t conda 2>/dev/null || true)" = "file" ] || return 1
     conda_exe="$(type -P conda 2>/dev/null || true)"
     [ "${conda_exe}" = "${conda_root}/bin/conda" ] || return 1
     [ "${CONDA_DIR:-${conda_root}}" = "${conda_root}" ] || return 1

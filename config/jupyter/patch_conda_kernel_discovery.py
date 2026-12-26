@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
-"""Warm nb_conda_kernels' initial conda scan off Jupyter's startup thread.
+"""Warm nb_conda_kernels' initial conda scan off Jupyter's startup and event loop.
 
 ``nb_conda_kernels==2.5.1`` evaluates ``len(self._conda_kspecs)`` inside
 ``CondaKernelSpecManager.__init__()`` solely to log the discovered kernel count.
 That spawns ``conda info --json`` synchronously (~1.2-4.3 s warm, ~5-10 s cold)
 before Jupyter Server binds port 8888.
 
-When ``kernelspec_path`` is ``None`` (the default dynamic mode used by Jupyter
-Server), this patch starts a single daemon warm-up thread during ``__init__()``
-so ``conda info --json`` overlaps with extension loading and browser launch
-instead of blocking port binding or freezing the first ``/api/kernelspecs``
-request. Concurrent first readers coordinate through a lock and join that single
-warm-up thread once, so no duplicate ``conda`` subprocess is spawned and no
-reader sees an uninitialized ``None`` cache. When ``kernelspec_path`` is set
-(e.g. ``python -m nb_conda_kernels install``), eager initialization is preserved.
+This build-time patch makes two coordinated exact-anchor changes:
+
+1. In ``nb_conda_kernels/manager.py``, when ``kernelspec_path`` is ``None``
+   (Jupyter Server's default dynamic mode), start a single daemon warm-up thread
+   during ``__init__()`` so ``conda info --json`` overlaps with extension
+   loading. Concurrent first readers coordinate through a lock and join that
+   single warm-up thread once without spawning duplicate ``conda`` subprocesses
+   or returning an uninitialized ``None`` cache. The background worker relies on
+   ``subprocess.check_output()`` to reap its own child rather than calling
+   upstream's process-wide ``wait_for_child_processes_cleanup()``, which would
+   race with unrelated subprocesses started concurrently during boot. Eager
+   initialization is preserved whenever ``kernelspec_path`` is set.
+
+2. In ``jupyter_server/services/kernelspecs/handlers.py``, offload synchronous
+   ``ksm.get_all_specs`` and ``ksm.get_kernel_spec`` calls to
+   ``asyncio.to_thread`` (while still awaiting coroutine functions directly), so
+   even an early ``/api/kernelspecs`` request arriving before warm-up finishes
+   cannot block Tornado's event loop.
 
 Exact anchors make a future package update fail loudly instead of silently
-retaining or misapplying this workaround.
+retaining or misapplying either workaround.
 """
 
 from __future__ import annotations
@@ -104,6 +114,9 @@ CONDA_INFO_BEFORE = """\
 CONDA_INFO_AFTER = f"""\
     def _get_conda_info_data(self):
         # {MARKER}
+        # subprocess.check_output() already reaps its own child; avoid calling
+        # process-wide wait_for_child_processes_cleanup() from a worker thread
+        # where it could reap unrelated children started concurrently.
         shell = CONDA_EXE == 'conda' and sys.platform.startswith('win')
         try:
             out = subprocess.check_output([CONDA_EXE, "info", "--json"], shell=shell)
@@ -111,8 +124,6 @@ CONDA_INFO_AFTER = f"""\
             return conda_info, None
         except Exception as err:
             return None, err
-        finally:
-            self.wait_for_child_processes_cleanup()
 
     def _start_initial_conda_info_warmup(self):
         # {MARKER}
@@ -168,6 +179,47 @@ CONDA_INFO_AFTER = f"""\
               self._conda_info_cache_expiry = time.time() + CACHE_TIMEOUT
 """
 
+HANDLERS_IMPORT_BEFORE = """\
+import asyncio
+import glob
+"""
+
+HANDLERS_IMPORT_AFTER = f"""\
+import asyncio
+import glob
+import inspect  # {MARKER}
+"""
+
+HANDLERS_ALL_SPECS_BEFORE = """\
+        kspecs = await ensure_async(ksm.get_all_specs())
+"""
+
+HANDLERS_ALL_SPECS_AFTER = f"""\
+        # {MARKER}
+        if inspect.iscoroutinefunction(ksm.get_all_specs):
+            kspecs = await ksm.get_all_specs()
+        else:
+            kspecs = await ensure_async(await asyncio.to_thread(ksm.get_all_specs))
+"""
+
+HANDLERS_SINGLE_SPEC_BEFORE = """\
+        try:
+            spec = await ensure_async(ksm.get_kernel_spec(kernel_name))
+        except KeyError as e:
+"""
+
+HANDLERS_SINGLE_SPEC_AFTER = f"""\
+        try:
+            # {MARKER}
+            if inspect.iscoroutinefunction(ksm.get_kernel_spec):
+                spec = await ksm.get_kernel_spec(kernel_name)
+            else:
+                spec = await ensure_async(
+                    await asyncio.to_thread(ksm.get_kernel_spec, kernel_name)
+                )
+        except KeyError as e:
+"""
+
 
 def installed_package_dir() -> Path:
     """Locate nb_conda_kernels without importing its manager."""
@@ -177,14 +229,23 @@ def installed_package_dir() -> Path:
     return Path(next(iter(spec.submodule_search_locations)))
 
 
-def patch_package(package_dir: Path) -> bool:
-    """Patch *package_dir* and return whether files changed."""
-    manager_path = Path(package_dir) / "manager.py"
+def installed_kernelspec_handlers_path() -> Path:
+    """Locate jupyter_server's kernelspecs handlers without importing the server."""
+    spec = importlib.util.find_spec("jupyter_server")
+    if spec is None or not spec.submodule_search_locations:
+        raise ValueError("jupyter_server is not installed")
+    return (
+        Path(next(iter(spec.submodule_search_locations)))
+        / "services"
+        / "kernelspecs"
+        / "handlers.py"
+    )
+
+
+def _plan_manager_patch(manager_path: Path) -> str | None:
     text = manager_path.read_text(encoding="utf-8")
-
     if MARKER in text:
-        return False
-
+        return None
     seams = (
         ("CondaKernelSpecManager.__init__ fields", INIT_FIELDS_BEFORE, INIT_FIELDS_AFTER),
         ("CondaKernelSpecManager.__init__ log", INIT_LOG_BEFORE, INIT_LOG_AFTER),
@@ -197,15 +258,65 @@ def patch_package(package_dir: Path) -> bool:
                 "reassess the background-discovery workaround"
             )
         text = text.replace(before, after)
+    return text
 
-    manager_path.write_text(text, encoding="utf-8")
-    return True
+
+def _plan_handlers_patch(handlers_path: Path) -> str | None:
+    text = handlers_path.read_text(encoding="utf-8")
+    if MARKER in text:
+        return None
+    seams = (
+        ("kernelspecs handlers import", HANDLERS_IMPORT_BEFORE, HANDLERS_IMPORT_AFTER),
+        (
+            "MainKernelSpecHandler.get_all_specs",
+            HANDLERS_ALL_SPECS_BEFORE,
+            HANDLERS_ALL_SPECS_AFTER,
+        ),
+        (
+            "KernelSpecHandler.get_kernel_spec",
+            HANDLERS_SINGLE_SPEC_BEFORE,
+            HANDLERS_SINGLE_SPEC_AFTER,
+        ),
+    )
+    for name, before, after in seams:
+        if text.count(before) != 1:
+            raise ValueError(
+                f"{name} anchor did not match exactly once; "
+                "reassess the async kernelspec handler workaround"
+            )
+        text = text.replace(before, after)
+    return text
+
+
+def patch_package(package_dir: Path, handlers_path: Path | None = None) -> bool:
+    """Patch *package_dir* (and optionally *handlers_path*) atomically."""
+    writes: dict[Path, str] = {}
+
+    manager_path = Path(package_dir) / "manager.py"
+    new_manager = _plan_manager_patch(manager_path)
+    if new_manager is not None:
+        writes[manager_path] = new_manager
+
+    if handlers_path is not None:
+        resolved_handlers = Path(handlers_path)
+        new_handlers = _plan_handlers_patch(resolved_handlers)
+        if new_handlers is not None:
+            writes[resolved_handlers] = new_handlers
+
+    for path, content in writes.items():
+        path.write_text(content, encoding="utf-8")
+    return bool(writes)
 
 
 def main() -> int:
     package_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else installed_package_dir()
+    handlers_path = (
+        Path(sys.argv[2])
+        if len(sys.argv) > 2
+        else (installed_kernelspec_handlers_path() if len(sys.argv) <= 1 else None)
+    )
     try:
-        changed = patch_package(package_dir)
+        changed = patch_package(package_dir, handlers_path=handlers_path)
     except (OSError, ValueError) as exc:
         print(f"ERROR: failed to patch nb_conda_kernels: {exc}", file=sys.stderr)
         return 1

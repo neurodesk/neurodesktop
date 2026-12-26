@@ -3,6 +3,7 @@
 import asyncio
 import importlib
 import sys
+import threading
 
 import pytest
 
@@ -259,28 +260,35 @@ def test_patched_extension_lifecycle_idempotency_cancellation_and_errors(
             assert overlap_app.mcp_server_task is None
             assert overlap_app._mcp_boot_task is None
 
-            # 3. Cancellation while in-flight inside asyncio.to_thread import.
-            import_entered = asyncio.Event()
-            import_gate = asyncio.Event()
-            orig_to_thread = ext_mod.asyncio.to_thread
+            # 3. Cancellation while the real asyncio.to_thread worker is blocked
+            #    mid-import inside importlib.import_module.
+            worker_entered = threading.Event()
+            worker_release = threading.Event()
+            orig_import_module = ext_mod.importlib.import_module
 
-            async def slow_to_thread(fn, *args, **kwargs):
-                import_entered.set()
-                await import_gate.wait()
-                return await orig_to_thread(fn, *args, **kwargs)
+            def blocking_import_module(name, package=None):
+                if name == "jupyter_server_mcp.mcp_server":
+                    worker_entered.set()
+                    worker_release.wait(timeout=5)
+                return orig_import_module(name, package)
 
-            monkeypatch.setattr(ext_mod.asyncio, "to_thread", slow_to_thread)
+            monkeypatch.setattr(
+                ext_mod.importlib, "import_module", blocking_import_module
+            )
             try:
                 imp_app = ext_mod.MCPExtensionApp()
                 await imp_app._start_jupyter_server_extension(None)
-                await import_entered.wait()
+                assert await asyncio.to_thread(worker_entered.wait, 2)
                 await imp_app.stop_extension()
-                import_gate.set()
+                worker_release.set()
                 await asyncio.sleep(0)
                 assert imp_app.mcp_server_instance is None
                 assert imp_app._mcp_boot_task is None
             finally:
-                monkeypatch.setattr(ext_mod.asyncio, "to_thread", orig_to_thread)
+                worker_release.set()
+                monkeypatch.setattr(
+                    ext_mod.importlib, "import_module", orig_import_module
+                )
 
             # 4. New starts requested while stop_extension() is in progress are ignored.
             stop_entered = asyncio.Event()

@@ -1,7 +1,11 @@
 """Build-time workaround contract for background nb_conda_kernels initialization."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import subprocess
+import sys
 import threading
+import time
 
 import pytest
 
@@ -46,7 +50,7 @@ class CondaKernelSpecManager:
         )
 
     def wait_for_child_processes_cleanup(self):
-        pass
+        raise AssertionError("background warmup must not reap unrelated children")
 
     @property
     def _conda_info(self):
@@ -98,6 +102,63 @@ class CondaKernelSpecManager:
 
     def find_kernel_specs(self):
         return dict(self._conda_kspecs)
+
+    def get_all_specs(self):
+        return {
+            name: {"resource_dir": path, "spec": {"display_name": name}}
+            for name, path in self.find_kernel_specs().items()
+        }
+
+    def get_kernel_spec(self, kernel_name):
+        specs = self.find_kernel_specs()
+        if kernel_name not in specs:
+            raise KeyError(kernel_name)
+        return {"resource_dir": specs[kernel_name], "name": kernel_name}
+'''
+
+HANDLERS_SOURCE = '''from __future__ import annotations
+
+import asyncio
+import glob
+
+
+async def ensure_async(obj):
+    if asyncio.iscoroutine(obj):
+        return await obj
+    return obj
+
+
+class FakeHTTPError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+class web:
+    HTTPError = FakeHTTPError
+
+
+class MainKernelSpecHandler:
+    def __init__(self, ksm):
+        self.kernel_spec_manager = ksm
+
+    async def get(self):
+        ksm = self.kernel_spec_manager
+        kspecs = await ensure_async(ksm.get_all_specs())
+        return kspecs
+
+
+class KernelSpecHandler:
+    def __init__(self, ksm):
+        self.kernel_spec_manager = ksm
+
+    async def get(self, kernel_name):
+        ksm = self.kernel_spec_manager
+        try:
+            spec = await ensure_async(ksm.get_kernel_spec(kernel_name))
+        except KeyError as e:
+            raise web.HTTPError(404, "Kernel spec %s not found" % kernel_name) from e
+        return spec
 '''
 
 
@@ -109,21 +170,26 @@ def load_patcher_module():
     )
 
 
-def test_patch_warms_cache_in_background_coordinates_readers_and_keeps_install_mode(
-    tmp_path,
+def test_patch_warms_cache_in_background_coordinates_readers_and_preserves_children(
+    tmp_path, monkeypatch
 ):
     patcher = load_patcher_module()
     manager_path = tmp_path / "manager.py"
+    handlers_path = tmp_path / "handlers.py"
     manager_path.write_text(MANAGER_SOURCE, encoding="utf-8")
+    handlers_path.write_text(HANDLERS_SOURCE, encoding="utf-8")
 
-    assert patcher.patch_package(tmp_path)
-    patched = manager_path.read_text(encoding="utf-8")
-    assert patcher.MARKER in patched
-    compile(patched, "manager.py", "exec")
-    assert not patcher.patch_package(tmp_path)
+    assert patcher.patch_package(tmp_path, handlers_path=handlers_path)
+    patched_manager = manager_path.read_text(encoding="utf-8")
+    patched_handlers = handlers_path.read_text(encoding="utf-8")
+    assert patcher.MARKER in patched_manager
+    assert patcher.MARKER in patched_handlers
+    compile(patched_manager, "manager.py", "exec")
+    compile(patched_handlers, "handlers.py", "exec")
+    assert not patcher.patch_package(tmp_path, handlers_path=handlers_path)
 
     namespace = {}
-    exec(patched, namespace)
+    exec(patched_manager, namespace)
 
     started = threading.Event()
     release = threading.Event()
@@ -138,31 +204,38 @@ def test_patch_warms_cache_in_background_coordinates_readers_and_keeps_install_m
         release.wait(timeout=5)
         return b'{"conda_prefix": "/opt/conda", "envs": ["/opt/conda"]}'
 
-    namespace["subprocess"].check_output = fake_check_output
+    monkeypatch.setattr(namespace["subprocess"], "check_output", fake_check_output)
     cls = namespace["CondaKernelSpecManager"]
 
-    # Default Jupyter Server mode (kernelspec_path=None): __init__ returns
-    # immediately while a single daemon warm-up thread runs conda info.
-    dynamic_mgr = cls(kernelspec_path=None)
-    assert started.wait(timeout=2)
-    assert dynamic_mgr._conda_info_cache_expiry is None
-    assert dynamic_mgr._conda_info_cache_thread is not None
-    assert dynamic_mgr._conda_info_cache_thread.daemon is True
-    assert ("info", "nb_conda_kernels | enabled (background kernel discovery).") in (
-        dynamic_mgr.log.messages
-    )
+    # Spawn an unrelated child that exits with status 17 while warm-up runs;
+    # the background worker must NOT reap it and corrupt its return code.
+    unrelated = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(17)"])
+    try:
+        dynamic_mgr = cls(kernelspec_path=None)
+        assert started.wait(timeout=2)
+        assert dynamic_mgr._conda_info_cache_expiry is None
+        assert dynamic_mgr._conda_info_cache_thread is not None
+        assert dynamic_mgr._conda_info_cache_thread.daemon is True
+        assert ("info", "nb_conda_kernels | enabled (background kernel discovery).") in (
+            dynamic_mgr.log.messages
+        )
 
-    # Concurrent first readers block together on the single warm-up thread and
-    # never spawn a duplicate conda subprocess or see None.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [pool.submit(dynamic_mgr.find_kernel_specs) for _ in range(4)]
-        release.set()
-        results = [f.result(timeout=5) for f in futures]
+        # Concurrent first readers block together on the single warm-up thread and
+        # never spawn a duplicate conda subprocess or see None.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(dynamic_mgr.find_kernel_specs) for _ in range(4)]
+            release.set()
+            results = [f.result(timeout=5) for f in futures]
 
-    assert results == [{"conda-base-py": "/opt/conda"}] * 4
-    assert call_count == 1
-    assert dynamic_mgr._conda_info_cache_thread is None
-    assert dynamic_mgr._conda_info_cache_expiry is not None
+        assert results == [{"conda-base-py": "/opt/conda"}] * 4
+        assert call_count == 1
+        assert dynamic_mgr._conda_info_cache_thread is None
+        assert dynamic_mgr._conda_info_cache_expiry is not None
+        assert unrelated.wait(timeout=5) == 17
+    finally:
+        if unrelated.poll() is None:
+            unrelated.kill()
+            unrelated.wait(timeout=5)
 
     # Explicit kernelspec_path install mode: preserves eager discovery side effect.
     install_mgr = cls(kernelspec_path="--user")
@@ -172,12 +245,95 @@ def test_patch_warms_cache_in_background_coordinates_readers_and_keeps_install_m
     )
 
 
-def test_patch_refuses_anchor_drift(tmp_path):
+def test_patched_handlers_do_not_block_event_loop_during_first_discovery(
+    tmp_path, monkeypatch
+):
     patcher = load_patcher_module()
-    (tmp_path / "manager.py").write_text("upstream changed\n", encoding="utf-8")
+    manager_path = tmp_path / "manager.py"
+    handlers_path = tmp_path / "handlers.py"
+    manager_path.write_text(MANAGER_SOURCE, encoding="utf-8")
+    handlers_path.write_text(HANDLERS_SOURCE, encoding="utf-8")
+    assert patcher.patch_package(tmp_path, handlers_path=handlers_path)
+
+    mgr_ns = {}
+    exec(manager_path.read_text(encoding="utf-8"), mgr_ns)
+    handler_ns = {}
+    exec(handlers_path.read_text(encoding="utf-8"), handler_ns)
+
+    warmup_started = threading.Event()
+    warmup_release = threading.Event()
+
+    def slow_check_output(cmd, shell=False):  # noqa: ARG001
+        warmup_started.set()
+        warmup_release.wait(timeout=5)
+        return b'{"conda_prefix": "/opt/conda", "envs": ["/opt/conda"]}'
+
+    monkeypatch.setattr(mgr_ns["subprocess"], "check_output", slow_check_output)
+
+    async def scenario():
+        mgr = mgr_ns["CondaKernelSpecManager"](kernelspec_path=None)
+        assert await asyncio.to_thread(warmup_started.wait, 2)
+
+        main_handler = handler_ns["MainKernelSpecHandler"](mgr)
+        single_handler = handler_ns["KernelSpecHandler"](mgr)
+
+        # Start an early /api/kernelspecs request BEFORE warm-up finishes.
+        req_task = asyncio.create_task(main_handler.get())
+
+        # Event loop must stay responsive while req_task awaits warm-up in a
+        # worker thread (a 10 ms callback finishes before we release warm-up).
+        t0 = time.monotonic()
+        await asyncio.sleep(0.01)
+        loop_delay = time.monotonic() - t0
+        assert loop_delay < 0.15
+        assert not req_task.done()
+
+        warmup_release.set()
+        specs = await req_task
+        assert "conda-base-py" in specs
+
+        # Single-spec handler works and preserves 404 on missing kernels.
+        spec = await single_handler.get("conda-base-py")
+        assert spec["resource_dir"] == "/opt/conda"
+        with pytest.raises(handler_ns["FakeHTTPError"]) as exc_info:
+            await single_handler.get("nonexistent")
+        assert exc_info.value.status == 404
+
+        # Async gateway-style KSM methods are awaited directly on the loop.
+        class AsyncGatewayKSM:
+            async def get_all_specs(self):
+                return {"gw-py": {"resource_dir": "/gw"}}
+
+            async def get_kernel_spec(self, name):
+                return {"name": name}
+
+        gw = AsyncGatewayKSM()
+        assert await handler_ns["MainKernelSpecHandler"](gw).get() == {
+            "gw-py": {"resource_dir": "/gw"}
+        }
+        assert await handler_ns["KernelSpecHandler"](gw).get("gw-py") == {
+            "name": "gw-py"
+        }
+
+    asyncio.run(scenario())
+
+
+def test_patch_refuses_anchor_drift_atomically(tmp_path):
+    patcher = load_patcher_module()
+    manager_path = tmp_path / "manager.py"
+    handlers_path = tmp_path / "handlers.py"
+    manager_path.write_text("upstream changed\n", encoding="utf-8")
+    handlers_path.write_text(HANDLERS_SOURCE, encoding="utf-8")
 
     with pytest.raises(ValueError, match="anchor"):
-        patcher.patch_package(tmp_path)
+        patcher.patch_package(tmp_path, handlers_path=handlers_path)
+    assert handlers_path.read_text(encoding="utf-8") == HANDLERS_SOURCE
+
+    manager_path.write_text(MANAGER_SOURCE, encoding="utf-8")
+    handlers_path.write_text("upstream handlers changed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="anchor"):
+        patcher.patch_package(tmp_path, handlers_path=handlers_path)
+    assert manager_path.read_text(encoding="utf-8") == MANAGER_SOURCE
 
 
 def test_dockerfile_runs_patch_after_conda_install():

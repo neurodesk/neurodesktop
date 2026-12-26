@@ -207,6 +207,8 @@ def test_jupyter_server_mcp_banner_respects_fastmcp_setting():
             "except GrammarError:",
             "    pass",
             "from nb_conda_kernels import CondaKernelSpecManager",
+            "import inspect, jupyter_server.services.kernelspecs.handlers as ksh",
+            "assert 'neurodesktop-nb-conda-kernels-lazy-init' in inspect.getsource(ksh)",
             "mgr = CondaKernelSpecManager()",
             "assert mgr._conda_info_cache_expiry is None",
             "assert mgr._conda_info_cache_thread is not None and mgr._conda_info_cache_thread.daemon",

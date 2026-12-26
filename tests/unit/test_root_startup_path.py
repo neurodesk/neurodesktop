@@ -1423,6 +1423,67 @@ def test_activate_conda_base_defines_working_conda_shell_function(tmp_path):
     assert lines == ["function", "conda-cli:--version", "env=custom-env"]
 
 
+@pytest.mark.parametrize("mode", ["noglob", "conda-function"])
+def test_activate_conda_base_falls_back_on_noglob_or_conda_shell_function(
+    tmp_path, mode
+):
+    """Inherited `set -f` or a caller-defined `conda()` function must bypass
+    fast activation and use `eval "$(conda shell.bash hook)"`."""
+    home = tmp_path / "home"
+    home.mkdir()
+    conda_dir = _make_fake_conda(tmp_path)
+    _write_exec(conda_dir / "bin/python", "#!/bin/sh\nexit 0\n")
+    _write_fake_profile_conda_sh(conda_dir)
+    conda_exe = conda_dir / "bin/conda"
+    conda_exe.write_text(
+        conda_exe.read_text(encoding="utf-8").replace(
+            "export CONDA_DEFAULT_ENV='base'",
+            "export CONDA_DEFAULT_ENV='base'\nexport FALLBACK_HOOK_RAN='file-conda'",
+        ),
+        encoding="utf-8",
+    )
+    conda_exe.chmod(0o755)
+
+    activate_copy = tmp_path / "activate_conda_base.sh"
+    activate_src = repo_path("config/jupyter/activate_conda_base.sh").read_text(
+        encoding="utf-8"
+    )
+    activate_copy.write_text(
+        activate_src.replace('conda_root="/opt/conda"', f'conda_root="{conda_dir}"'),
+        encoding="utf-8",
+    )
+
+    if mode == "noglob":
+        prelude = "set -f;"
+        expected = "file-conda"
+    else:
+        prelude = (
+            'conda() { printf "export FALLBACK_HOOK_RAN=custom-fn\\n"; };'
+        )
+        expected = "custom-fn"
+
+    result = subprocess.run(
+        [
+            "/bin/bash",
+            "--noprofile",
+            "--norc",
+            "-c",
+            f"{prelude} source {shlex.quote(str(activate_copy))}; "
+            'neurodesktop_activate_conda_base; printf "%s" "${FALLBACK_HOOK_RAN:-none}"',
+        ],
+        env={
+            "PATH": f"{conda_dir}/bin:{SYSTEM_PATH}",
+            "HOME": str(home),
+            "CONDA_DIR": str(conda_dir),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    assert result.stdout == expected
+
+
 ROOT_PATH_DOCKER = r'''
 import json, os, sys
 args = sys.argv[1:]
