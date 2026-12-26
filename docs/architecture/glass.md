@@ -25,7 +25,8 @@ vsock and input devices supplied by CC. In the headless API request set:
 CC injects its transient headless target and starts
 `neurodesktop-glass.service` on demand. For an explicit standalone guest session,
 start `glass.target`; nothing enables it as the image's default target. Normal
-container startup still uses the inherited docker-stacks entrypoint. The mode
+container startup still uses the
+[image entrypoint](../architecture.md#container-initialization-flow). The mode
 must be included in CC's environment overrides for all services; do not set it
 to `container` when invoking Glass.
 

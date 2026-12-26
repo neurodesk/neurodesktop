@@ -86,6 +86,8 @@ jobs:
         run: exec bash scripts/verify_slurm_image.sh "$IMAGE_REF"
       - name: Validate RDP recovery across container restarts
         run: exec bash scripts/verify_rdp_restart_image.sh "$IMAGE_REF"
+      - name: Validate root startup uses system programs only
+        run: exec bash scripts/verify_root_startup_path_image.sh "$IMAGE_REF"
       - name: Permit nested scientific containers on the disposable runner
         if: runner.environment == 'github-hosted'
         run: |

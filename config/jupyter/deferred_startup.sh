@@ -91,7 +91,7 @@ start_cvmfs() {
         mkdir -p "$CACHE_DIR"
     fi
     chmod 755 "${HOME}"
-    if sudo -n true 2>/dev/null; then
+    if [ "$EUID" -eq 0 ] || sudo -n true 2>/dev/null; then
         chown -R cvmfs:root "$CACHE_DIR"
     fi
 
@@ -149,9 +149,16 @@ start_cvmfs() {
     # Unset the guard so the script re-evaluates paths with CVMFS now mounted.
     if [ -f /opt/neurodesktop/environment_variables.sh ]; then
         unset NEURODESKTOP_ENV_SOURCED
+        if [ "$EUID" -eq 0 ]; then
+            _saved_root_path="${PATH}"
+        fi
         # Image-installed or user-selected dependency is unavailable in the checkout.
         # shellcheck source=/dev/null
         source /opt/neurodesktop/environment_variables.sh > /dev/null 2>&1
+        if [ -n "${_saved_root_path+x}" ]; then
+            export PATH="${_saved_root_path}"
+            unset _saved_root_path
+        fi
     fi
 
     _phase_end "cvmfs-mount"

@@ -96,6 +96,9 @@
   of live-server probes. Deferred CVMFS and Slurm run independently after the
   actual Jupyter endpoint answers; cover custom ports and base paths with the
   [startup regression tests](docs/testing.md#startup-performance-regressions).
+  Keep root startup on system programs only and run
+  `pytest tests/unit/test_root_startup_path.py` plus
+  `bash scripts/verify_root_startup_path_image.sh IMAGE`.
 
 ### T3 Code
 

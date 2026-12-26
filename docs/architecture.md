@@ -40,9 +40,45 @@ under [`docs/architecture/`](architecture/). The wiki entry point is
 The startup sequence follows this order (per
 [`config/jupyter/startup_order.md`](../config/jupyter/startup_order.md)):
 
-1. [`config/jupyter/start_notebook.sh`](../config/jupyter/start_notebook.sh)
+1. [`config/jupyter/entrypoint.sh`](../config/jupyter/entrypoint.sh) (invoked
+   by `/usr/bin/tini -g --`) delegates directly to `/usr/local/bin/start.sh`
+   for non-root starts. When started as root, it normalizes zero-padded
+   decimal `NB_UID`/`NB_GID` values, saves the incoming `PATH` in
+   `NEURODESKTOP_USER_PATH`, confines root startup (`start.sh` and its hooks)
+   to system directories (`/usr/sbin:/usr/bin:/sbin:/bin`), and wraps the
+   target command with
+   [`config/jupyter/user_entrypoint.sh`](../config/jupyter/user_entrypoint.sh).
+   [`config/jupyter/10activate-conda-env.sh`](../config/jupyter/10activate-conda-env.sh)
+   returns early for that root path so conda activation and
+   `/opt/conda/etc/conda/activate.d` run in `user_entrypoint.sh` after
+   `start.sh` drops privileges to `NB_USER`. `user_entrypoint.sh` restores
+   `PATH` in the order set by `environment_variables.sh` and execs the command
+   with every other variable that root startup exported.
+
+   Hooks in `start-notebook.d` and `before-notebook.d` that run as root get the
+   same system `PATH`. Variables they export reach the command, except those that
+   conda activation sets, because conda is activated after the hooks. In the
+   `PATH` that the hooks leave, the command's `PATH` takes the place of the four
+   system directories, so directories that a hook adds before or after them stay
+   there. If the hooks leave a `PATH` without these four directories in a row, the
+   command gets that value, without empty or repeated entries. A deployment that
+   adds root hooks must follow these rules:
+
+   - Name programs in `/usr/local/bin` by full path.
+   - Do not run programs from `/opt/conda` or another directory that the notebook
+     user can change, and do not add such a directory to `PATH`: the remaining
+     root steps would search it too. Run work that needs conda as `NB_USER`.
+   - List variables that conda activation sets in the container's
+     `JUPYTER_ENV_VARS_TO_UNSET`, not in one that a hook exports.
+
+   Three setups are not covered. With `NB_USER=root` the command and its conda
+   activation run as root. With unrestricted sudo (`GRANT_SUDO=yes`) the
+   notebook user can run any program as root, and sudo searches
+   `/opt/conda/bin` first. Overriding the container entry point skips
+   `entrypoint.sh`.
+2. [`config/jupyter/start_notebook.sh`](../config/jupyter/start_notebook.sh)
    sets ownership permissions for the home directory.
-2. [`config/jupyter/before_notebook.sh`](../config/jupyter/before_notebook.sh)
+3. [`config/jupyter/before_notebook.sh`](../config/jupyter/before_notebook.sh)
    initializes `.bashrc` under `HOME`, falling back to `/home/${NB_USER}`.
    After writing, root startup repairs that file's ownership to `NB_UID:NB_GID`
    without following a symbolic link or traversing the home directory. This
@@ -85,7 +121,7 @@ The startup sequence follows this order (per
    then reprints the access URL (read from the server's `jpserver-<pid>.json`
    runtime info file) at the end of the startup log, where the ServerApp's own
    token banner has already scrolled out of view.
-3. [`config/jupyter/jupyterlab_startup.sh`](../config/jupyter/jupyterlab_startup.sh)
+4. [`config/jupyter/jupyterlab_startup.sh`](../config/jupyter/jupyterlab_startup.sh)
    prepares the user's home before Jupyter starts. It validates workspace JSON
    in one Python process and quarantines invalid files. Default restoration
    preserves missing-file restoration, newer-default migration, and privileged
@@ -109,7 +145,7 @@ The startup sequence follows this order (per
    deliberately excluded from this startup path; the manual recovery tool is
    described under
    [OpenCode session pruning](architecture/coding-agents.md#opencode-session-pruning).
-4. `jupyter_notebook_config.py` is loaded when the Jupyter ServerApp starts.
+5. `jupyter_notebook_config.py` is loaded when the Jupyter ServerApp starts.
    It is generated at image build time (see
    [config generation](architecture/webapps.md#build-time-config-generation))
    and defines JupyterLab server proxies for webapps. It also installs

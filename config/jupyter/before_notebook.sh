@@ -177,9 +177,7 @@ if [ "$EUID" -eq 0 ]; then
                 # Make sure the CVMFS user can access the cache directory
                 chmod 755 "${HOME}"
                 # The cache directory needs to be owned by cvmfs user and group
-                if sudo -n true 2>/dev/null; then
-                    chown -R cvmfs:root "$CACHE_DIR"
-                fi
+                chown -R cvmfs:root "$CACHE_DIR"
             fi
 
             # try to list the directory in case it's autofs mounted outside
@@ -352,9 +350,16 @@ fi
 # auto-set it to true (because CVMFS isn't mounted yet in lazy mode).
 _ORIG_CVMFS_DISABLE="${CVMFS_DISABLE:-false}"
 
+if [ "$EUID" -eq 0 ] && [ -n "${NEURODESKTOP_USER_PATH+x}" ]; then
+    _saved_root_path="${PATH}"
+fi
 # Image-installed or user-selected dependency is unavailable in the checkout.
 # shellcheck source=/dev/null
 source /opt/neurodesktop/environment_variables.sh > /dev/null 2>&1
+if [ -n "${_saved_root_path+x}" ]; then
+    export PATH="${_saved_root_path}"
+    unset _saved_root_path
+fi
 
 # Keep extension startup bounded when the configured Ollama endpoint is unreachable.
 # shellcheck source=/dev/null
@@ -376,7 +381,7 @@ if [ "$CVMFS_STARTUP_MODE" = "lazy" ] || [ "$SLURM_STARTUP_MODE" = "lazy" ]; the
         echo "[INFO] Launching deferred startup worker (CVMFS=$CVMFS_STARTUP_MODE, Slurm=$SLURM_STARTUP_MODE)..."
         if [ "$EUID" -eq 0 ]; then
             /usr/bin/env \
-                "NEURODESKTOP_USER_PATH=${PATH}" \
+                "NEURODESKTOP_USER_PATH=${NEURODESKTOP_USER_PATH:-${PATH}}" \
                 "PATH=/usr/sbin:/usr/bin:/sbin:/bin" \
                 "CVMFS_DISABLE=${_ORIG_CVMFS_DISABLE}" \
                 /opt/neurodesktop/deferred_startup.sh &
