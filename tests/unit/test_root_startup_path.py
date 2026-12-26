@@ -880,6 +880,23 @@ def test_user_entrypoint_defaults_empty_command_to_bash_and_supports_start_sh_co
     assert compat_res.stdout.strip() == "compat ok"
 
 
+def test_user_entrypoint_accepts_variables_before_the_command_like_sudo(tmp_path):
+    result = _run_user_entrypoint(
+        tmp_path,
+        {
+            "PATH": SYSTEM_PATH,
+            "HOME": str(tmp_path),
+            "CONDA_DIR": str(tmp_path / "no-conda"),
+            "NEURODESKTOP_SLURM_MODE": "local",
+            "NEURODESKTOP_USER_PATH": SYSTEM_PATH,
+            "SITE_OPTION": "old",
+        },
+        ["SITE_OPTION=a b=c", "EMPTY=", "printenv", "SITE_OPTION", "EMPTY"],
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "a b=c\n\n"
+
+
 ROOT_PATH_DOCKER = r'''
 import json, os, sys
 args = sys.argv[1:]

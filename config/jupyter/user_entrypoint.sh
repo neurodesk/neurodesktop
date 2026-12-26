@@ -48,6 +48,11 @@ while IFS= read -r -d '' _nd_entry; do
     fi
 done < /proc/self/environ
 
+# Like sudo, accept NAME=value arguments before the command.
+while [[ "${1:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do
+    export "${1?}"
+    shift
+done
 if [ "$#" -eq 0 ]; then
     set -- bash
 fi
