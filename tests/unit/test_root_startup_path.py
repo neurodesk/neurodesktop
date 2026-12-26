@@ -880,21 +880,44 @@ def test_user_entrypoint_defaults_empty_command_to_bash_and_supports_start_sh_co
     assert compat_res.stdout.strip() == "compat ok"
 
 
-def test_user_entrypoint_accepts_variables_before_the_command_like_sudo(tmp_path):
+def test_user_entrypoint_passes_variables_before_the_command_on_like_sudo(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("Command lookup as after sudo requires an unprivileged test runner")
+    for name in ("conda", "other"):
+        _write_exec(
+            tmp_path / name / "bin/show",
+            f"#!{sys.executable}\nimport json, os, sys\n"
+            f"print(json.dumps([{name!r}, sys.argv[1:], dict(os.environ)]))\n",
+        )
+    # Bash gives UID, RANDOM and SHLVL a meaning of their own, and "site.option" is
+    # no Bash name. CONDA_DIR and PATH must not change which command runs.
+    assignments = {
+        "UID": "1234",
+        "RANDOM": "5",
+        "SHLVL": "7",
+        "SITE_OPTION": "a b=c",
+        "EMPTY": "",
+        "site.option": "dotted",
+        "CONDA_DIR": str(tmp_path / "other"),
+        "PATH": str(tmp_path / "other/bin"),
+    }
     result = _run_user_entrypoint(
         tmp_path,
         {
             "PATH": SYSTEM_PATH,
             "HOME": str(tmp_path),
-            "CONDA_DIR": str(tmp_path / "no-conda"),
+            "CONDA_DIR": str(tmp_path / "conda"),
             "NEURODESKTOP_SLURM_MODE": "local",
             "NEURODESKTOP_USER_PATH": SYSTEM_PATH,
             "SITE_OPTION": "old",
         },
-        ["SITE_OPTION=a b=c", "EMPTY=", "printenv", "SITE_OPTION", "EMPTY"],
+        [*(f"{name}={value}" for name, value in assignments.items()), "show", "--x=1", "A=2"],
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "a b=c\n\n"
+    program, arguments, env = json.loads(result.stdout)
+    assert program == "conda"
+    assert arguments == ["--x=1", "A=2"]
+    assert {name: env.get(name) for name in assignments} == assignments
 
 
 ROOT_PATH_DOCKER = r'''

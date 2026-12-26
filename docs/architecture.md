@@ -57,10 +57,12 @@ The startup sequence follows this order (per
 
    Hooks in `start-notebook.d` and `before-notebook.d` that run as root get the
    same system `PATH`. Variables they export reach the command, except those that
-   conda activation sets, because conda is activated after the hooks. A directory
-   that a hook adds before or after the system `PATH` goes before or after the
-   command's whole `PATH`. A hook that replaces `PATH` replaces it for the command
-   too. A deployment that adds root hooks must follow these rules:
+   conda activation sets, because conda is activated after the hooks. In the
+   `PATH` that the hooks leave, the command's `PATH` takes the place of the four
+   system directories, so directories that a hook adds before or after them stay
+   there. If the hooks leave a `PATH` without these four directories in a row, the
+   command gets it as it is. A deployment that adds root hooks must follow these
+   rules:
 
    - Name programs in `/usr/local/bin` by full path.
    - Do not run programs from `/opt/conda` or another directory that the notebook

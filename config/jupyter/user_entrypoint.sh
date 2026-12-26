@@ -48,16 +48,17 @@ while IFS= read -r -d '' _nd_entry; do
     fi
 done < /proc/self/environ
 
-# Like sudo, accept NAME=value arguments before the command.
-while [[ "${1:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do
-    export "${1?}"
+# sudo in start.sh accepts NAME=value arguments before the command. Collect them.
+_nd_assignments=()
+while [[ "${1:-}" =~ ^[^-/=][^=]*= ]]; do
+    _nd_assignments+=("$1")
     shift
 done
 if [ "$#" -eq 0 ]; then
     set -- bash
 fi
 
-# sudo in start.sh looked for the command in these directories, whatever PATH was.
+# sudo looked for the command in these directories, whatever PATH was.
 # With NB_USER=root, start.sh does not use sudo.
 _nd_command=""
 if [ "${EUID}" -ne 0 ]; then
@@ -65,5 +66,9 @@ if [ "${EUID}" -ne 0 ]; then
         PATH="${CONDA_DIR:-/opt/conda}/bin:/usr/local/sbin:/usr/local/bin:${_nd_system_path}:/snap/bin"
         type -P -- "$1"
     )"
+fi
+if [ "${#_nd_assignments[@]}" -gt 0 ]; then
+    # Bash treats names such as UID and RANDOM specially. env passes them on as they are.
+    exec /usr/bin/env --argv0="$1" -- "${_nd_assignments[@]}" "${_nd_command:-$1}" "${@:2}"
 fi
 exec -a "$1" -- "${_nd_command:-$1}" "${@:2}"
