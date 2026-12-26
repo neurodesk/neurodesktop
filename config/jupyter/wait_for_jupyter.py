@@ -1,10 +1,12 @@
 """Wait for a live Jupyter server's local HTTP endpoint before deferred work."""
 
 import json
+import math
 import os
 from pathlib import Path
 import re
 import stat
+import sys
 import time
 from urllib import error, request
 
@@ -81,5 +83,18 @@ def wait_for_jupyter(timeout=120):
     return False
 
 
+def _parse_timeout(argv):
+    if not argv:
+        return 120
+    if len(argv) == 2 and argv[0] == "--timeout":
+        try:
+            value = float(argv[1])
+        except ValueError as exc:
+            raise SystemExit("Usage: wait_for_jupyter.py [--timeout SECONDS]") from exc
+        if math.isfinite(value) and value > 0:
+            return value
+    raise SystemExit("Usage: wait_for_jupyter.py [--timeout SECONDS]")
+
+
 if __name__ == "__main__":
-    raise SystemExit(0 if wait_for_jupyter() else 1)
+    raise SystemExit(0 if wait_for_jupyter(timeout=_parse_timeout(sys.argv[1:])) else 1)

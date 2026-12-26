@@ -158,8 +158,10 @@ The startup sequence follows this order (per
 - JupyterLab: main interface on port 8888
 - code-server: VS Code in JupyterLab, with default extensions installed in the
   background from [`config/jupyter/jupyterlab_startup.sh`](../config/jupyter/jupyterlab_startup.sh)
-  after Jupyter answers HTTP, including Python, Jupyter notebook, CSV table
-  editing, NIfTI viewing, GitHub, Slurm, and assistant tooling
+  after Jupyter answers HTTP (falling back after a 300 s readiness wait, or
+  running directly in Glass mode where Jupyter starts on demand), including
+  Python, Jupyter notebook, CSV table editing, NIfTI viewing, GitHub, Slurm,
+  and assistant tooling
 - Apache Tomcat: serves the Guacamole web application
 - RDP and VNC: desktop access through Guacamole, started on demand by the
   selected launcher entry

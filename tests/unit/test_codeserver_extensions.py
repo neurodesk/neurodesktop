@@ -34,7 +34,7 @@ def test_startup_script_prunes_extension_bloat_and_vsix_trash():
 
 
 def test_codeserver_extension_install_waits_for_jupyter(tmp_path):
-    """Background extension installs wait for Jupyter readiness to avoid boot contention."""
+    """Background extension installs wait up to 300s in container mode, fall back on timeout, and run directly in Glass mode."""
     script = _startup_script_path().read_text(encoding="utf-8")
     start = script.index("ensure_codeserver_extensions_after_jupyter() {")
     end = script.index("\nensure_codeserver_extensions_after_jupyter &", start)
@@ -43,7 +43,10 @@ def test_codeserver_extension_install_waits_for_jupyter(tmp_path):
     order_log = tmp_path / "order.log"
     fake_wait = tmp_path / "wait_for_jupyter.py"
     fake_wait.write_text(
-        f"with open({str(order_log)!r}, 'a', encoding='utf-8') as f: f.write('wait\\n')\n",
+        "import os, sys\n"
+        f"with open({str(order_log)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write('wait:' + ' '.join(sys.argv[1:]) + '\\n')\n"
+        "raise SystemExit(int(os.environ.get('FAKE_WAIT_RC', '0')))\n",
         encoding="utf-8",
     )
     driver = tmp_path / "driver.sh"
@@ -53,8 +56,30 @@ def test_codeserver_extension_install_waits_for_jupyter(tmp_path):
         + "ensure_codeserver_extensions_after_jupyter\n",
         encoding="utf-8",
     )
+
+    # Container mode: waits with 300s budget before installing.
     subprocess.run(["bash", str(driver)], check=True, timeout=15)
-    assert order_log.read_text(encoding="utf-8").splitlines() == ["wait", "install"]
+    assert order_log.read_text(encoding="utf-8").splitlines() == ["wait:--timeout 300", "install"]
+
+    # Container mode timeout fallback: non-zero exit still proceeds to install.
+    order_log.unlink()
+    subprocess.run(
+        ["bash", str(driver)],
+        env={**os.environ, "FAKE_WAIT_RC": "1"},
+        check=True,
+        timeout=15,
+    )
+    assert order_log.read_text(encoding="utf-8").splitlines() == ["wait:--timeout 300", "install"]
+
+    # Glass mode: Jupyter starts on demand, so skip waiting and install directly.
+    order_log.unlink()
+    subprocess.run(
+        ["bash", str(driver)],
+        env={**os.environ, "NEURODESKTOP_RUNTIME": "glass"},
+        check=True,
+        timeout=15,
+    )
+    assert order_log.read_text(encoding="utf-8").splitlines() == ["install"]
 
 
 def test_default_vscode_settings_disable_extension_auto_updates():

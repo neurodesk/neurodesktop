@@ -102,9 +102,10 @@ def test_dockerfile_healthcheck_fits_slow_first_start_and_reports_failures():
         options[key] = value
 
     # Slow first starts (e.g. cold WSL disk cache) must stay "starting" rather
-    # than tripping "unhealthy", yet report "healthy" promptly once Jupyter answers.
+    # than tripping "unhealthy". Docker 25+ polls every 5s during start-period
+    # without needing --start-interval, which older OCI builders reject.
     assert _parse_duration_seconds(options["--start-period"]) >= 300
-    assert _parse_duration_seconds(options["--start-interval"]) <= 10
+    assert "--start-interval" not in options
     assert _parse_duration_seconds(options["--timeout"]) >= 10
     assert _parse_duration_seconds(options["--interval"]) <= 60
     assert int(options["--retries"]) >= 3

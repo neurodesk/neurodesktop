@@ -248,8 +248,10 @@ migrate_lightcone_plugins() {
             "${HOME_DIR}/.codex/config.toml" \
             "${HOME_DIR}/.config/opencode/plugins/lightcone-hooks.js"
         do
+            # Also fall back to Python when a config file contains Unicode
+            # escapes (e.g. "\u0072eproduction@lightcone-research" in JSON).
             if [ -f "$candidate" ] && [ ! -L "$candidate" ] \
-                && grep -qF "reproduction" "$candidate" 2>/dev/null; then
+                && { grep -qF "reproduction" "$candidate" 2>/dev/null || grep -qF '\u' "$candidate" 2>/dev/null; }; then
                 needs_migration=1
                 break
             fi

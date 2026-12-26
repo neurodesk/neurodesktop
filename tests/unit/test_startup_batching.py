@@ -91,6 +91,17 @@ def test_lightcone_migration_skips_python_on_clean_home_and_runs_when_needed(tmp
     assert marker.exists()
     assert str(legacy_home) in marker.read_text()
 
+    # JSON Unicode escapes (e.g. "\u0072eproduction@lightcone-research") must also trigger Python.
+    marker.unlink()
+    escaped_home = tmp_path / "escaped-home"
+    (escaped_home / ".claude").mkdir(parents=True)
+    (escaped_home / ".claude/settings.json").write_text(
+        r'{"enabledPlugins": {"\u0072eproduction@lightcone-research": true}}' + "\n"
+    )
+    shell(patched + "\nmigrate_lightcone_plugins", escaped_home)
+    assert marker.exists()
+    assert str(escaped_home) in marker.read_text()
+
 
 @pytest.mark.parametrize(
     "malformed",

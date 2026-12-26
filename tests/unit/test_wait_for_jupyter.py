@@ -94,6 +94,14 @@ def test_timeout_is_bounded_when_server_never_answers(readiness, clock, tmp_path
     assert attempts == [0.01]
 
 
+def test_parse_timeout_supports_optional_cli_budget(readiness):
+    assert readiness._parse_timeout([]) == 120
+    assert readiness._parse_timeout(["--timeout", "300"]) == 300.0
+    for bad in (["--timeout"], ["--timeout", "0"], ["--timeout", "-5"], ["--timeout", "nan"], ["--bad", "10"]):
+        with pytest.raises(SystemExit):
+            readiness._parse_timeout(bad)
+
+
 def test_image_installs_readiness_helper():
     dockerfile = resolve_source("/Dockerfile", "Dockerfile").read_text()
     assert "install -m 0644 /tmp/jupyter/wait_for_jupyter.py /opt/neurodesktop/wait_for_jupyter.py" in dockerfile

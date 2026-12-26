@@ -312,14 +312,17 @@ ensure_codeserver_extensions() {
 }
 
 ensure_codeserver_extensions_after_jupyter() {
-    # Wait until Jupyter answers HTTP so first-run VS Code extension downloads
-    # and extractions do not contend with JupyterLab startup for CPU and I/O.
-    if [ -f /opt/neurodesktop/wait_for_jupyter.py ]; then
+    # In Glass mode Jupyter starts on demand rather than at boot, so do not
+    # block background extension installs on a server that may not launch.
+    # In container mode wait up to 300s (matching HEALTHCHECK --start-period)
+    # so first-run VS Code extension downloads/extractions do not contend with
+    # slow cold starts, then proceed as a bounded fallback if readiness times out.
+    if [ "${NEURODESKTOP_RUNTIME:-container}" != glass ] && [ -f /opt/neurodesktop/wait_for_jupyter.py ]; then
         local -a wait_py=(python3)
         if [ -x /usr/bin/python3 ]; then
             wait_py=(/usr/bin/python3 -I)
         fi
-        "${wait_py[@]}" /opt/neurodesktop/wait_for_jupyter.py >/dev/null 2>&1 || true
+        "${wait_py[@]}" /opt/neurodesktop/wait_for_jupyter.py --timeout 300 >/dev/null 2>&1 || true
     fi
     ensure_codeserver_extensions
 }

@@ -500,6 +500,7 @@ def test_before_notebook_root_via_entrypoint_avoids_markers_and_preserves_user_p
     assert sudo_call["caller_path"] == SYSTEM_PATH
     # sudo sets PATH for the notebook user from its own secure_path.
     assert not any(arg.startswith("PATH=") for arg in sudo_call["args"])
+    assert any(arg.startswith("JUPYTER_RUNTIME_DIR=") for arg in sudo_call["args"])
     assert sudo_call["args"][-1] == str(opt_dir / "jupyterlab_startup.sh")
 
 
