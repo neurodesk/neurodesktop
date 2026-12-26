@@ -712,9 +712,10 @@ def test_user_entrypoint_restores_path_activates_conda_sets_ps1_and_cleans_helpe
     [
         (f"/hook/bin:{SYSTEM_PATH}", "/hook/bin:{user_path}"),
         (f"{SYSTEM_PATH}:/hook/bin", "{user_path}:/hook/bin"),
+        (f"/usr/local/bin:{SYSTEM_PATH}", "/usr/local/bin:{user_path_without_local_bin}"),
         ("/hook/bin:/usr/bin:/bin", "/hook/bin:/usr/bin:/bin"),
     ],
-    ids=["prepended", "appended", "replaced"],
+    ids=["prepended", "appended", "already-in-user-path", "replaced"],
 )
 def test_user_entrypoint_keeps_environment_changes_of_root_hooks(tmp_path, hook_path, expected):
     home = tmp_path / "home"
@@ -740,17 +741,26 @@ def test_user_entrypoint_keeps_environment_changes_of_root_hooks(tmp_path, hook_
                 "NEURODESKTOP_USER_PATH": f"{conda_dir}/bin:/usr/local/bin:{SYSTEM_PATH}",
                 **extra,
             },
-            [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+            ["dump-environment"],
         )
         assert result.returncode == 0, result.stderr
         return json.loads(result.stdout)
 
+    # sudo finds the command in conda's directory whatever PATH a hook sets.
+    _write_exec(
+        conda_dir / "bin/dump-environment",
+        f"#!{sys.executable}\nimport json, os\nprint(json.dumps(dict(os.environ)))\n",
+    )
     without_hook = run(SYSTEM_PATH, {})
     # Nothing that root startup left unset, or a hook removed, comes back.
     assert not {"PS1", "MODULEPATH", "APPTAINER_BINDPATH", "SLURM_CONF"} & set(without_hook)
 
     env = run(hook_path, hook_env)
-    assert env["PATH"] == expected.format(user_path=without_hook["PATH"])
+    user_path = without_hook["PATH"]
+    assert env["PATH"] == expected.format(
+        user_path=user_path,
+        user_path_without_local_bin=user_path.replace(":/usr/local/bin:", ":"),
+    )
     assert {name: env[name] for name in hook_env} == hook_env
     assert env["CONDA_DEFAULT_ENV"] == "base"
 
@@ -774,8 +784,10 @@ def test_user_entrypoint_honors_custom_path_and_vars_to_unset(tmp_path, separato
             "NEURODESKTOP_SLURM_MODE": "local",
             "NEURODESKTOP_USER_PATH": saved_path,
             "_NEURODESKTOP_ENV_VARS_TO_UNSET": separator.join(
-                ("PS1", "CONDA_DEFAULT_ENV", "XML_CATALOG_FILES")
+                ("PS1", "CONDA_DEFAULT_ENV", "XML_CATALOG_FILES", "SITE_OPTION", "PATH")
             ),
+            # A hook took this name off the list, so start.sh kept the variable.
+            "SITE_OPTION": "kept by hook",
         },
         [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
     )
@@ -787,6 +799,7 @@ def test_user_entrypoint_honors_custom_path_and_vars_to_unset(tmp_path, separato
     assert "PS1" not in env
     assert "CONDA_DEFAULT_ENV" not in env
     assert "XML_CATALOG_FILES" not in env
+    assert env["SITE_OPTION"] == "kept by hook"
     assert env["CONDA_PREFIX"] == str(conda_dir)
     assert "NEURODESKTOP_USER_PATH" not in env
     assert "_NEURODESKTOP_ENV_VARS_TO_UNSET" not in env
@@ -795,8 +808,7 @@ def test_user_entrypoint_honors_custom_path_and_vars_to_unset(tmp_path, separato
 def test_user_entrypoint_defaults_empty_command_to_bash_and_supports_start_sh_compat(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
-    stub_bin = tmp_path / "bin"
-    stub_bin.mkdir()
+    stub_bin = tmp_path / "no-conda/bin"
     _write_exec(stub_bin / "bash", '#!/bin/sh\necho "DEFAULT_BASH_RAN"\n')
     _write_exec(
         stub_bin / "start.sh",

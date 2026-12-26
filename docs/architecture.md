@@ -56,11 +56,17 @@ The startup sequence follows this order (per
    with every other variable that root startup exported.
 
    Hooks in `start-notebook.d` and `before-notebook.d` that run as root get the
-   same system `PATH`, and the variables they export, including directories they
-   add to `PATH`, reach the command. An added root hook must name programs in
-   `/usr/local/bin` by full path and must not run programs from `/opt/conda`,
-   which the notebook user can change. Run work that needs conda as `NB_USER`
-   instead.
+   same system `PATH`. Variables they export, including directories they add to
+   `PATH`, reach the command. Variables that conda activation sets are the
+   exception, because conda is activated after the hooks. A deployment that adds
+   root hooks must follow these rules:
+
+   - Name programs in `/usr/local/bin` by full path.
+   - Do not run programs from `/opt/conda` or another directory that the notebook
+     user can change, and do not add such a directory to `PATH`: the remaining
+     root steps would search it too. Run work that needs conda as `NB_USER`.
+   - List variables that conda activation sets in the container's
+     `JUPYTER_ENV_VARS_TO_UNSET`, not in one that a hook exports.
 
    Three setups are not covered. With `NB_USER=root` the command and its conda
    activation run as root. With unrestricted sudo (`GRANT_SUDO=yes`) the
