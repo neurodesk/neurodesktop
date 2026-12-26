@@ -54,7 +54,7 @@ replace_with_own_copy() {
     copy="$(mktemp "${file}.XXXXXX")" || return 1
     # Some file systems report one fixed owner for every file. A copy does not help there.
     if [ -O "$copy" ] && cp --preserve=mode "$file" "$copy" \
-        && chmod u+w "$copy" && mv -fT "$copy" "$file"; then
+        && chmod u+rw "$copy" && mv -fT "$copy" "$file"; then
         return 0
     fi
     rm -f "$copy"

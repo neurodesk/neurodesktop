@@ -250,27 +250,32 @@ def test_prepare_home_leaves_own_bashrc_without_read_and_write_permission(tmp_pa
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="Requires root to change file owners")
-def test_prepare_home_as_notebook_user_repairs_root_owned_bashrc(tmp_path):
-    for parent in (tmp_path, *tmp_path.parents):
-        if not parent.stat().st_mode & stat.S_IXOTH:
-            pytest.skip("The notebook user cannot reach the test directory")
-    home = tmp_path / "home"
-    home.mkdir()
-    os.chown(home, 1234, 5678)
-    bashrc = home / ".bashrc"
-    bashrc.write_text("export USER_SETTING=keep_me\n", encoding="utf-8")
-    bashrc.chmod(0o644)
+@pytest.mark.parametrize(("group", "mode"), [(0, 0o644), (5678, 0o060)], ids=["world-readable", "group-only"])
+def test_prepare_home_as_notebook_user_repairs_root_owned_bashrc(group, mode):
+    # The notebook user cannot enter the private directories of tmp_path.
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+        home = Path(directory)
+        home.chmod(0o755)
+        os.chown(home, 1234, 5678)
+        bashrc = home / ".bashrc"
+        bashrc.write_text("export USER_SETTING=keep_me\n", encoding="utf-8")
+        os.chown(bashrc, 0, group)
+        bashrc.chmod(mode)
 
-    subprocess.run(
-        ["/usr/bin/setpriv", "--reuid=1234", "--regid=5678", "--clear-groups",
-         "/bin/bash", "-s", "--", "--no-follow-bashrc-symlink"],
-        input=PREPARE_HOME.read_text(encoding="utf-8"),
-        env={"PATH": SYSTEM_PATH, "HOME": str(home), "NB_USER": "jovyan"},
-        text=True, timeout=5, check=True,
-    )
+        subprocess.run(
+            ["/usr/bin/setpriv", "--reuid=1234", "--regid=5678", "--clear-groups",
+             "/bin/bash", "-s", "--", "--no-follow-bashrc-symlink"],
+            input=PREPARE_HOME.read_text(encoding="utf-8"),
+            env={"PATH": SYSTEM_PATH, "HOME": str(home), "NB_USER": "jovyan"},
+            text=True, timeout=5, check=True,
+        )
 
-    assert (bashrc.stat().st_uid, bashrc.stat().st_gid) == (1234, 5678)
-    assert bashrc.read_text(encoding="utf-8").startswith("export USER_SETTING=keep_me\n")
+        metadata = bashrc.stat()
+        content = bashrc.read_text(encoding="utf-8")
+    assert (metadata.st_uid, metadata.st_gid) == (1234, 5678)
+    assert stat.S_IMODE(metadata.st_mode) == mode | stat.S_IRUSR | stat.S_IWUSR
+    assert content.startswith("export USER_SETTING=keep_me\n")
+    assert "# Neurodesk persistent bash history" in content
 
 
 @pytest.mark.parametrize("linked_directory", [False, True], ids=["directory", "linked-directory"])
