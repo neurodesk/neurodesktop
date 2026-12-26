@@ -739,7 +739,6 @@ def record_owner_changes(module, monkeypatch, refuse=()):
         changes.append((inode, uid, gid))
 
     monkeypatch.setattr(module.os, "chown", change_owner)
-    monkeypatch.setattr(module.os, "fchown", change_owner)
     return changes
 
 
@@ -1009,7 +1008,8 @@ def test_cvmfs_cache_continues_after_a_refused_change(security, tmp_path, monkey
 
 
 @pytest.mark.parametrize(
-    ("before", "after"), [(0o700, 0o755), (0o2770, 0o2755), (0o1777, 0o755)]
+    ("before", "after"),
+    [(0o700, 0o755), (0o2770, 0o2755), (0o1777, 0o755), (0o000, 0o755), (0o2000, 0o2755)],
 )
 def test_cvmfs_cache_opens_home_and_keeps_group_inheritance(
     security, tmp_path, monkeypatch, before, after
@@ -1021,11 +1021,67 @@ def test_cvmfs_cache_opens_home_and_keeps_group_inheritance(
     monkeypatch.setattr(
         module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid(), pw_gid=0)
     )
-    record_owner_changes(module, monkeypatch)
+    changes = record_owner_changes(module, monkeypatch)
 
     module.prepare_cvmfs_cache(home)
 
     assert stat.S_IMODE(home.stat().st_mode) == after
+    assert {inode for inode, *_ in changes} == inodes(home / "cvmfs_cache")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Root can enter every directory")
+def test_cvmfs_cache_refuses_a_link_in_a_home_it_cannot_enter(security, tmp_path, monkeypatch):
+    module, _ = security
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "cvmfs_cache").symlink_to(outside, target_is_directory=True)
+    home.chmod(0o000)
+    changes = record_owner_changes(module, monkeypatch)
+
+    assert module.cvmfs_cache_command(home) == 1
+
+    assert changes == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Root can list every directory")
+@pytest.mark.parametrize("opens", [False, True], ids=["stays-closed", "opens-with-new-owner"])
+def test_cvmfs_cache_repairs_directories_it_cannot_list_at_first(
+    security, tmp_path, monkeypatch, capsys, opens
+):
+    module, _ = security
+    home = tmp_path / "home"
+    cache = home / "cvmfs_cache"
+    nested = cache / "closed/nested"
+    nested.mkdir(parents=True)
+    entry = nested / "entry"
+    entry.write_text("cached\n")
+    everything = inodes(cache, cache / "closed", nested, entry)
+    closed = [nested, cache / "closed", cache]
+    for path in closed:
+        path.chmod(0o000)
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid() + 42, pw_gid=0)
+    )
+    top = cache.stat().st_ino
+    changed = set()
+
+    def change_owner(target, *_):
+        info = os.stat(target)
+        changed.add(info.st_ino)
+        if opens and stat.S_ISDIR(info.st_mode):
+            os.chmod(target, 0o700)
+
+    monkeypatch.setattr(module.os, "chown", change_owner)
+    try:
+        assert module.cvmfs_cache_command(home) == 0
+    finally:
+        for path in reversed(closed):
+            path.chmod(0o700)
+
+    assert changed == (everything if opens else {top})
+    assert ("[WARN]" in capsys.readouterr().err) is not opens
 
 
 def test_cvmfs_cache_changes_owner_when_home_mode_cannot_change(
@@ -1240,7 +1296,7 @@ def test_neurocommand_with_matching_owner_is_not_opened(security, tmp_path, monk
     module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid(), pw_gid=checkout.stat().st_gid))
 
 
-@pytest.mark.parametrize("problem", ["home-missing", "chown-unsupported", "no-cvmfs-user", "no-mount-id"])
+@pytest.mark.parametrize("problem", ["home-missing", "chown-unsupported", "no-cvmfs-user"])
 def test_cvmfs_cache_lets_the_mount_try_when_preparation_is_incomplete(
     security, tmp_path, monkeypatch, capsys, problem
 ):
@@ -1258,11 +1314,27 @@ def test_cvmfs_cache_lets_the_mount_try_when_preparation_is_incomplete(
         raise PermissionError(errno.EPERM, "Operation not permitted")
 
     monkeypatch.setattr(module.pwd, "getpwnam", getpwnam)
-    monkeypatch.setattr(module.os, "fchown", unsupported_chown)
-    if problem == "no-mount-id":
-        monkeypatch.setattr(module.Path, "read_text", lambda _path: "pos:\t0\nflags:\t0\n")
+    monkeypatch.setattr(module.os, "chown", unsupported_chown)
 
     assert module.cvmfs_cache_command(home) == 0
+    assert "[WARN] Could not fully prepare CVMFS cache" in capsys.readouterr().err
+
+
+def test_cvmfs_cache_without_mount_ids_changes_only_the_cache_directory(
+    security, tmp_path, monkeypatch, capsys
+):
+    module, _ = security
+    home = tmp_path / "home"
+    (home / "cvmfs_cache/nested").mkdir(parents=True)
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid() + 42, pw_gid=0)
+    )
+    monkeypatch.setattr(module.Path, "read_text", lambda _path: "pos:\t0\nflags:\t0\n")
+    changes = record_owner_changes(module, monkeypatch)
+
+    assert module.cvmfs_cache_command(home) == 0
+
+    assert {inode for inode, *_ in changes} == inodes(home / "cvmfs_cache")
     assert "[WARN] Could not fully prepare CVMFS cache" in capsys.readouterr().err
 
 

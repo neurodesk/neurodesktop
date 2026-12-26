@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Root startup policy. Never grant users sudo access to this program."""
 
-import errno
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -177,6 +177,11 @@ def mount_id(descriptor):
     return fields[fields.index("mnt_id:") + 1]
 
 
+def change_owner(descriptor, uid, gid):
+    # fchown does not accept an O_PATH descriptor. This path always leads to the open entry.
+    os.chown(f"/proc/self/fd/{descriptor}", uid, gid)
+
+
 def chown_entry(name, directory, uid, gid, mount):
     """Change the owner of a directory, or of a file without other hard links."""
     try:
@@ -194,24 +199,21 @@ def chown_entry(name, directory, uid, gid, mount):
             return
         if mount is not None and mount_id(entry) != mount:
             return
-        # fchown does not accept an O_PATH descriptor. This path always leads to the open entry.
-        os.chown(f"/proc/self/fd/{entry}", uid, gid)
+        change_owner(entry, uid, gid)
     finally:
         os.close(entry)
 
 
-def chown_tree(descriptor, uid, gid, *, one_mount=False, onerror=None):
-    """Change the owner of an open directory and its content without following links.
+def chown_content(descriptor, uid, gid, *, mount=None, onerror=None, topdown=False):
+    """Change the owner of everything below an open directory without following links.
 
-    The directory itself changes last, so an interrupted run is repeated.
-    With one_mount, leave everything that is mounted below the directory alone.
+    With a mount ID, leave everything that is mounted below the directory alone.
     With onerror, report each entry that fails and continue. Without it, raise the
     first failed change and ignore directories that cannot be listed, like os.fwalk.
     """
-    mount = mount_id(descriptor) if one_mount else None
-    walk = os.fwalk(".", topdown=False, onerror=onerror, follow_symlinks=False, dir_fd=descriptor)
+    walk = os.fwalk(".", topdown=topdown, onerror=onerror, follow_symlinks=False, dir_fd=descriptor)
     for _, directories, files, directory in walk:
-        if one_mount and mount_id(directory) != mount:
+        if mount is not None and mount_id(directory) != mount:
             continue
         for name in directories + files:
             try:
@@ -221,7 +223,6 @@ def chown_tree(descriptor, uid, gid, *, one_mount=False, onerror=None):
                 if onerror is None:
                     raise
                 onerror(error)
-    os.fchown(descriptor, uid, gid)
 
 
 def prepare_neurocommand(account):
@@ -232,65 +233,88 @@ def prepare_neurocommand(account):
         return
     descriptor = os.open(NEUROCOMMAND, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        chown_tree(descriptor, account.pw_uid, account.pw_gid)
+        chown_content(descriptor, account.pw_uid, account.pw_gid)
+        # This comes last, so the next start repeats a run that failed or was interrupted.
+        change_owner(descriptor, account.pw_uid, account.pw_gid)
     finally:
         os.close(descriptor)
 
 
+def open_cvmfs_cache(home_descriptor):
+    """Open cvmfs_cache, or create it. Raise NotADirectoryError for a link or a file."""
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        return os.open("cvmfs_cache", flags, dir_fd=home_descriptor)
+    except FileNotFoundError:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir("cvmfs_cache", 0o755, dir_fd=home_descriptor)
+    return os.open("cvmfs_cache", flags, dir_fd=home_descriptor)
+
+
+def allow_access_through(home, home_descriptor):
+    """Set the mode of HOME like chmod 755, which keeps the setgid bit of a shared home."""
+    mode = os.fstat(home_descriptor).st_mode & (stat.S_ISUID | stat.S_ISGID) | 0o755
+    try:
+        os.chmod(f"/proc/self/fd/{home_descriptor}", mode)
+    except OSError as error:
+        print(f"[WARN] Could not make {home} accessible to CVMFS: {error.strerror}", file=sys.stderr)
+
+
 def prepare_cvmfs_cache(home):
-    """Create HOME/cvmfs_cache for cvmfs:root. Return False if it is not a real directory."""
+    """Create HOME/cvmfs_cache for cvmfs:root, and let the cvmfs user reach it through HOME.
+
+    A step that fails does not prevent the next one. Raise the first error at the end.
+    """
+    failure = None
+
+    def keep_first(error):
+        nonlocal failure
+        # CVMFS may remove entries during the walk.
+        if failure is None and not isinstance(error, FileNotFoundError):
+            failure = error
+
+    descriptor = None
     # HOME itself may be a link supplied by the runtime, as in Kasm. O_PATH also
-    # works if root may enter the directory but not list it, as on some network homes.
+    # works if root may not list the directory, as on some network homes.
     home_descriptor = os.open(home, os.O_PATH | os.O_DIRECTORY)
     try:
-        try:
-            os.mkdir("cvmfs_cache", 0o755, dir_fd=home_descriptor)
-        except FileExistsError:
-            pass
-        try:
-            descriptor = os.open(
-                "cvmfs_cache", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_descriptor,
-            )
-        except OSError as error:
-            if error.errno in {errno.ELOOP, errno.ENOTDIR}:
-                return False
-            raise
-        try:
-            # The cvmfs user has to reach the cache through HOME. Like chmod 755, keep
-            # the bit that makes new files inherit the group of a shared home.
-            mode = os.stat(".", dir_fd=home_descriptor).st_mode
-            try:
-                os.chmod(".", mode & (stat.S_ISUID | stat.S_ISGID) | 0o755, dir_fd=home_descriptor)
-            except OSError as error:
-                print(f"[WARN] Could not make {home} accessible to CVMFS: {error}", file=sys.stderr)
+        # Without CAP_DAC_OVERRIDE, root can enter a private home only after its mode changes.
+        with contextlib.suppress(PermissionError):
+            descriptor = open_cvmfs_cache(home_descriptor)
+        allow_access_through(home, home_descriptor)
+        if descriptor is None:
+            descriptor = open_cvmfs_cache(home_descriptor)
+        owner = pwd.getpwnam("cvmfs").pw_uid
+        # Without CAP_DAC_OVERRIDE, root can list some directories only before their owner
+        # changes, and others only after their group is root. The second pass covers the latter.
+        for topdown in (False, True):
             failure = None
-
-            def keep_first(error):
-                nonlocal failure
-                # CVMFS may remove entries during the walk.
-                if failure is None and not isinstance(error, FileNotFoundError):
-                    failure = error
-
-            owner = pwd.getpwnam("cvmfs").pw_uid
-            chown_tree(descriptor, owner, 0, one_mount=True, onerror=keep_first)
-            if failure:
-                raise failure
-        finally:
-            os.close(descriptor)
+            try:
+                mount = mount_id(descriptor)
+                chown_content(descriptor, owner, 0, mount=mount, onerror=keep_first, topdown=topdown)
+            except (OSError, ValueError) as error:
+                # Root cannot list the cache, or this container runtime does not report mount IDs.
+                keep_first(error)
+            change_owner(descriptor, owner, 0)
+            if failure is None:
+                break
     finally:
+        if descriptor is not None:
+            os.close(descriptor)
         os.close(home_descriptor)
-    return True
+    if failure is not None:
+        raise failure
 
 
 def cvmfs_cache_command(home):
     """Return 1 only if CVMFS must not use the cache path."""
     try:
-        if not prepare_cvmfs_cache(home):
-            print(f"[WARN] Refusing CVMFS cache {home}/cvmfs_cache: it is a link or not a directory.", file=sys.stderr)
-            return 1
+        prepare_cvmfs_cache(home)
+    except NotADirectoryError:
+        print(f"[WARN] Refusing CVMFS cache {home}/cvmfs_cache: it is a link or not a directory.", file=sys.stderr)
+        return 1
     except (OSError, LookupError, ValueError) as error:
-        # Some home file systems do not support ownership changes, and some container
-        # runtimes do not report mount IDs. CVMFS may still work.
+        # Some home file systems do not support ownership changes. CVMFS may still work.
         print(f"[WARN] Could not fully prepare CVMFS cache {home}/cvmfs_cache: {error}", file=sys.stderr)
     return 0
 
