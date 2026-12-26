@@ -789,7 +789,11 @@ slurmd_log_indicates_cgroup_failure() {
     fi
 
     grep -Eiq \
-        "Could not create scope directory .*system\.slice|_slurmstepd\.scope|cgroup.*(read-only|permission denied|no such file)|failed to create cgroup" \
+        -e "Could not create scope directory .*system\.slice|_slurmstepd\.scope|cgroup.*(read-only|permission denied|no such file)|failed to create cgroup" \
+        -e "cgroup mountpoint .* is not mounted|not a valid cgroup2? mountpoint" \
+        -e "Cannot enable .*cgroup\.subtree_control|Controller [[:alnum:]_.-]+ is not enabled" \
+        -e "Couldn't load specified plugin name for (proctrack|task|jobacct_gather)/cgroup|cannot create .* context for (proctrack|task|jobacct_gather)/cgroup" \
+        -e "Unable to move process .* cgroup|cannot setup the scope for cgroup|Unable to initialize cgroup plugin|Trying to initialize cgroups but CgroupPlugin=disabled" \
         < <(tail -c "+$((offset + 1))" /var/log/slurm/slurmd.log 2>/dev/null)
 }
 
@@ -902,6 +906,58 @@ ensure_cgroup_v2_scope_dirs() {
     return 0
 }
 
+slurmd_is_running() {
+    local pid stat_line=""
+    while IFS= read -r pid; do
+        [[ "${pid}" =~ ^[0-9]+$ ]] || continue
+        if { IFS= read -r stat_line < "/proc/${pid}/stat"; } 2>/dev/null; then
+            case "${stat_line##*) }" in
+                "${stat_line}"|""|Z*|X*) ;;
+                *) return 0 ;;
+            esac
+        fi
+    done < <(pgrep -x slurmd 2>/dev/null || true)
+    return 1
+}
+
+slurmd_answers() {
+    timeout 2 scontrol show slurmd "${NODE_HOSTNAME}" >/dev/null 2>&1
+}
+
+stop_slurmd() {
+    local sig deadline
+    for sig in TERM KILL; do
+        if ! slurmd_is_running; then
+            break
+        fi
+        if ! pkill "-${sig}" -x slurmd >/dev/null 2>&1; then
+            break
+        fi
+        deadline=$((SECONDS + 10))
+        while slurmd_is_running && [ "${SECONDS}" -lt "${deadline}" ]; do
+            sleep 0.1
+        done
+    done
+    if slurmd_is_running && [ "${USE_CGROUP_MODE}" -eq 1 ]; then
+        echo "[ERROR] Existing slurmd could not be stopped; cannot start a new one in cgroup mode." >&2
+        return 1
+    fi
+    rm -f "${SLURMD_PID_FILE}"
+}
+
+wait_for_cgroup_slurmd_start() {
+    local deadline=$((SECONDS + 10))
+    while [ "${SECONDS}" -lt "${deadline}" ]; do
+        if slurmd_answers; then
+            return 0
+        elif ! slurmd_is_running; then
+            return 1
+        fi
+        sleep 0.05
+    done
+    return 0
+}
+
 node_has_bad_state() {
     local state node_info
     node_info="$(scontrol show node "${NODE_HOSTNAME}" 2>/dev/null || true)"
@@ -985,9 +1041,11 @@ start_slurmd() {
 
     log_size="$(stat -c %s /var/log/slurm/slurmd.log 2>/dev/null || echo 0)"
     if /opt/neurodesktop/slurm-env/slurmd -N "${NODE_HOSTNAME}" -f "${SLURM_CONF_PATH}" -L /var/log/slurm/slurmd.log; then
-        log_slurmd_fallback_success_if_needed
-        log_slurmd_legacy_cgroup_compat_success_if_needed
-        return 0
+        if [ "${USE_CGROUP_MODE}" -ne 1 ] || wait_for_cgroup_slurmd_start || ! slurmd_log_indicates_cgroup_failure "${log_size}"; then
+            log_slurmd_fallback_success_if_needed
+            log_slurmd_legacy_cgroup_compat_success_if_needed
+            return 0
+        fi
     fi
 
     if [ "${USE_CGROUP_MODE}" -eq 1 ] && [ "${SLURMD_FALLBACK_ATTEMPTED}" -eq 0 ] && slurmd_log_indicates_cgroup_failure "${log_size}"; then
@@ -1021,9 +1079,11 @@ wait_for_healthy_node() {
     local retries="${1:-10}"
     local _i
     for _i in $(seq 1 "${retries}"); do
-        if scontrol ping >/dev/null 2>&1 && ! node_has_bad_state; then
-            scontrol update NodeName="${NODE_HOSTNAME}" State=RESUME >/dev/null 2>&1 || true
-            return 0
+        if scontrol ping >/dev/null 2>&1 && slurmd_is_running && ! node_has_bad_state; then
+            if [ "${USE_CGROUP_MODE}" -ne 1 ] || slurmd_answers; then
+                scontrol update NodeName="${NODE_HOSTNAME}" State=RESUME >/dev/null 2>&1 || true
+                return 0
+            fi
         fi
         sleep 1
     done
@@ -1033,7 +1093,7 @@ wait_for_healthy_node() {
 if [ -f "${SLURMCTLD_PID_FILE}" ] && ! pgrep -x slurmctld >/dev/null 2>&1; then
     rm -f "${SLURMCTLD_PID_FILE}"
 fi
-if [ -f "${SLURMD_PID_FILE}" ] && ! pgrep -x slurmd >/dev/null 2>&1; then
+if [ -f "${SLURMD_PID_FILE}" ] && ! slurmd_is_running; then
     rm -f "${SLURMD_PID_FILE}"
 fi
 
@@ -1044,11 +1104,9 @@ else
     start_slurmctld
 fi
 
-if pgrep -x slurmd >/dev/null 2>&1; then
-    if node_has_bad_state; then
-        pkill -x slurmd >/dev/null 2>&1 || true
-        rm -f "${SLURMD_PID_FILE}"
-        sleep 1
+if slurmd_is_running; then
+    if [ "${USE_CGROUP_MODE}" -eq 1 ] || node_has_bad_state; then
+        stop_slurmd
         start_slurmd
     else
         pkill -HUP -x slurmd >/dev/null 2>&1 || true
@@ -1060,9 +1118,7 @@ fi
 
 if ! wait_for_healthy_node 10; then
     echo "[WARN] Node ${NODE_HOSTNAME} not healthy yet. Forcing slurmd restart."
-    pkill -x slurmd >/dev/null 2>&1 || true
-    rm -f "${SLURMD_PID_FILE}"
-    sleep 1
+    stop_slurmd
     start_slurmd
     if ! wait_for_healthy_node 10; then
         echo "[ERROR] Node ${NODE_HOSTNAME} failed to become healthy after restart."
