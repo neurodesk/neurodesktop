@@ -726,6 +726,27 @@ def test_apt_exec_discards_untrusted_environment(apt, monkeypatch):
                            "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"}
 
 
+def record_owner_changes(module, monkeypatch, refuse=()):
+    """Record (inode, uid, gid) for each change, and refuse it for the given paths."""
+    changes = []
+    refused = {path.stat().st_ino for path in refuse}
+    real_stat = os.stat
+
+    def change_owner(target, uid, gid):
+        inode = real_stat(target).st_ino
+        if inode in refused:
+            raise PermissionError(errno.EPERM, "Operation not permitted", target)
+        changes.append((inode, uid, gid))
+
+    monkeypatch.setattr(module.os, "chown", change_owner)
+    monkeypatch.setattr(module.os, "fchown", change_owner)
+    return changes
+
+
+def inodes(*paths):
+    return {path.lstat().st_ino for path in paths}
+
+
 def test_neurocommand_ownership_migration_does_not_follow_links(security, tmp_path, monkeypatch):
     module, calls = security
     checkout = tmp_path / "neurocommand"
@@ -744,17 +765,11 @@ def test_neurocommand_ownership_migration_does_not_follow_links(security, tmp_pa
     os.link(sentinel, checkout / "hard-link")
     monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
     target = SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid() + 1)
-    changed = set()
-
-    def record_chown(descriptor, uid, gid):
-        assert (uid, gid) == (target.pw_uid, target.pw_gid)
-        metadata = os.fstat(descriptor)
-        changed.add(metadata.st_ino)
-
-    monkeypatch.setattr(module.os, "fchown", record_chown)
+    changes = record_owner_changes(module, monkeypatch)
     module.prepare_neurocommand(target)
-    assert changed == {
-        path.stat().st_ino for path in (checkout, checkout / "local", generated, build, launcher)
+    assert set(changes) == {
+        (inode, target.pw_uid, target.pw_gid)
+        for inode in inodes(checkout, checkout / "local", generated, build, launcher)
     }
     assert sentinel.read_text() == "private\n"
     assert launcher.read_text() == "untouched\n"
@@ -766,12 +781,9 @@ def test_neurocommand_matching_owner_needs_no_repair(security, tmp_path, monkeyp
     checkout = tmp_path / "neurocommand"
     checkout.mkdir()
     monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
-
-    def unexpected_chown(*args, **kwargs):
-        pytest.fail("An already migrated checkout must not be chowned again")
-
-    monkeypatch.setattr(module.os, "fchown", unexpected_chown)
+    changes = record_owner_changes(module, monkeypatch)
     module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid()))
+    assert changes == []
     assert calls == []
 
 
@@ -782,13 +794,47 @@ def test_neurocommand_root_symlink_is_not_traversed(security, tmp_path, monkeypa
     checkout = tmp_path / "neurocommand"
     checkout.symlink_to(outside, target_is_directory=True)
     monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
-
-    def unexpected_chown(*args, **kwargs):
-        pytest.fail("Checkout root symlink must not change outside ownership")
-
-    monkeypatch.setattr(module.os, "fchown", unexpected_chown)
+    changes = record_owner_changes(module, monkeypatch)
     module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid() + 1))
+    assert changes == []
     assert calls == []
+
+
+def test_neurocommand_failed_change_is_repeated_at_the_next_start(security, tmp_path, monkeypatch):
+    module, _ = security
+    checkout = tmp_path / "neurocommand"
+    checkout.mkdir()
+    refused = checkout / "refused"
+    refused.write_text("menu\n")
+    monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
+    changes = record_owner_changes(module, monkeypatch, refuse=[refused])
+
+    with pytest.raises(PermissionError, match="refused"):
+        module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid() + 1))
+
+    assert changes == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Root can list every directory")
+def test_neurocommand_directory_without_read_permission_does_not_stop_startup(
+    security, tmp_path, monkeypatch
+):
+    module, _ = security
+    checkout = tmp_path / "neurocommand"
+    closed = checkout / "closed"
+    closed.mkdir(parents=True)
+    secret = checkout / "secret"
+    secret.write_text("menu\n")
+    secret.chmod(0o000)
+    closed.chmod(0o000)
+    monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
+    changes = record_owner_changes(module, monkeypatch)
+    try:
+        module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid() + 1))
+    finally:
+        closed.chmod(0o700)
+
+    assert {inode for inode, *_ in changes} == inodes(checkout, closed, secret)
 
 
 @pytest.mark.parametrize("replacement", ["symlink", "hardlink"])
@@ -802,7 +848,6 @@ def test_neurocommand_ownership_rechecks_opened_file(security, tmp_path, monkeyp
     outside.write_text("private\n")
     monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
     original_open = os.open
-    changed = set()
 
     def replace_before_open(path, flags, *args, **kwargs):
         if path == "candidate":
@@ -814,9 +859,9 @@ def test_neurocommand_ownership_rechecks_opened_file(security, tmp_path, monkeyp
         return original_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(module.os, "open", replace_before_open)
-    monkeypatch.setattr(module.os, "fchown", lambda descriptor, *_: changed.add(os.fstat(descriptor).st_ino))
+    changes = record_owner_changes(module, monkeypatch)
     module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid() + 1))
-    assert changed == {checkout.stat().st_ino}
+    assert {inode for inode, *_ in changes} == inodes(checkout)
     assert outside.read_text() == "private\n"
     assert calls == []
 
@@ -838,18 +883,13 @@ def test_cvmfs_cache_creates_directory_sets_home_mode_and_chowns_descriptors(
     monkeypatch.setattr(
         module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cvmfs_uid, pw_gid=cvmfs_uid)
     )
-    recorded = []
-
-    def record_chown(descriptor, uid, gid):
-        recorded.append((os.fstat(descriptor).st_ino, uid, gid))
-
-    monkeypatch.setattr(module.os, "fchown", record_chown)
+    changes = record_owner_changes(module, monkeypatch)
     module.prepare_cvmfs_cache(home)
 
     cache = real_home / "cvmfs_cache"
     assert cache.is_dir() and not cache.is_symlink()
     assert stat.S_IMODE(real_home.stat().st_mode) == 0o755
-    assert recorded == [(cache.stat().st_ino, cvmfs_uid, 0)]
+    assert changes == [(cache.stat().st_ino, cvmfs_uid, 0)]
 
 
 def test_cvmfs_cache_existing_tree_chowns_bottom_up_and_skips_links(
@@ -876,17 +916,12 @@ def test_cvmfs_cache_existing_tree_chowns_bottom_up_and_skips_links(
     monkeypatch.setattr(
         module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cvmfs_uid, pw_gid=cvmfs_uid)
     )
-    order = []
-
-    def record_chown(descriptor, uid, gid):
-        assert (uid, gid) == (cvmfs_uid, 0)
-        order.append(os.fstat(descriptor).st_ino)
-
-    monkeypatch.setattr(module.os, "fchown", record_chown)
+    changes = record_owner_changes(module, monkeypatch)
     module.prepare_cvmfs_cache(home)
 
-    expected = {path.stat().st_ino for path in (cache, nested, nested_file, top_file)}
-    assert set(order) == expected
+    order = [inode for inode, *_ in changes]
+    assert {(uid, gid) for _, uid, gid in changes} == {(cvmfs_uid, 0)}
+    assert set(order) == inodes(cache, nested, nested_file, top_file)
     assert order[-1] == cache.stat().st_ino
     assert order.index(nested_file.stat().st_ino) < order.index(nested.stat().st_ino)
     assert outside.stat().st_ino not in order
@@ -896,7 +931,8 @@ def test_cvmfs_cache_existing_tree_chowns_bottom_up_and_skips_links(
 def test_cvmfs_cache_repairs_wrong_owners_below_a_matching_directory(security, tmp_path, monkeypatch):
     module, _ = security
     home = tmp_path / "home"
-    nested = home / "cvmfs_cache/00"
+    cache = home / "cvmfs_cache"
+    nested = cache / "00"
     nested.mkdir(parents=True)
     wrong = nested / "wrong"
     wrong.write_text("cached\n")
@@ -906,24 +942,70 @@ def test_cvmfs_cache_repairs_wrong_owners_below_a_matching_directory(security, t
     monkeypatch.setattr(
         module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cache_uid, pw_gid=cache_uid)
     )
-    wrong_inode = wrong.stat().st_ino
-    real_stat = os.stat
+    matching = inodes(cache, right)
+    real_fstat = os.fstat
 
-    def stat_with_cache_owner(path, *args, **kwargs):
-        info = real_stat(path, *args, **kwargs)
-        if path not in {"wrong", "right"} or info.st_ino == wrong_inode:
+    def fstat_with_cache_owner(descriptor):
+        info = real_fstat(descriptor)
+        if info.st_ino not in matching:
             return info
         return SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink, st_uid=cache_uid, st_gid=0)
 
-    changed = set()
-    monkeypatch.setattr(module.os, "stat", stat_with_cache_owner)
-    monkeypatch.setattr(
-        module.os, "fchown", lambda descriptor, *_: changed.add(os.fstat(descriptor).st_ino)
-    )
+    monkeypatch.setattr(module.os, "fstat", fstat_with_cache_owner)
+    changes = record_owner_changes(module, monkeypatch)
 
     module.prepare_cvmfs_cache(home)
 
-    assert changed == {path.lstat().st_ino for path in (home / "cvmfs_cache", nested, wrong)}
+    assert {inode for inode, *_ in changes} - inodes(cache) == inodes(nested, wrong)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Root can read every file")
+def test_cvmfs_cache_repairs_entries_it_cannot_read(security, tmp_path, monkeypatch, capsys):
+    module, _ = security
+    home = tmp_path / "home"
+    cache = home / "cvmfs_cache"
+    closed = cache / "closed"
+    nested = cache / "nested"
+    closed.mkdir(parents=True)
+    nested.mkdir()
+    (closed / "entry").write_text("cached\n")
+    files = [cache / "a-secret", nested / "secret", cache / "z-readable"]
+    for path in files:
+        path.write_text("cached\n")
+    for path in files[:2]:
+        path.chmod(0o000)
+    closed.chmod(0o000)
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid() + 42, pw_gid=0)
+    )
+    changes = record_owner_changes(module, monkeypatch)
+    try:
+        assert module.cvmfs_cache_command(home) == 0
+    finally:
+        closed.chmod(0o700)
+
+    assert {inode for inode, *_ in changes} == inodes(cache, closed, nested, *files)
+    assert "[WARN] Could not fully prepare CVMFS cache" in capsys.readouterr().err
+
+
+def test_cvmfs_cache_continues_after_a_refused_change(security, tmp_path, monkeypatch, capsys):
+    module, _ = security
+    home = tmp_path / "home"
+    cache = home / "cvmfs_cache"
+    nested = cache / "nested"
+    nested.mkdir(parents=True)
+    paths = [nested / "a", nested / "refused", nested / "z", cache / "top"]
+    for path in paths:
+        path.write_text("cached\n")
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid() + 42, pw_gid=0)
+    )
+    changes = record_owner_changes(module, monkeypatch, refuse=[nested / "refused"])
+
+    assert module.cvmfs_cache_command(home) == 0
+
+    assert {inode for inode, *_ in changes} == inodes(cache, nested, paths[0], paths[2], paths[3])
+    assert "Operation not permitted: 'refused'" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -939,7 +1021,7 @@ def test_cvmfs_cache_opens_home_and_keeps_group_inheritance(
     monkeypatch.setattr(
         module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid(), pw_gid=0)
     )
-    monkeypatch.setattr(module.os, "fchown", lambda *_: None)
+    record_owner_changes(module, monkeypatch)
 
     module.prepare_cvmfs_cache(home)
 
@@ -952,7 +1034,6 @@ def test_cvmfs_cache_changes_owner_when_home_mode_cannot_change(
     module, _ = security
     home = tmp_path / "home"
     home.mkdir()
-    changed = []
 
     def refuse_chmod(*_args, **_kwargs):
         raise PermissionError(errno.EPERM, "Operation not permitted")
@@ -961,13 +1042,11 @@ def test_cvmfs_cache_changes_owner_when_home_mode_cannot_change(
         module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid() + 42, pw_gid=0)
     )
     monkeypatch.setattr(module.os, "chmod", refuse_chmod)
-    monkeypatch.setattr(
-        module.os, "fchown", lambda descriptor, *_: changed.append(os.fstat(descriptor).st_ino)
-    )
+    changes = record_owner_changes(module, monkeypatch)
 
     assert module.cvmfs_cache_command(home) == 0
 
-    assert changed == [(home / "cvmfs_cache").stat().st_ino]
+    assert {inode for inode, *_ in changes} == inodes(home / "cvmfs_cache")
     assert "[WARN] Could not make" in capsys.readouterr().err
 
 
@@ -999,15 +1078,12 @@ def test_cvmfs_cache_refuses_symlink_and_non_directory_without_traceback(
     monkeypatch.setattr(
         module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cvmfs_uid, pw_gid=cvmfs_uid)
     )
-
-    def unexpected_chown(*args, **kwargs):
-        pytest.fail("Invalid CVMFS cache path must not trigger ownership changes")
-
-    monkeypatch.setattr(module.os, "fchown", unexpected_chown)
+    changes = record_owner_changes(module, monkeypatch)
     rc = module.cvmfs_cache_command(home)
 
     captured = capsys.readouterr()
     assert rc == 1
+    assert changes == []
     assert "[WARN]" in captured.err
     assert "Traceback" not in captured.err
     assert stat.S_IMODE(home.stat().st_mode) == 0o700
@@ -1046,78 +1122,61 @@ def test_cvmfs_cache_replaced_by_symlink_after_open_leaves_target_unchanged(
             cache.symlink_to(outside, target_is_directory=True)
         return descriptor
 
-    changed = set()
     monkeypatch.setattr(module.os, "open", swap_after_cache_open)
-    monkeypatch.setattr(
-        module.os, "fchown", lambda descriptor, *_: changed.add(os.fstat(descriptor).st_ino)
-    )
+    changes = record_owner_changes(module, monkeypatch)
 
     module.prepare_cvmfs_cache(home)
 
     assert replaced
     assert cache.is_symlink()
-    assert changed == {moved.stat().st_ino, (moved / "entry").stat().st_ino}
-    assert outside.stat().st_ino not in changed
-    assert sentinel.stat().st_ino not in changed
+    assert {inode for inode, *_ in changes} == inodes(moved, moved / "entry")
 
 
-@pytest.mark.parametrize(
-    "race",
-    ["vanish-before-stat", "vanish-before-open", "swap-to-symlink", "swap-to-hardlink"],
-)
+@pytest.mark.parametrize("kind", ["file", "directory"])
+@pytest.mark.parametrize("race", ["vanish", "symlink", "hardlink", "fifo"])
 def test_cvmfs_cache_skips_entries_that_vanish_or_change_during_walk(
-    security, tmp_path, monkeypatch, capsys, race
+    security, tmp_path, monkeypatch, capsys, race, kind
 ):
     module, _ = security
     home = tmp_path / "home"
     cache = home / "cvmfs_cache"
     cache.mkdir(parents=True)
     racing = cache / "racing"
-    racing.write_text("transient\n")
+    if kind == "file":
+        racing.write_text("transient\n")
+    else:
+        racing.mkdir()
     stable = cache / "stable"
     stable.write_text("keep\n")
     outside = tmp_path / "outside"
     outside.write_text("private\n")
-
-    cvmfs_uid = os.getuid() + 42
     monkeypatch.setattr(
-        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cvmfs_uid, pw_gid=cvmfs_uid)
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid() + 42, pw_gid=0)
     )
-    orig_stat = os.stat
-    orig_open = os.open
+    original = racing.lstat().st_ino
+    real_open = os.open
 
-    def racing_stat(path, *args, **kwargs):
-        if race == "vanish-before-stat" and path == "racing" and racing.exists():
+    def replace_before_open(path, flags, *args, **kwargs):
+        if path == "racing" and racing.is_dir() and not racing.is_symlink():
+            racing.rmdir()
+        elif path == "racing" and racing.exists() and racing.lstat().st_ino == original:
             racing.unlink()
-        return orig_stat(path, *args, **kwargs)
-
-    def racing_open(path, flags, *args, **kwargs):
-        if path == "racing":
-            if race == "vanish-before-open" and racing.exists():
-                racing.unlink()
-            elif race == "swap-to-symlink" and not racing.is_symlink():
-                racing.unlink()
+        if path == "racing" and not os.path.lexists(racing):
+            if race == "symlink":
                 racing.symlink_to(outside)
-            elif race == "swap-to-hardlink" and racing.stat().st_nlink == 1:
-                racing.unlink()
+            elif race == "hardlink":
                 os.link(outside, racing)
-        return orig_open(path, flags, *args, **kwargs)
+            elif race == "fifo":
+                os.mkfifo(racing)
+        return real_open(path, flags, *args, **kwargs)
 
-    changed = set()
-    monkeypatch.setattr(module.os, "stat", racing_stat)
-    monkeypatch.setattr(module.os, "open", racing_open)
-    monkeypatch.setattr(
-        module.os, "fchown", lambda descriptor, *_: changed.add(os.fstat(descriptor).st_ino)
-    )
+    monkeypatch.setattr(module.os, "open", replace_before_open)
+    changes = record_owner_changes(module, monkeypatch)
 
-    rc = module.cvmfs_cache_command(home)
+    assert module.cvmfs_cache_command(home) == 0
 
-    captured = capsys.readouterr()
-    assert rc == 0
-    assert "Traceback" not in captured.err
-    assert changed == {cache.stat().st_ino, stable.stat().st_ino}
-    assert outside.stat().st_ino not in changed
-    assert not captured.err
+    assert {inode for inode, *_ in changes} == inodes(cache, stable)
+    assert not capsys.readouterr().err
 
 
 def test_cvmfs_cache_leaves_mounts_below_it_alone(security, tmp_path, monkeypatch):
@@ -1138,14 +1197,11 @@ def test_cvmfs_cache_leaves_mounts_below_it_alone(security, tmp_path, monkeypatc
     monkeypatch.setattr(
         module, "mount_id", lambda descriptor: os.fstat(descriptor).st_ino in other_mount
     )
-    changed = set()
-    monkeypatch.setattr(
-        module.os, "fchown", lambda descriptor, *_: changed.add(os.fstat(descriptor).st_ino)
-    )
+    changes = record_owner_changes(module, monkeypatch)
 
     assert module.cvmfs_cache_command(home) == 0
 
-    assert changed == {path.stat().st_ino for path in (cache, cache / "work", own_file)}
+    assert {inode for inode, *_ in changes} == inodes(cache, cache / "work", own_file)
 
 
 def test_mount_id_tells_mounts_apart(security, tmp_path):

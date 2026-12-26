@@ -177,40 +177,51 @@ def mount_id(descriptor):
     return fields[fields.index("mnt_id:") + 1]
 
 
-def chown_tree(descriptor, uid, gid, *, one_mount=False):
+def chown_entry(name, directory, uid, gid, mount):
+    """Change the owner of a directory, or of a file without other hard links."""
+    try:
+        # O_PATH works without permission to read the entry, and does not wait for a named pipe.
+        entry = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
+    except FileNotFoundError:
+        return  # It was removed after it was listed.
+    try:
+        metadata = os.fstat(entry)
+        if not stat.S_ISDIR(metadata.st_mode) and not (
+            stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+        ):
+            return
+        if (metadata.st_uid, metadata.st_gid) == (uid, gid):
+            return
+        if mount is not None and mount_id(entry) != mount:
+            return
+        # fchown does not accept an O_PATH descriptor. This path always leads to the open entry.
+        os.chown(f"/proc/self/fd/{entry}", uid, gid)
+    finally:
+        os.close(entry)
+
+
+def chown_tree(descriptor, uid, gid, *, one_mount=False, onerror=None):
     """Change the owner of an open directory and its content without following links.
 
     The directory itself changes last, so an interrupted run is repeated.
     With one_mount, leave everything that is mounted below the directory alone.
+    With onerror, report each entry that fails and continue. Without it, raise the
+    first failed change and ignore directories that cannot be listed, like os.fwalk.
     """
     mount = mount_id(descriptor) if one_mount else None
-    for _, _, files, directory in os.fwalk(".", topdown=False, follow_symlinks=False, dir_fd=descriptor):
+    walk = os.fwalk(".", topdown=False, onerror=onerror, follow_symlinks=False, dir_fd=descriptor)
+    for _, directories, files, directory in walk:
         if one_mount and mount_id(directory) != mount:
             continue
-        for name in files:
+        for name in directories + files:
             try:
-                metadata = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-                    continue
-                if (metadata.st_uid, metadata.st_gid) == (uid, gid):
-                    continue
-                file_descriptor = os.open(
-                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory,
-                )
+                chown_entry(name, directory, uid, gid, mount)
             except OSError as error:
-                # The entry was removed or replaced after it was listed.
-                if error.errno in {errno.ENOENT, errno.ELOOP, errno.ENXIO}:
-                    continue
-                raise
-            try:
-                metadata = os.fstat(file_descriptor)
-                if one_mount and mount_id(file_descriptor) != mount:
-                    continue
-                if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
-                    os.fchown(file_descriptor, uid, gid)
-            finally:
-                os.close(file_descriptor)
-        os.fchown(directory, uid, gid)
+                error.filename = name
+                if onerror is None:
+                    raise
+                onerror(error)
+    os.fchown(descriptor, uid, gid)
 
 
 def prepare_neurocommand(account):
@@ -252,7 +263,18 @@ def prepare_cvmfs_cache(home):
                 os.chmod(".", mode & (stat.S_ISUID | stat.S_ISGID) | 0o755, dir_fd=home_descriptor)
             except OSError as error:
                 print(f"[WARN] Could not make {home} accessible to CVMFS: {error}", file=sys.stderr)
-            chown_tree(descriptor, pwd.getpwnam("cvmfs").pw_uid, 0, one_mount=True)
+            failure = None
+
+            def keep_first(error):
+                nonlocal failure
+                # CVMFS may remove entries during the walk.
+                if failure is None and not isinstance(error, FileNotFoundError):
+                    failure = error
+
+            owner = pwd.getpwnam("cvmfs").pw_uid
+            chown_tree(descriptor, owner, 0, one_mount=True, onerror=keep_first)
+            if failure:
+                raise failure
         finally:
             os.close(descriptor)
     finally:
