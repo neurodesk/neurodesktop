@@ -33,6 +33,30 @@ def test_startup_script_prunes_extension_bloat_and_vsix_trash():
     assert "code_server_ready.py --prune-vsix-trash" in script
 
 
+def test_codeserver_extension_install_waits_for_jupyter(tmp_path):
+    """Background extension installs wait for Jupyter readiness to avoid boot contention."""
+    script = _startup_script_path().read_text(encoding="utf-8")
+    start = script.index("ensure_codeserver_extensions_after_jupyter() {")
+    end = script.index("\nensure_codeserver_extensions_after_jupyter &", start)
+    func = script[start:end]
+
+    order_log = tmp_path / "order.log"
+    fake_wait = tmp_path / "wait_for_jupyter.py"
+    fake_wait.write_text(
+        f"with open({str(order_log)!r}, 'a', encoding='utf-8') as f: f.write('wait\\n')\n",
+        encoding="utf-8",
+    )
+    driver = tmp_path / "driver.sh"
+    driver.write_text(
+        func.replace("/opt/neurodesktop/wait_for_jupyter.py", str(fake_wait))
+        + f"\nensure_codeserver_extensions() {{ echo install >> '{order_log}'; }}\n"
+        + "ensure_codeserver_extensions_after_jupyter\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["bash", str(driver)], check=True, timeout=15)
+    assert order_log.read_text(encoding="utf-8").splitlines() == ["wait", "install"]
+
+
 def test_default_vscode_settings_disable_extension_auto_updates():
     """Verify default code-server settings disable background extension auto-updates."""
     settings_path = resolve_source(

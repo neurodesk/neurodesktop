@@ -74,6 +74,7 @@ is_apptainer_runtime() {
 # kernels under /opt/conda are wrapped at image build time; this catches
 # kernels installed into HOME after the image is built (e.g. via
 # `python -m ipykernel install --user --name myenv`).
+if [ -d "${HOME}/.local/share/jupyter/kernels" ] || { [ -n "${JUPYTER_DATA_DIR:-}" ] && [ -d "${JUPYTER_DATA_DIR}/kernels" ]; }; then
 python3 - <<'PY' 2>/dev/null || true
 import json, os
 from pathlib import Path
@@ -105,6 +106,7 @@ for root in candidate_roots:
         except OSError:
             pass
 PY
+fi
 
 sanitize_jupyterlab_workspaces() {
     local workspace_dir="${HOME}/.jupyter/lab/workspaces"
@@ -309,7 +311,20 @@ ensure_codeserver_extensions() {
     fi
 }
 
-ensure_codeserver_extensions &
+ensure_codeserver_extensions_after_jupyter() {
+    # Wait until Jupyter answers HTTP so first-run VS Code extension downloads
+    # and extractions do not contend with JupyterLab startup for CPU and I/O.
+    if [ -f /opt/neurodesktop/wait_for_jupyter.py ]; then
+        local -a wait_py=(python3)
+        if [ -x /usr/bin/python3 ]; then
+            wait_py=(/usr/bin/python3 -I)
+        fi
+        "${wait_py[@]}" /opt/neurodesktop/wait_for_jupyter.py >/dev/null 2>&1 || true
+    fi
+    ensure_codeserver_extensions
+}
+
+ensure_codeserver_extensions_after_jupyter &
 
 # Conda shell hooks are already provided by the base image/defaults.
 # Avoid mutating shell config on each startup.

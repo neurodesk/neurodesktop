@@ -221,11 +221,48 @@ setup_git_config() {
 migrate_lightcone_plugins() {
     local helper="/opt/neurodesktop/migrate_lightcone_plugins.py"
     local py_bin=""
+    local needs_migration=0
+    local retired_dir candidate
 
     if [ ! -f "$helper" ]; then
         return 0
     fi
-    if [ -x /opt/conda/bin/python ]; then
+
+    for retired_dir in \
+        "${HOME_DIR}/.config/opencode/skills/assess-reproducibility" \
+        "${HOME_DIR}/.config/opencode/skills/reproduce" \
+        "${HOME_DIR}/.config/opencode/skills/figure-comparison" \
+        "${HOME_DIR}/.claude/plugins/cache/lightcone-research/reproduction" \
+        "${HOME_DIR}/.codex/plugins/cache/lightcone-research/reproduction"
+    do
+        if [ -d "$retired_dir" ] && [ ! -L "$retired_dir" ]; then
+            needs_migration=1
+            break
+        fi
+    done
+
+    if [ "$needs_migration" -eq 0 ]; then
+        for candidate in \
+            "${HOME_DIR}/.claude/settings.json" \
+            "${HOME_DIR}/.claude/plugins/installed_plugins.json" \
+            "${HOME_DIR}/.codex/config.toml" \
+            "${HOME_DIR}/.config/opencode/plugins/lightcone-hooks.js"
+        do
+            if [ -f "$candidate" ] && [ ! -L "$candidate" ] \
+                && grep -qF "reproduction" "$candidate" 2>/dev/null; then
+                needs_migration=1
+                break
+            fi
+        done
+    fi
+
+    if [ "$needs_migration" -eq 0 ]; then
+        return 0
+    fi
+
+    if [ -x /usr/bin/python3 ]; then
+        py_bin="/usr/bin/python3"
+    elif [ -x /opt/conda/bin/python ]; then
         py_bin="/opt/conda/bin/python"
     elif command -v python3 >/dev/null 2>&1; then
         py_bin="$(command -v python3)"

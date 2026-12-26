@@ -1926,7 +1926,11 @@ WORKDIR "/home/${NB_USER}"
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/opt/neurodesktop/entrypoint.sh"]
 CMD ["start-notebook.py"]
 
-HEALTHCHECK --interval=1m --timeout=1s --start-period=3s --retries=3 CMD /usr/bin/python3 -I /opt/neurodesktop/glass/healthcheck.py || exit 1
+# Allow a slow cold first start (up to 5m) to remain "starting" instead of
+# flipping to "unhealthy", poll every 5s during start-period so healthy
+# containers report ready promptly, and give docker_healthcheck.py (which
+# invokes `jupyter --runtime-dir` + HTTP) enough timeout headroom under load.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5m --start-interval=5s --retries=3 CMD /usr/bin/python3 -I /opt/neurodesktop/glass/healthcheck.py || exit 1
 
 # Image metadata
 ARG BASE_IMAGE_TAG

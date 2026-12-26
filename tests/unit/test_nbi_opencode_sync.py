@@ -544,6 +544,39 @@ def test_boot_sync_writes_config_without_contacting_running_server(tmp_path):
         server.server_close()
 
 
+def test_nbi_boot_fast_path_skips_redundant_python_on_default_synced_home(tmp_path):
+    """A synced default home with no API/MCP tokens avoids spawning Python."""
+    import shlex
+    import sys
+
+    test_script, home_dir = make_nbi_setup_sandbox(tmp_path)
+    run_nbi_setup(test_script, home_dir, "--no-refresh")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    counter = tmp_path / "py_calls"
+    wrapper = bin_dir / "python3"
+    wrapper.write_text(
+        f"#!/bin/bash\necho called >> {shlex.quote(str(counter))}\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    env = {**os.environ, "HOME": str(home_dir), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    for name in ("NEURODESK_API_KEY", "BR_MCP_TOKEN", "JUPYTER_RUNTIME_DIR"):
+        env.pop(name, None)
+    result = subprocess.run(
+        ["bash", str(test_script), "--no-refresh"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not counter.exists(), f"Unexpected Python launches: {counter.read_text()}"
+
+
 # --- Mirroring the OpenCode selection: wrapper contract ----------------------
 
 

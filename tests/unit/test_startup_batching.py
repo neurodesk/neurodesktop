@@ -35,11 +35,61 @@ def sanitizer():
 
 def kernel_spec_wrapper():
     script = source("jupyterlab_startup.sh")
-    start = script.index("python3 - <<'PY' 2>/dev/null || true")
-    end = script.index("\nPY\n\nsanitize_jupyterlab_workspaces()", start) + len(
-        "\nPY"
+    start = script.index('if [ -d "${HOME}/.local/share/jupyter/kernels" ]')
+    end = script.index("\nPY\nfi\n\nsanitize_jupyterlab_workspaces()", start) + len(
+        "\nPY\nfi"
     )
     return script[start:end]
+
+
+def test_kernel_spec_wrapper_skips_python_when_no_user_kernels_exist(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    counter = tmp_path / "calls"
+    python = bin_dir / "python3"
+    python.write_text(
+        f'#!/bin/bash\necho called >> {shlex.quote(str(counter))}\n'
+        f'exec {shlex.quote(sys.executable)} "$@"\n'
+    )
+    python.chmod(0o755)
+
+    shell(
+        kernel_spec_wrapper(),
+        home,
+        PATH=f"{bin_dir}:{os.environ['PATH']}",
+        JUPYTER_DATA_DIR=str(tmp_path / "absent-data"),
+    )
+
+    assert not counter.exists()
+
+
+def test_lightcone_migration_skips_python_on_clean_home_and_runs_when_needed(tmp_path):
+    script = source("restore_home_defaults.sh").rsplit("\nrestore_defaults", 1)[0]
+    helper = tmp_path / "migrate_lightcone_plugins.py"
+    marker = tmp_path / "migrated"
+    helper.write_text(
+        f"import pathlib, sys\npathlib.Path({str(marker)!r}).write_text(' '.join(sys.argv[1:]))\n"
+    )
+    patched = script.replace(
+        'local helper="/opt/neurodesktop/migrate_lightcone_plugins.py"',
+        f"local helper={shlex.quote(str(helper))}",
+    )
+
+    clean_home = tmp_path / "clean-home"
+    clean_home.mkdir()
+    shell(patched + "\nmigrate_lightcone_plugins", clean_home)
+    assert not marker.exists()
+
+    legacy_home = tmp_path / "legacy-home"
+    (legacy_home / ".claude").mkdir(parents=True)
+    (legacy_home / ".claude/settings.json").write_text(
+        '{"enabledPlugins": {"reproduction@lightcone-research": true}}\n'
+    )
+    shell(patched + "\nmigrate_lightcone_plugins", legacy_home)
+    assert marker.exists()
+    assert str(legacy_home) in marker.read_text()
 
 
 @pytest.mark.parametrize(
