@@ -171,35 +171,85 @@ def prepare_storage(home, shared=None):
         print("[WARN] Existing root storage was preserved; it could not be linked to the home directory.", file=sys.stderr)
 
 
-def prepare_neurocommand(account):
-    metadata = NEUROCOMMAND.lstat()
-    if not stat.S_ISDIR(metadata.st_mode):
+def chown_tree(descriptor, uid, gid):
+    """Change the owner of an open directory and its content without following links.
+
+    The directory itself changes last, so an interrupted run is repeated.
+    """
+    metadata = os.fstat(descriptor)
+    if (metadata.st_uid, metadata.st_gid) == (uid, gid):
         return
-    if (metadata.st_uid, metadata.st_gid) == (account.pw_uid, account.pw_gid):
+    for _, _, files, directory in os.fwalk(".", topdown=False, follow_symlinks=False, dir_fd=descriptor):
+        for name in files:
+            try:
+                metadata = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                    continue
+                file_descriptor = os.open(
+                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory,
+                )
+            except OSError as error:
+                # The entry was removed or replaced after it was listed.
+                if error.errno in {errno.ENOENT, errno.ELOOP, errno.ENXIO}:
+                    continue
+                raise
+            try:
+                metadata = os.fstat(file_descriptor)
+                if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
+                    os.fchown(file_descriptor, uid, gid)
+            finally:
+                os.close(file_descriptor)
+        os.fchown(directory, uid, gid)
+
+
+def prepare_neurocommand(account):
+    if not stat.S_ISDIR(NEUROCOMMAND.lstat().st_mode):
         return
     descriptor = os.open(NEUROCOMMAND, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        for _, _, files, directory in os.fwalk(".", topdown=False, follow_symlinks=False, dir_fd=descriptor):
-            for name in files:
-                metadata = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
-                    try:
-                        file_descriptor = os.open(
-                            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory,
-                        )
-                    except OSError as error:
-                        if error.errno == errno.ELOOP:
-                            continue
-                        raise
-                    try:
-                        metadata = os.fstat(file_descriptor)
-                        if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
-                            os.fchown(file_descriptor, account.pw_uid, account.pw_gid)
-                    finally:
-                        os.close(file_descriptor)
-            os.fchown(directory, account.pw_uid, account.pw_gid)
+        chown_tree(descriptor, account.pw_uid, account.pw_gid)
     finally:
         os.close(descriptor)
+
+
+def prepare_cvmfs_cache(home):
+    """Create HOME/cvmfs_cache for cvmfs:root. Return False if it is not a real directory."""
+    # HOME itself may be a link supplied by the runtime, as in Kasm.
+    home_descriptor = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            os.mkdir("cvmfs_cache", 0o755, dir_fd=home_descriptor)
+        except FileExistsError:
+            pass
+        try:
+            descriptor = os.open(
+                "cvmfs_cache", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=home_descriptor,
+            )
+        except OSError as error:
+            if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+                return False
+            raise
+        try:
+            # The cvmfs user has to reach the cache through HOME.
+            os.fchmod(home_descriptor, 0o755)
+            chown_tree(descriptor, pwd.getpwnam("cvmfs").pw_uid, 0)
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(home_descriptor)
+    return True
+
+
+def cvmfs_cache_command(home):
+    """Return 1 only if CVMFS must not use the cache path."""
+    try:
+        if not prepare_cvmfs_cache(home):
+            print(f"[WARN] Refusing CVMFS cache {home}/cvmfs_cache: it is a link or not a directory.", file=sys.stderr)
+            return 1
+    except (OSError, LookupError) as error:
+        # Some home file systems do not support ownership changes. CVMFS may still work.
+        print(f"[WARN] Could not fully prepare CVMFS cache {home}/cvmfs_cache: {error}", file=sys.stderr)
+    return 0
 
 
 def main():
@@ -227,4 +277,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["cvmfs-cache"]:
+        raise SystemExit(cvmfs_cache_command(*sys.argv[2:]))
     main()

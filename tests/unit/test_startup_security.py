@@ -1,8 +1,10 @@
 import base64
+import errno
 import json
 import os
 import pwd
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -817,6 +819,308 @@ def test_neurocommand_ownership_rechecks_opened_file(security, tmp_path, monkeyp
     assert changed == {checkout.stat().st_ino}
     assert outside.read_text() == "private\n"
     assert calls == []
+
+
+@pytest.mark.parametrize("linked_home", [False, True], ids=["direct-home", "symlinked-home"])
+def test_cvmfs_cache_creates_directory_sets_home_mode_and_chowns_descriptors(
+    security, tmp_path, monkeypatch, linked_home
+):
+    module, _ = security
+    real_home = tmp_path / "real-home"
+    real_home.mkdir()
+    real_home.chmod(0o700)
+    if linked_home:
+        home = tmp_path / "linked-home"
+        home.symlink_to(real_home, target_is_directory=True)
+    else:
+        home = real_home
+    cvmfs_uid = os.getuid() + 42
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cvmfs_uid, pw_gid=cvmfs_uid)
+    )
+    recorded = []
+
+    def record_chown(descriptor, uid, gid):
+        recorded.append((os.fstat(descriptor).st_ino, uid, gid))
+
+    monkeypatch.setattr(module.os, "fchown", record_chown)
+    module.prepare_cvmfs_cache(home)
+
+    cache = real_home / "cvmfs_cache"
+    assert cache.is_dir() and not cache.is_symlink()
+    assert stat.S_IMODE(real_home.stat().st_mode) == 0o755
+    assert recorded == [(cache.stat().st_ino, cvmfs_uid, 0)]
+
+
+def test_cvmfs_cache_existing_tree_chowns_bottom_up_and_skips_links(
+    security, tmp_path, monkeypatch
+):
+    module, _ = security
+    home = tmp_path / "home"
+    cache = home / "cvmfs_cache"
+    nested = cache / "00"
+    nested.mkdir(parents=True)
+    nested_file = nested / "entry"
+    nested_file.write_text("cached\n")
+    top_file = cache / "top.dat"
+    top_file.write_text("meta\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "sentinel"
+    sentinel.write_text("private\n")
+    (cache / "dir-link").symlink_to(outside, target_is_directory=True)
+    (cache / "file-link").symlink_to(sentinel)
+    os.link(sentinel, cache / "hard-link")
+
+    cvmfs_uid = os.getuid() + 42
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cvmfs_uid, pw_gid=cvmfs_uid)
+    )
+    order = []
+
+    def record_chown(descriptor, uid, gid):
+        assert (uid, gid) == (cvmfs_uid, 0)
+        order.append(os.fstat(descriptor).st_ino)
+
+    monkeypatch.setattr(module.os, "fchown", record_chown)
+    module.prepare_cvmfs_cache(home)
+
+    expected = {path.stat().st_ino for path in (cache, nested, nested_file, top_file)}
+    assert set(order) == expected
+    assert order[-1] == cache.stat().st_ino
+    assert order.index(nested_file.stat().st_ino) < order.index(nested.stat().st_ino)
+    assert outside.stat().st_ino not in order
+    assert sentinel.stat().st_ino not in order
+
+
+def test_cvmfs_cache_matching_owner_skips_walk_and_sets_home_mode(
+    security, tmp_path, monkeypatch
+):
+    module, _ = security
+    home = tmp_path / "home"
+    cache = home / "cvmfs_cache"
+    cache.mkdir(parents=True)
+    (cache / "entry").write_text("cached\n")
+    home.chmod(0o700)
+    cache_ino = cache.stat().st_ino
+    cvmfs_uid = os.getuid()
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cvmfs_uid, pw_gid=0)
+    )
+    orig_fstat = os.fstat
+
+    def matching_fstat(descriptor):
+        info = orig_fstat(descriptor)
+        if info.st_ino == cache_ino:
+            return SimpleNamespace(
+                st_mode=info.st_mode,
+                st_ino=info.st_ino,
+                st_dev=info.st_dev,
+                st_nlink=info.st_nlink,
+                st_uid=cvmfs_uid,
+                st_gid=0,
+            )
+        return info
+
+    monkeypatch.setattr(module.os, "fstat", matching_fstat)
+
+    def unexpected_chown(*args, **kwargs):
+        pytest.fail("Cache directory with matching cvmfs:root owner must not be walked again")
+
+    monkeypatch.setattr(module.os, "fchown", unexpected_chown)
+    module.prepare_cvmfs_cache(home)
+    assert stat.S_IMODE(home.stat().st_mode) == 0o755
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["symlink-dir", "symlink-dangling", "file", "fifo"],
+)
+def test_cvmfs_cache_refuses_symlink_and_non_directory_without_traceback(
+    security, tmp_path, monkeypatch, capsys, kind
+):
+    module, _ = security
+    home = tmp_path / "home"
+    home.mkdir()
+    home.chmod(0o700)
+    cache = home / "cvmfs_cache"
+    outside = tmp_path / "outside"
+    if kind == "symlink-dir":
+        outside.mkdir()
+        (outside / "sentinel").write_text("keep\n")
+        cache.symlink_to(outside, target_is_directory=True)
+    elif kind == "symlink-dangling":
+        cache.symlink_to(outside)
+    elif kind == "file":
+        cache.write_text("not a dir\n")
+    else:
+        os.mkfifo(cache)
+
+    cvmfs_uid = os.getuid() + 42
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cvmfs_uid, pw_gid=cvmfs_uid)
+    )
+
+    def unexpected_chown(*args, **kwargs):
+        pytest.fail("Invalid CVMFS cache path must not trigger ownership changes")
+
+    monkeypatch.setattr(module.os, "fchown", unexpected_chown)
+    rc = module.cvmfs_cache_command(home)
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "[WARN]" in captured.err
+    assert "Traceback" not in captured.err
+    assert stat.S_IMODE(home.stat().st_mode) == 0o700
+    if kind == "symlink-dangling":
+        assert not outside.exists()
+
+
+def test_cvmfs_cache_replaced_by_symlink_after_open_leaves_target_unchanged(
+    security, tmp_path, monkeypatch
+):
+    module, _ = security
+    home = tmp_path / "home"
+    cache = home / "cvmfs_cache"
+    cache.mkdir(parents=True)
+    entry = cache / "entry"
+    entry.write_text("cached\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "sentinel"
+    sentinel.write_text("private\n")
+    moved = home / "moved_cache"
+
+    cvmfs_uid = os.getuid() + 42
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cvmfs_uid, pw_gid=cvmfs_uid)
+    )
+    orig_open = os.open
+    replaced = False
+
+    def swap_after_cache_open(path, flags, *args, **kwargs):
+        nonlocal replaced
+        descriptor = orig_open(path, flags, *args, **kwargs)
+        if not replaced and path == "cvmfs_cache":
+            replaced = True
+            cache.rename(moved)
+            cache.symlink_to(outside, target_is_directory=True)
+        return descriptor
+
+    changed = set()
+    monkeypatch.setattr(module.os, "open", swap_after_cache_open)
+    monkeypatch.setattr(
+        module.os, "fchown", lambda descriptor, *_: changed.add(os.fstat(descriptor).st_ino)
+    )
+
+    module.prepare_cvmfs_cache(home)
+
+    assert replaced
+    assert cache.is_symlink()
+    assert changed == {moved.stat().st_ino, (moved / "entry").stat().st_ino}
+    assert outside.stat().st_ino not in changed
+    assert sentinel.stat().st_ino not in changed
+
+
+@pytest.mark.parametrize(
+    "race",
+    ["vanish-before-stat", "vanish-before-open", "swap-to-symlink", "swap-to-hardlink"],
+)
+def test_cvmfs_cache_skips_entries_that_vanish_or_change_during_walk(
+    security, tmp_path, monkeypatch, capsys, race
+):
+    module, _ = security
+    home = tmp_path / "home"
+    cache = home / "cvmfs_cache"
+    cache.mkdir(parents=True)
+    racing = cache / "racing"
+    racing.write_text("transient\n")
+    stable = cache / "stable"
+    stable.write_text("keep\n")
+    outside = tmp_path / "outside"
+    outside.write_text("private\n")
+
+    cvmfs_uid = os.getuid() + 42
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cvmfs_uid, pw_gid=cvmfs_uid)
+    )
+    orig_stat = os.stat
+    orig_open = os.open
+
+    def racing_stat(path, *args, **kwargs):
+        if race == "vanish-before-stat" and path == "racing" and racing.exists():
+            racing.unlink()
+        return orig_stat(path, *args, **kwargs)
+
+    def racing_open(path, flags, *args, **kwargs):
+        if path == "racing":
+            if race == "vanish-before-open" and racing.exists():
+                racing.unlink()
+            elif race == "swap-to-symlink" and not racing.is_symlink():
+                racing.unlink()
+                racing.symlink_to(outside)
+            elif race == "swap-to-hardlink" and racing.stat().st_nlink == 1:
+                racing.unlink()
+                os.link(outside, racing)
+        return orig_open(path, flags, *args, **kwargs)
+
+    changed = set()
+    monkeypatch.setattr(module.os, "stat", racing_stat)
+    monkeypatch.setattr(module.os, "open", racing_open)
+    monkeypatch.setattr(
+        module.os, "fchown", lambda descriptor, *_: changed.add(os.fstat(descriptor).st_ino)
+    )
+
+    rc = module.cvmfs_cache_command(home)
+
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "Traceback" not in captured.err
+    assert changed == {cache.stat().st_ino, stable.stat().st_ino}
+    assert outside.stat().st_ino not in changed
+    assert not captured.err
+
+
+@pytest.mark.parametrize("problem", ["home-missing", "chown-unsupported", "no-cvmfs-user"])
+def test_cvmfs_cache_lets_the_mount_try_when_preparation_is_incomplete(
+    security, tmp_path, monkeypatch, capsys, problem
+):
+    module, _ = security
+    home = tmp_path / "home"
+    if problem != "home-missing":
+        home.mkdir()
+
+    def getpwnam(name):
+        if problem == "no-cvmfs-user":
+            raise KeyError(name)
+        return SimpleNamespace(pw_uid=os.getuid() + 42, pw_gid=0)
+
+    def unsupported_chown(*_args):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(module.pwd, "getpwnam", getpwnam)
+    monkeypatch.setattr(module.os, "fchown", unsupported_chown)
+
+    assert module.cvmfs_cache_command(home) == 0
+    assert "[WARN] Could not fully prepare CVMFS cache" in capsys.readouterr().err
+
+
+def test_cvmfs_cache_command_line_refuses_a_linked_directory(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "cvmfs_cache").symlink_to(outside, target_is_directory=True)
+
+    result = subprocess.run(
+        ["/usr/bin/python3", "-I", str(repo_path("config/jupyter/startup_security.py")),
+         "cvmfs-cache", str(home)],
+        capture_output=True, text=True, timeout=10,
+    )
+
+    assert result.returncode == 1
+    assert result.stderr.startswith("[WARN] Refusing CVMFS cache")
+    assert "Traceback" not in result.stderr
 
 
 @pytest.fixture

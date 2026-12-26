@@ -80,19 +80,24 @@ start_cvmfs() {
     fi
 
     # Needs to be kept in sync with config/cvmfs/default.local
-    CACHE_DIR="${HOME}/cvmfs_cache"
-    if [ -L "$CACHE_DIR" ]; then
-        echo "[deferred] [WARN] Refusing symlinked CVMFS cache directory at $CACHE_DIR"
-        _phase_end "cvmfs-mount"
-        return 0
-    fi
-    if [ ! -d "$CACHE_DIR" ]; then
-        echo "[deferred] Creating CVMFS cache directory at $CACHE_DIR"
-        mkdir -p "$CACHE_DIR"
-    fi
-    chmod 755 "${HOME}"
-    if [ "$EUID" -eq 0 ] || sudo -n true 2>/dev/null; then
-        chown -R cvmfs:root "$CACHE_DIR"
+    if [ "$EUID" -eq 0 ]; then
+        if ! /usr/bin/python3 -I /opt/neurodesktop/startup_security.py cvmfs-cache "${HOME:-/home/${NB_USER:-jovyan}}"; then
+            echo "[deferred] [WARN] Skipping the CVMFS mount without a usable cache directory."
+            _phase_end "cvmfs-mount"
+            return 0
+        fi
+    else
+        CACHE_DIR="${HOME}/cvmfs_cache"
+        if [ -L "$CACHE_DIR" ]; then
+            echo "[deferred] [WARN] Refusing symlinked CVMFS cache directory at $CACHE_DIR"
+            _phase_end "cvmfs-mount"
+            return 0
+        fi
+        if [ ! -d "$CACHE_DIR" ]; then
+            echo "[deferred] Creating CVMFS cache directory at $CACHE_DIR"
+            mkdir -p "$CACHE_DIR"
+        fi
+        chmod 755 "${HOME}"
     fi
 
     # Try autofs or external mount first

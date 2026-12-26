@@ -206,6 +206,8 @@ mark mount /usr/bin/mount
 mark true /usr/bin/true
 mark curl /usr/bin/curl
 mark chown /usr/bin/chown
+mark chmod /usr/bin/chmod
+mark runuser /usr/sbin/runuser
 
 mkdir -p /opt/conda/etc/conda/activate.d
 cat > /opt/conda/etc/conda/activate.d/zz-nd-root-check.sh <<'ACTIVATE_MARKER'
@@ -222,6 +224,25 @@ if ! printf '%s\n' "$control_log" | grep -qx 'uid=0 id'; then
     exit 1
 fi
 docker exec -u jovyan "$test_container" /bin/sh -eu -c ': > /opt/conda/nd-marker/log'
+
+# Link ~/.vnc to a root-owned directory and give ~/.bashrc to root. The restart
+# must leave the root-owned file alone, return ~/.bashrc to the notebook user with
+# its content, and still finish the user's startup tasks.
+docker exec -i -u root "$test_container" /bin/sh -eu -s setup-vnc-target <<'EOF'
+/usr/bin/mkdir -p /var/tmp/nd-vnc-marker
+/usr/bin/chmod 0755 /var/tmp/nd-vnc-marker
+printf 'marker\n' > /var/tmp/nd-vnc-marker/passwd
+/usr/bin/chmod 0644 /var/tmp/nd-vnc-marker/passwd
+printf 'export USER_SETTING=keep_me\n' > /home/jovyan/.bashrc
+/usr/bin/chown root:root /home/jovyan/.bashrc
+/usr/bin/chmod 0644 /home/jovyan/.bashrc
+/usr/bin/rm -rf /tmp/neurodesktop-jupyterlab-startup-*
+EOF
+
+docker exec -i -u jovyan "$test_container" /bin/sh -eu -s install-home-links <<'EOF'
+rm -rf /home/jovyan/.vnc
+ln -s /var/tmp/nd-vnc-marker /home/jovyan/.vnc
+EOF
 
 # /tmp survives a restart, so only a new file proves that the worker ran again.
 docker exec -u root "$test_container" /usr/bin/rm -f "$deferred_done"
@@ -245,6 +266,35 @@ if ! printf '%s\n' "$marker_log" | grep -Eq '^uid=[1-9][0-9]* activate\.d$'; the
     printf '%s\n' "$marker_log" >&2
     exit 1
 fi
+
+docker exec -i -u root "$test_container" /bin/sh -eu -s check-home-files <<'EOF'
+target_state=$(/usr/bin/stat -c '%a %u:%g' /var/tmp/nd-vnc-marker/passwd)
+if [ "$target_state" != "644 0:0" ]; then
+    echo "Unexpected mode or owner on symlinked .vnc target passwd: ${target_state}" >&2
+    exit 1
+fi
+if [ -L /home/jovyan/.bashrc ] || [ ! -f /home/jovyan/.bashrc ]; then
+    echo "Expected /home/jovyan/.bashrc to be a regular file after restart." >&2
+    exit 1
+fi
+jovyan_uid=$(/usr/bin/id -u jovyan)
+jovyan_gid=$(/usr/bin/id -g jovyan)
+bashrc_owner=$(/usr/bin/stat -c '%u:%g' /home/jovyan/.bashrc)
+if [ "$bashrc_owner" != "${jovyan_uid}:${jovyan_gid}" ]; then
+    echo "Unexpected /home/jovyan/.bashrc owner: ${bashrc_owner} (expected ${jovyan_uid}:${jovyan_gid})" >&2
+    exit 1
+fi
+for line in 'export USER_SETTING=keep_me' '# Neurodesk persistent bash history'; do
+    if ! /usr/bin/grep -qxF "$line" /home/jovyan/.bashrc; then
+        echo "Expected /home/jovyan/.bashrc to contain after restart: ${line}" >&2
+        exit 1
+    fi
+done
+if [ ! -f "/tmp/neurodesktop-jupyterlab-startup-${jovyan_uid}/done" ]; then
+    echo "Expected jupyterlab_startup.sh to complete after restart with linked ~/.vnc." >&2
+    exit 1
+fi
+EOF
 
 after_env=$(capture_jupyter_env)
 if [ "$before_env" != "$after_env" ]; then

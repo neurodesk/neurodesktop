@@ -4,7 +4,7 @@ description: CVMFS server selection and mount configuration, and the
   neurocommand CLI/module system for neuroimaging tools
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-18"
+last-reviewed: "2026-12-26"
 ---
 
 # CVMFS and Neurocommand
@@ -188,7 +188,11 @@ A benchmark measures this client's current network path and cannot guarantee
 that its winner will remain fastest for every object or future workload.
 
 Configuration lives in [`config/cvmfs/`](../../config/cvmfs/). CVMFS can be
-disabled with `CVMFS_DISABLE=true`. The Dockerfile pins both the CVMFS client
+disabled with `CVMFS_DISABLE=true`. The client keeps its cache in
+`cvmfs_cache` in the home directory. Root startup creates it and assigns it to
+the `cvmfs` user, as described in the
+[startup flow](../architecture.md#container-initialization-flow).
+The Dockerfile pins both the CVMFS client
 package and the repository bootstrap package. It downloads the bootstrap from
 the versioned upstream pool path and verifies it by SHA-256, so a moving
 `latest` alias cannot change or interrupt a reproducible build.

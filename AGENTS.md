@@ -96,6 +96,8 @@
   of live-server probes. Deferred CVMFS and Slurm run independently after the
   actual Jupyter endpoint answers; cover custom ports and base paths with the
   [startup regression tests](docs/testing.md#startup-performance-regressions).
+  Root hooks must not change files under `HOME`, where the notebook user can
+  replace any path; use `config/jupyter/prepare_home.sh`, which runs as that user.
   Keep root startup on system programs only and run
   `pytest tests/unit/test_root_startup_path.py` plus
   `bash scripts/verify_root_startup_path_image.sh IMAGE`.

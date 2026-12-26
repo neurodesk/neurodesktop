@@ -1,136 +1,337 @@
+"""Checkout tests for user-level home file preparation (config/jupyter/prepare_home.sh)."""
+
 import os
+from pathlib import Path
+import stat
 import subprocess
 import tempfile
-from pathlib import Path
 
 import pytest
 
 from testlib import repo_path
 
 
-def startup_bashrc(*, repair_home=False):
-    source = repo_path("config/jupyter/before_notebook.sh").read_text()
-    helpers = source[source.index("is_apptainer_runtime() {"):source.index("link_data_dir_if_present() {")]
-    writer = source[source.index("# Source custom scripts in .bashrc"):source.index("# Note: environment_variables.sh")]
-    return helpers + ("\nfix_home_ownership_if_needed\n" if repair_home else "") + writer
+PREPARE_HOME = repo_path("config/jupyter/prepare_home.sh")
+SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 
 
-def run_bashrc(home, *, prefix="", repair_home=False, euid=None, **env):
-    script = startup_bashrc(repair_home=repair_home)
-    if euid is not None:
-        # Bash makes EUID readonly; substitute only that input for portable branch coverage.
-        script = script.replace('"$EUID"', '"$TEST_EUID"')
-        env["TEST_EUID"] = str(euid)
+def _run_prepare_home(home, *, args=(), script=PREPARE_HOME, check=True, **env):
+    run_env = {
+        "PATH": SYSTEM_PATH,
+        "NB_USER": "jovyan",
+        **env,
+    }
+    if home is not None:
+        run_env["HOME"] = str(home)
     return subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eu", "-c", prefix + script],
-        env={"PATH": os.environ["PATH"], "HOME": str(home),
-             "NB_USER": "jovyan", "NB_UID": "1234", "NB_GID": "5678", **env},
-        capture_output=True, text=True, timeout=10, check=True,
+        ["/bin/bash", str(script), *args],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=check,
     )
 
 
-def test_root_bashrc_writer_requests_ownership_repair(tmp_path):
-    result = run_bashrc(tmp_path, euid=0, prefix='''
-chown() { printf '%s\\n' "$@" > "$HOME/chown-args"; }
-sudo() { echo unexpected-sudo >&2; exit 99; }
-''')
+@pytest.mark.parametrize("linked_home", [False, True], ids=["direct-home", "symlinked-home"])
+def test_prepare_home_creates_and_updates_bashrc_idempotently(tmp_path, linked_home):
+    real_home = tmp_path / "home with spaces"
+    real_home.mkdir()
+    if linked_home:
+        home = tmp_path / "linked-home"
+        home.symlink_to(real_home, target_is_directory=True)
+    else:
+        home = real_home
 
-    calls = tmp_path / "chown-args"
-    assert calls.exists(), "Root startup created .bashrc without repairing ownership"
-    assert calls.read_text().splitlines() == ["-h", "1234:5678", str(tmp_path / ".bashrc")]
-    assert "# Neurodesk persistent bash history" in (tmp_path / ".bashrc").read_text()
-    assert not result.stderr
+    first = _run_prepare_home(home)
+    bashrc = real_home / ".bashrc"
+    content = bashrc.read_text(encoding="utf-8")
+    assert not first.stderr
+    assert "if [ -f '/usr/share/module.sh' ]; then source /usr/share/module.sh; fi" in content
+    assert "# Neurodesk persistent bash history" in content
 
-
-@pytest.mark.parametrize("euid,marker", [
-    (1234, None),
-    (0, "APPTAINER_CONTAINER"), (0, "APPTAINER_NAME"), (0, "APPTAINER_COMMAND"),
-    (0, "SINGULARITY_CONTAINER"), (0, "SINGULARITY_NAME"), (0, "SINGULARITY_COMMAND"),
-])
-def test_bashrc_nonroot_and_apptainer_skip_chown_and_sudo(tmp_path, euid, marker):
-    env = {marker: "test-runtime"} if marker else {}
-    run_bashrc(tmp_path, euid=euid, prefix='''
-chown() { echo unexpected-chown >&2; exit 99; }
-sudo() { echo unexpected-sudo >&2; exit 99; }
-''', **env)
-
-    assert "# Neurodesk persistent bash history" in (tmp_path / ".bashrc").read_text()
+    os.utime(bashrc, ns=(100_000_000_000, 200_000_000_000))
+    before = bashrc.stat()
+    second = _run_prepare_home(home)
+    after = bashrc.stat()
+    assert not second.stderr
+    assert bashrc.read_text(encoding="utf-8") == content
+    assert (after.st_mtime_ns, after.st_ctime_ns) == (before.st_mtime_ns, before.st_ctime_ns)
 
 
-def test_bashrc_unsupported_chown_preserves_content_and_idempotency(tmp_path):
+def test_prepare_home_preserves_existing_bashrc_content_and_mode(tmp_path):
     bashrc = tmp_path / ".bashrc"
-    bashrc.write_text("export USER_SETTING=keep_me\n")
+    bashrc.write_text("export USER_SETTING=keep_me\n", encoding="utf-8")
     bashrc.chmod(0o640)
-    prefix = '''
-chown() { echo attempted >> "$HOME/chown-calls"; return 1; }
-sudo() { echo unexpected-sudo >&2; exit 99; }
-'''
 
-    first = run_bashrc(tmp_path, euid=0, prefix=prefix)
-    content = bashrc.read_text()
-    second = run_bashrc(tmp_path, euid=0, prefix=prefix)
+    _run_prepare_home(tmp_path)
+    content = bashrc.read_text(encoding="utf-8")
+    _run_prepare_home(tmp_path)
 
     assert content.startswith("export USER_SETTING=keep_me\n")
+    assert content.count("if [ -f '/usr/share/module.sh' ]; then source /usr/share/module.sh; fi") == 1
     assert content.count("# Neurodesk persistent bash history") == 1
-    assert content.count("then source /usr/share/module.sh; fi") == 1
-    assert bashrc.read_text() == content
-    assert bashrc.stat().st_mode & 0o777 == 0o640
-    assert (tmp_path / "chown-calls").read_text().splitlines() == ["attempted", "attempted"]
-    assert "[WARN]" in first.stdout
-    assert "[WARN]" in second.stdout
+    assert bashrc.read_text(encoding="utf-8") == content
+    assert stat.S_IMODE(bashrc.stat().st_mode) == 0o640
 
 
-@pytest.mark.skipif(os.geteuid() != 0, reason="Requires root for real numeric ownership changes")
-@pytest.mark.parametrize("uid,gid", [(1000, 100), (1234, 5678)])
-@pytest.mark.parametrize("existing", [False, True])
-def test_root_home_repair_then_bashrc_creation(tmp_path, uid, gid, existing):
-    home = tmp_path / "custom home"
-    home.mkdir()
-    bashrc = home / ".bashrc"
-    if existing:
-        bashrc.write_text("export USER_SETTING=keep_me\n")
-    sibling = home / "unrelated"
-    sibling.write_text("keep ownership")
-    sibling_owner = sibling.stat().st_uid, sibling.stat().st_gid
+@pytest.mark.parametrize("root_start", [True, False], ids=["root-start", "nonroot-start"])
+@pytest.mark.parametrize("dangling", [False, True], ids=["existing-target", "dangling-target"])
+def test_prepare_home_bashrc_symlink_behavior(tmp_path, root_start, dangling):
+    if not root_start and os.geteuid() == 0:
+        pytest.skip("Non-root symlink-following test requires an unprivileged runner")
 
-    run_bashrc(home, repair_home=True, NB_UID=str(uid), NB_GID=str(gid))
-
-    assert (home.stat().st_uid, home.stat().st_gid) == (uid, gid)
-    assert (bashrc.stat().st_uid, bashrc.stat().st_gid) == (uid, gid)
-    assert (sibling.stat().st_uid, sibling.stat().st_gid) == sibling_owner
-    if existing:
-        assert bashrc.read_text().startswith("export USER_SETTING=keep_me\n")
-    content = bashrc.read_text()
-    run_bashrc(home, repair_home=True, NB_UID=str(uid), NB_GID=str(gid))
-    assert bashrc.read_text() == content
-    assert (bashrc.stat().st_uid, bashrc.stat().st_gid) == (uid, gid)
-
-
-@pytest.mark.skipif(os.geteuid() != 0, reason="Requires root for real numeric ownership changes")
-def test_root_bashrc_repair_does_not_chown_symlink_target(tmp_path):
-    target = tmp_path / "shell-settings"
-    target.write_text("export USER_SETTING=keep_me\n")
-    target_owner = target.stat().st_uid, target.stat().st_gid
     home = tmp_path / "home"
     home.mkdir()
+    target = tmp_path / "shell-settings"
+    if not dangling:
+        target.write_text("export USER_SETTING=keep_me\n", encoding="utf-8")
+        target.chmod(0o640)
+        os.utime(target, ns=(100_000_000_000, 200_000_000_000))
+        before = target.stat()
     bashrc = home / ".bashrc"
     bashrc.symlink_to(target)
 
-    run_bashrc(home)
+    args = ("--no-follow-bashrc-symlink",) if root_start else ()
+    result = _run_prepare_home(home, args=args)
 
     assert bashrc.is_symlink()
-    assert (bashrc.lstat().st_uid, bashrc.lstat().st_gid) == (1234, 5678)
-    assert (target.stat().st_uid, target.stat().st_gid) == target_owner
-    assert target.read_text().startswith("export USER_SETTING=keep_me\n")
+    assert bashrc.readlink() == target
+    if root_start:
+        assert "[WARN]" in result.stdout
+        if dangling:
+            assert not target.exists()
+        else:
+            after = target.stat()
+            assert target.read_text(encoding="utf-8") == "export USER_SETTING=keep_me\n"
+            assert (after.st_mtime_ns, after.st_ctime_ns) == (
+                before.st_mtime_ns,
+                before.st_ctime_ns,
+            )
+    else:
+        assert target.is_file()
+        updated = target.read_text(encoding="utf-8")
+        assert "# Neurodesk persistent bash history" in updated
+        if not dangling:
+            assert updated.startswith("export USER_SETTING=keep_me\n")
+        _run_prepare_home(home)
+        assert target.read_text(encoding="utf-8") == updated
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["fifo", "directory", "symlink-to-fifo", "symlink-to-directory"],
+)
+@pytest.mark.parametrize("root_start", [True, False], ids=["root-start", "nonroot-start"])
+def test_prepare_home_skips_non_regular_bashrc_quickly(tmp_path, kind, root_start):
+    home = tmp_path / "home"
+    home.mkdir()
+    bashrc = home / ".bashrc"
+    if kind == "fifo":
+        os.mkfifo(bashrc)
+    elif kind == "directory":
+        bashrc.mkdir()
+    elif kind == "symlink-to-fifo":
+        fifo = tmp_path / "outside.fifo"
+        os.mkfifo(fifo)
+        bashrc.symlink_to(fifo)
+    else:
+        outside_dir = tmp_path / "outside-dir"
+        outside_dir.mkdir()
+        bashrc.symlink_to(outside_dir, target_is_directory=True)
+
+    args = ("--no-follow-bashrc-symlink",) if root_start else ()
+    result = _run_prepare_home(home, args=args)
+
+    assert "[WARN]" in result.stdout
+    if kind == "fifo":
+        assert stat.S_ISFIFO(bashrc.lstat().st_mode)
+    elif kind == "directory":
+        assert bashrc.is_dir() and not bashrc.is_symlink()
+    else:
+        assert bashrc.is_symlink()
+
+
+def _make_foreign_owner_script(tmp_path):
+    """Copy the script so that it treats every .bashrc as owned by another user."""
+    condition = '[ ! -O "$bashrc_file" ]'
+    source = PREPARE_HOME.read_text(encoding="utf-8")
+    assert source.count(condition) == 1
+    script = tmp_path / "prepare_home.sh"
+    script.write_text(source.replace(condition, "true"), encoding="utf-8")
+    return script
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Root can write to every file")
+def test_prepare_home_replaces_unwritable_bashrc_of_another_user(tmp_path):
+    script = _make_foreign_owner_script(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    bashrc = home / ".bashrc"
+    bashrc.write_text("export USER_SETTING=keep_me\n", encoding="utf-8")
+    bashrc.chmod(0o444)
+    old_inode = bashrc.stat().st_ino
+
+    _run_prepare_home(home, script=script)
+
+    assert bashrc.stat().st_ino != old_inode
+    assert stat.S_IMODE(bashrc.stat().st_mode) == 0o644
+    content = bashrc.read_text(encoding="utf-8")
+    assert content.startswith("export USER_SETTING=keep_me\n")
+    assert "# Neurodesk persistent bash history" in content
+    assert [path.name for path in home.glob(".bashrc*")] == [".bashrc"]
+
+    # A second start finds a writable file and leaves it in place.
+    new_inode = bashrc.stat().st_ino
+    _run_prepare_home(home, script=script)
+    assert bashrc.stat().st_ino == new_inode
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Root can read every file")
+def test_prepare_home_keeps_unreadable_bashrc_of_another_user(tmp_path):
+    script = _make_foreign_owner_script(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    bashrc = home / ".bashrc"
+    bashrc.write_text("export USER_SETTING=keep_me\n", encoding="utf-8")
+    bashrc.chmod(0o000)
+
+    result = _run_prepare_home(home, script=script, check=False)
+
+    assert result.returncode == 1
+    assert "[WARN] Failed to fix ownership" in result.stderr
+    assert [path.name for path in home.glob(".bashrc*")] == [".bashrc"]
+    bashrc.chmod(0o600)
+    assert bashrc.read_text(encoding="utf-8") == "export USER_SETTING=keep_me\n"
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="Requires root to change file owners")
+def test_prepare_home_as_notebook_user_repairs_root_owned_bashrc(tmp_path):
+    for parent in (tmp_path, *tmp_path.parents):
+        if not parent.stat().st_mode & stat.S_IXOTH:
+            pytest.skip("The notebook user cannot reach the test directory")
+    home = tmp_path / "home"
+    home.mkdir()
+    os.chown(home, 1234, 5678)
+    bashrc = home / ".bashrc"
+    bashrc.write_text("export USER_SETTING=keep_me\n", encoding="utf-8")
+    bashrc.chmod(0o644)
+
+    subprocess.run(
+        ["/usr/bin/setpriv", "--reuid=1234", "--regid=5678", "--clear-groups",
+         "/bin/bash", "-s", "--", "--no-follow-bashrc-symlink"],
+        input=PREPARE_HOME.read_text(encoding="utf-8"),
+        env={"PATH": SYSTEM_PATH, "HOME": str(home), "NB_USER": "jovyan"},
+        text=True, timeout=5, check=True,
+    )
+
+    assert (bashrc.stat().st_uid, bashrc.stat().st_gid) == (1234, 5678)
+    assert bashrc.read_text(encoding="utf-8").startswith("export USER_SETTING=keep_me\n")
+
+
+@pytest.mark.parametrize("linked_directory", [False, True], ids=["directory", "linked-directory"])
+def test_prepare_home_restricts_vnc_passwd(tmp_path, linked_directory):
+    home = tmp_path / "home"
+    home.mkdir()
+    vnc = home / ".vnc"
+    if linked_directory:
+        target = tmp_path / "vnc-files"
+        target.mkdir()
+        vnc.symlink_to(target, target_is_directory=True)
+    else:
+        vnc.mkdir()
+    passwd = vnc / "passwd"
+    passwd.write_text("secret\n", encoding="utf-8")
+    passwd.chmod(0o644)
+
+    _run_prepare_home(home)
+
+    assert stat.S_IMODE(passwd.stat().st_mode) == 0o600
+
+
+def test_prepare_home_leaves_linked_vnc_passwd_unchanged(tmp_path):
+    home = tmp_path / "home"
+    (home / ".vnc").mkdir(parents=True)
+    target = tmp_path / "outside"
+    target.write_text("keep\n", encoding="utf-8")
+    target.chmod(0o644)
+    (home / ".vnc/passwd").symlink_to(target)
+
+    _run_prepare_home(home)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+def test_prepare_home_reports_vnc_passwd_it_cannot_change(tmp_path):
+    home = tmp_path / "home"
+    (home / ".vnc").mkdir(parents=True)
+    (home / ".vnc/passwd").write_text("keep\n", encoding="utf-8")
+    (home / ".vnc/passwd").chmod(0o644)
+    commands = tmp_path / "commands"
+    commands.mkdir()
+    (commands / "chmod").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    (commands / "chmod").chmod(0o755)
+
+    result = _run_prepare_home(home, check=False, PATH=f"{commands}:{SYSTEM_PATH}")
+
+    assert result.returncode == 1
+    assert "[WARN] Failed to update permissions" in result.stderr
+    assert "# Neurodesk persistent bash history" in (home / ".bashrc").read_text(encoding="utf-8")
+
+
+def test_prepare_home_links_data_dir_and_preserves_conflicts(tmp_path):
+    data_src = tmp_path / "data-src"
+    data_src.mkdir()
+    script_copy = tmp_path / "prepare_home.sh"
+    script_copy.write_text(
+        PREPARE_HOME.read_text(encoding="utf-8").replace(
+            'local source_dir="/data"',
+            f'local source_dir="{data_src}"',
+        ),
+        encoding="utf-8",
+    )
+    script_copy.chmod(0o755)
+
+    # Fresh home links ~/data -> data_src and stays idempotent.
+    home = tmp_path / "home"
+    home.mkdir()
+    _run_prepare_home(home, script=script_copy)
+    assert (home / "data").is_symlink()
+    assert (home / "data").readlink() == data_src
+    _run_prepare_home(home, script=script_copy)
+    assert (home / "data").readlink() == data_src
+
+    # Existing symlink to a different location is left intact with a warning.
+    other = tmp_path / "other"
+    other.mkdir()
+    other_home = tmp_path / "other-home"
+    other_home.mkdir()
+    (other_home / "data").symlink_to(other)
+    warn_link = _run_prepare_home(other_home, script=script_copy)
+    assert "[WARN]" in warn_link.stdout
+    assert (other_home / "data").readlink() == other
+
+    # Existing non-symlink entry is left intact with a warning.
+    file_home = tmp_path / "file-home"
+    file_home.mkdir()
+    (file_home / "data").mkdir()
+    warn_dir = _run_prepare_home(file_home, script=script_copy)
+    assert "[WARN]" in warn_dir.stdout
+    assert (file_home / "data").is_dir() and not (file_home / "data").is_symlink()
+
+
+@pytest.mark.parametrize("home_value", [None, ""])
+def test_prepare_home_fallback_path_uses_nb_user(home_value):
+    missing_user = "neurodesktop-nonexistent-home-user"
+    result = _run_prepare_home(home_value, check=False, NB_USER=missing_user)
+    assert result.returncode != 0
+    assert f"/home/{missing_user}/.bashrc" in result.stderr
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="Requires root to create a fallback home under /home")
 @pytest.mark.parametrize("home_value", [None, ""])
-def test_root_bashrc_home_fallback(home_value):
+def test_prepare_home_creates_bashrc_in_home_fallback(home_value):
     with tempfile.TemporaryDirectory(prefix="bashrc-test-", dir="/home") as directory:
         home = Path(directory)
-        prefix = "unset HOME\n" if home_value is None else ""
-        run_bashrc("", prefix=prefix, repair_home=True, NB_USER=home.name)
-
-        bashrc = home / ".bashrc"
-        assert (bashrc.stat().st_uid, bashrc.stat().st_gid) == (1234, 5678)
+        _run_prepare_home(home_value, NB_USER=home.name)
+        assert "# Neurodesk persistent bash history" in (home / ".bashrc").read_text(encoding="utf-8")

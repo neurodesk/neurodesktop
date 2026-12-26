@@ -22,7 +22,7 @@ def test_access_url_watcher_keeps_glass_token_out_of_inherited_logs(tmp_path, ru
     curl.chmod(0o755)
     startup = repo_path("config/jupyter/before_notebook.sh").read_text()
     branch = startup.split("# Reprint the Jupyter access URL", 1)[1].split(
-        "# Ensure the VNC password", 1
+        "apply_chown_if_needed() {", 1
     )[0]
     branch = "# Reprint the Jupyter access URL" + branch
     watcher = tmp_path / "print_access_url.sh"

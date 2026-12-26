@@ -4,7 +4,7 @@ description: Startup flow, services, directory layout, and the map of
   per-subsystem architecture pages
 parent: index.md
 status: current
-last-reviewed: "2026-10-23"
+last-reviewed: "2026-12-26"
 ---
 
 # Architecture
@@ -79,10 +79,20 @@ The startup sequence follows this order (per
 2. [`config/jupyter/start_notebook.sh`](../config/jupyter/start_notebook.sh)
    sets ownership permissions for the home directory.
 3. [`config/jupyter/before_notebook.sh`](../config/jupyter/before_notebook.sh)
-   initializes `.bashrc` under `HOME`, falling back to `/home/${NB_USER}`.
-   After writing, root startup repairs that file's ownership to `NB_UID:NB_GID`
-   without following a symbolic link or traversing the home directory. This
-   best-effort repair skips Apptainer and Singularity and warns on failure.
+   runs [`config/jupyter/prepare_home.sh`](../config/jupyter/prepare_home.sh)
+   as `NB_USER`, also when the container starts as root, because the notebook
+   user can replace any path in the home directory with a link. That script adds
+   the `/data` link, extends `.bashrc` under `HOME` (falling back to
+   `/home/${NB_USER}`) and restricts `~/.vnc/passwd` to its owner. It replaces a
+   read-only `.bashrc` that belongs to another user, for example root, with a
+   copy that belongs to `NB_USER`. It skips a `.bashrc` that is not a regular
+   file. A root start also skips a linked `.bashrc`, while other starts follow
+   the link. Failures warn without stopping startup.
+   Root still creates `HOME/cvmfs_cache` for the `cvmfs` user, both in eager mode
+   and in the deferred worker. `startup_security.py cvmfs-cache` does this through
+   open directory descriptors, so replacing a path during startup cannot redirect
+   it. It refuses a linked cache, and the deferred worker then does not mount
+   CVMFS. What the CVMFS client itself does in that directory is not covered.
    The hook configures the environment, sources
    [`detect_resource_limits.sh`](../config/jupyter/detect_resource_limits.sh)
    and calls `detect_resource_limits` to export `MEM_LIMIT` and `CPU_LIMIT`
@@ -132,8 +142,9 @@ The startup sequence follows this order (per
    before reading, creating, or appending to their targets, including through
    sudo. A symlinked `HOME` remains supported. Ordinary `.bashrc` files retain
    marker-based idempotency and the permission fallback. This policy applies
-   to `restore_home_defaults.sh`; the earlier `before_notebook.sh` hook writes
-   `.bashrc` separately. SSH default ACLs are applied once, and matplotlib cache
+   to `restore_home_defaults.sh`; the earlier `prepare_home.sh` helper
+   (invoked from `before_notebook.sh`) updates `.bashrc` separately as
+   `NB_USER`. SSH default ACLs are applied once, and matplotlib cache
    permissions are set at the cache root without traversing generated files.
    Notebook Intelligence setup uses `--no-refresh` to write configuration
    without probing saved server addresses. Interactive OpenCode changes still

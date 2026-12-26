@@ -85,9 +85,9 @@ def test_startup_sources_helper_then_detects_before_slurm_mode():
     source_line = f"source {INSTALLED_HELPER}\ndetect_resource_limits\n"
     assert source_line in startup
     position = startup.index(source_line)
-    # Same slot as the inline detection it replaced: after the .bashrc
+    # Same slot as the inline detection it replaced: after the home file
     # setup and before Slurm mode selection and the deferred worker.
-    assert startup.index("# Neurodesk persistent bash history") < position
+    assert startup.index("/opt/neurodesktop/prepare_home.sh") < position
     assert position < startup.index("# Slurm mode:")
     assert position < startup.index("deferred_startup.sh &")
     # The logic lives in one place only.
