@@ -102,6 +102,11 @@ sync_mcp_brain_researcher() {
         cp "${NBI_DEFAULT_MCP}" "${NBI_MCP_FILE}" 2>/dev/null || true
     fi
 
+    if [ -z "${BR_MCP_TOKEN_VALUE}" ] && [ -f "${NBI_MCP_FILE}" ] \
+        && [ "$(tr -d '[:space:]' < "${NBI_MCP_FILE}" 2>/dev/null)" = '{"mcpServers":{}}' ]; then
+        return 0
+    fi
+
     local sync_result
     sync_result=$(NBI_MCP_FILE="${NBI_MCP_FILE}" \
     BR_MCP_TOKEN_VALUE="${BR_MCP_TOKEN_VALUE}" \
@@ -165,7 +170,8 @@ sync_mcp_brain_researcher
 # restore the section from the seeded default. It also migrates the exact
 # model ID that earlier images seeded on llm.neurodesk.org; the gateway now
 # hides that legacy EGI alias, so it can no longer be a working choice.
-if command -v python3 >/dev/null 2>&1 && [ -f "${NBI_DEFAULT_CONFIG}" ]; then
+if command -v python3 >/dev/null 2>&1 && [ -f "${NBI_DEFAULT_CONFIG}" ] \
+    && ! cmp -s "${NBI_CONFIG_FILE}" "${NBI_DEFAULT_CONFIG}"; then
     NBI_CONFIG_FILE="${NBI_CONFIG_FILE}" NBI_DEFAULT_CONFIG="${NBI_DEFAULT_CONFIG}" \
     python3 - <<'PY'
 import json

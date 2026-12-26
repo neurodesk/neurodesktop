@@ -1927,7 +1927,12 @@ WORKDIR "/home/${NB_USER}"
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/opt/neurodesktop/entrypoint.sh"]
 CMD ["start-notebook.py"]
 
-HEALTHCHECK --interval=1m --timeout=1s --start-period=3s --retries=3 CMD /usr/bin/python3 -I /opt/neurodesktop/glass/healthcheck.py || exit 1
+# Allow a slow cold first start (up to 5m) to remain "starting" instead of
+# flipping to "unhealthy" (Docker 25+ polls every 5s by default during
+# start-period without needing --start-interval, preserving compatibility with
+# older OCI builders), and give docker_healthcheck.py enough timeout headroom
+# under load.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5m --retries=3 CMD /usr/bin/python3 -I /opt/neurodesktop/glass/healthcheck.py || exit 1
 
 # Image metadata
 ARG BASE_IMAGE_TAG

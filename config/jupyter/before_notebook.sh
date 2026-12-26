@@ -381,6 +381,7 @@ if [ "$EUID" -eq 0 ]; then
         NB_UID="${NB_UID}" \
         NB_GID="${NB_GID}" \
         HOSTNAME="${HOSTNAME}" \
+        JUPYTER_RUNTIME_DIR="${JUPYTER_RUNTIME_DIR:-}" \
         NEURODESKTOP_RUNTIME="${NEURODESKTOP_RUNTIME:-container}" \
         /opt/neurodesktop/jupyterlab_startup.sh
 else

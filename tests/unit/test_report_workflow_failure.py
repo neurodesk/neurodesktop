@@ -105,8 +105,8 @@ const github = {
     id: 1234, run_attempt: 1, status: 'completed', conclusion: 'failure',
     workflow_id: 55, run_started_at: '2026-10-20T10:00:00Z', updated_at: '2026-10-20T10:10:00Z',
     name: 'Unit tests', repository: { full_name: 'NeuroDesk/neurodesktop' },
-    event: 'pull_request', head_branch: 'main', head_sha: 'a'.repeat(40),
-    head_repository: { full_name: 'NeuroDesk/neurodesktop' }, pull_requests: [{ number: 23 }],
+    event: 'push', head_branch: 'main', head_sha: 'a'.repeat(40),
+    head_repository: { full_name: 'NeuroDesk/neurodesktop' }, pull_requests: [],
     ...override,
   }));
   for (const run of [...events, ...(input.history || [])]) attempts.set(`${run.id}/${run.run_attempt}`, run);
@@ -121,9 +121,9 @@ const github = {
         workflow_run: {
           id: 1234, run_attempt: 1, status: 'completed', conclusion: 'failure',
           name: 'Unit tests', repository: { full_name: 'NeuroDesk/neurodesktop' },
-          event: 'pull_request', head_branch: 'main', head_sha: 'a'.repeat(40),
+          event: 'push', head_branch: 'main', head_sha: 'a'.repeat(40),
           head_repository: { full_name: 'NeuroDesk/neurodesktop' },
-          pull_requests: [{ number: 23 }], ...override,
+          pull_requests: [], ...override,
         },
       },
     };
@@ -179,7 +179,7 @@ def test_completed_run_aggregates_matrix_failures_and_dispatches_default_branch(
         {"id": 3, "name": "lint", "conclusion": "success"},
     ])
     assert len(output["issues"]) == 1
-    assert "#23" in output["issues"][0]["body"]
+    assert "Event: `push`; branch: `main`;" in output["issues"][0]["body"]
     comment = output["comments"][0]["body"]
     assert "2 failed or timed-out jobs" in comment
     assert "amd64" in comment and "arm64" in comment and "pytest" in comment
@@ -239,22 +239,37 @@ def test_cancelled_siblings_are_omitted_when_a_job_failed():
     assert len(calls_of(output, "dispatch")) == 1
 
 
-@pytest.mark.parametrize("head_repository", ["NeuroDesk/neurodesktop", "contributor/neurodesktop"])
-def test_feature_branch_failure_is_reported_without_default_branch_dispatch(head_repository):
-    output = run_reporter(runs=[{
-        "head_branch": "user-branch",
-        "head_repository": {"full_name": head_repository},
-    }])
+@pytest.mark.parametrize("override", [
+    {"event": "pull_request", "head_branch": "user-branch", "pull_requests": [{"number": 23}]},
+    {"event": "pull_request", "head_branch": "user-branch", "conclusion": "success", "pull_requests": [{"number": 23}]},
+    {"event": "pull_request", "head_branch": "main", "pull_requests": [{"number": 23}]},
+    {"event": "pull_request_target", "head_branch": "main", "pull_requests": [{"number": 23}]},
+    {"event": "push", "head_branch": "user-branch"},
+    {"event": "workflow_dispatch", "head_branch": "user-branch"},
+    {"event": "pull_request", "head_branch": "user-branch", "head_repository": {"full_name": "contributor/neurodesktop"}},
+    {"event": "pull_request", "head_branch": "main", "head_repository": {"full_name": "contributor/neurodesktop"}},
+    {"event": "push", "head_branch": "main", "head_repository": {"full_name": "contributor/neurodesktop"}},
+    {"event": "push", "head_branch": "main", "head_repository": None},
+])
+def test_pull_request_feature_branch_and_fork_runs_are_skipped_without_api_calls(override):
+    output = run_reporter(runs=[override])
+
+    assert output["results"] == [{"skipped": True}]
+    assert not output["issues"]
+    assert not output["comments"]
+    assert not output["calls"]
+
+
+@pytest.mark.parametrize(("name", "event", "expected_dispatch"), [
+    ("PR image acceptance", "workflow_dispatch", 1),
+    ("Agentic issue repair", "issues", 0),
+    ("Agentic PR review", "issue_comment", 0),
+])
+def test_default_branch_dispatch_and_operational_events_still_report(name, event, expected_dispatch):
+    output = run_reporter(runs=[{"name": name, "event": event, "head_branch": "main"}])
 
     assert len(output["issues"]) == 1
-    issue_body = output["issues"][0]["body"]
-    assert "feature-branch failure" in issue_body
-    assert "issue repair edits the default branch" in issue_body
-    assert "manually dispatch repair" not in issue_body
-    assert "Related pull requests: #23." in issue_body
-    assert calls_of(output, "comment")
-    assert not calls_of(output, "dispatch")
-    assert not any("failure-dispatched:" in c["body"] for c in output["comments"])
+    assert len(calls_of(output, "dispatch")) == expected_dispatch
 
 
 def test_malicious_job_name_cannot_change_its_report_link():
@@ -373,11 +388,11 @@ def test_disabled_repair_records_evidence_without_consuming_dispatch_marker():
     assert len(calls_of(retried, "dispatch")) == 1
 
 
-def test_fork_failure_cannot_bypass_issue_admission():
+def test_fork_failure_cannot_create_issue_or_bypass_admission():
     output = run_reporter(runs=[{"head_repository": {"full_name": "outsider/neurodesktop"}}])
-    assert len(output["issues"]) == 1
-    assert not calls_of(output, "dispatch")
-    assert not any("failure-dispatched:" in c["body"] for c in output["comments"])
+    assert output["results"] == [{"skipped": True}]
+    assert not output["issues"]
+    assert not output["calls"]
 
 
 def test_workflow_subscribes_to_script_catalog_and_uses_trusted_checkout():
@@ -390,6 +405,9 @@ def test_workflow_subscribes_to_script_catalog_and_uses_trusted_checkout():
     assert "group: failure-report-${{ github.event.workflow_run.workflow_id }}" in workflow
     assert "queue: max" in workflow
     assert '["failure", "timed_out", "success"]' in workflow
+    assert '!contains(fromJSON(\'["pull_request", "pull_request_target"]\'), github.event.workflow_run.event)' in workflow
+    assert "github.event.workflow_run.head_branch == github.event.repository.default_branch" in workflow
+    assert "github.event.workflow_run.head_repository.full_name == github.repository" in workflow
     assert "pull-requests: read" in workflow
     assert "head_sha" not in workflow
     assert "download-artifact" not in workflow
@@ -426,14 +444,22 @@ def test_equivalent_failures_share_one_unresolved_incident_and_keep_all_occurren
 
 
 @pytest.mark.parametrize("change", [
-    {"head_sha": "b" * 40}, {"head_branch": "other"}, {"workflow_id": 56},
-    {"event": "pull_request", "pull_requests": [{"number": 2}]},
-    {"head_repository": {"full_name": "fork/neurodesktop"}},
-    {"workflow_id": None},
+    {"head_sha": "b" * 40}, {"workflow_id": 56}, {"workflow_id": None},
 ])
 def test_failure_scope_and_revision_isolation(change):
     output = run_reporter(runs=[incident_run(), incident_run(1235, 11, **change)])
     assert len(output["issues"]) == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"head_branch": "other"},
+    {"event": "pull_request", "pull_requests": [{"number": 2}]},
+    {"head_repository": {"full_name": "fork/neurodesktop"}},
+])
+def test_non_default_branch_or_pr_runs_never_join_or_open_incidents(change):
+    output = run_reporter(runs=[incident_run(), incident_run(1235, 11, **change)])
+    assert len(output["issues"]) == 1
+    assert output["results"][1] == {"skipped": True}
 
 
 @pytest.mark.parametrize("diagnosis", ["CVE-2026-2222 libthing 1.0 HIGH fixed 1.2", "", None])
@@ -454,7 +480,7 @@ def test_success_with_complete_coverage_closes_and_new_failure_is_a_new_episode(
     assert len(calls_of(output, "dispatch")) == 2
 
 
-@pytest.mark.parametrize("problem", ["missing", "cancelled", "skipped", "step", "duplicate", "older", "sha", "scope", "attempt"])
+@pytest.mark.parametrize("problem", ["missing", "cancelled", "skipped", "step", "duplicate", "older", "sha", "scope", "feature-branch", "attempt"])
 def test_success_without_complete_authoritative_coverage_keeps_issue_open(problem):
     green = incident_run(1235, 11, conclusion="success")
     if problem == "missing":
@@ -470,6 +496,8 @@ def test_success_without_complete_authoritative_coverage_keeps_issue_open(proble
     elif problem == "sha":
         green["head_sha"] = "b" * 40
     elif problem == "scope":
+        green["workflow_id"] = 56
+    elif problem == "feature-branch":
         green["head_branch"] = "other"
     else:
         green["run_attempt"] = 0

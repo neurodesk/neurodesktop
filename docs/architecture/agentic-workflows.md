@@ -3,7 +3,7 @@ title: Agentic CI workflows
 description: Failure reporting, issue repair, scheduled maintenance, and subscription-authenticated Codex execution through conventional Actions
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-11-23"
+last-reviewed: "2026-12-26"
 ---
 
 # Agentic CI workflows
@@ -21,10 +21,10 @@ creates or updates a linked issue. Product failures and user-created issues
 enter [`agentic-issue.yml`](../../.github/workflows/agentic-issue.yml). External
 reporters need a maintainer's `agentic-approved` label or manual dispatch before
 subscription execution; owners, members, and collaborators enter automatically.
-The reporter dispatches automatic repair only when a failed run belongs to the
-default branch. It still records feature-branch failures and related pull
-requests, but the issue worker must not edit the default branch for those
-failures. Agent operational failures are classified separately so they do not
+The reporter only records runs on the repository's default branch (excluding
+`pull_request` and `pull_request_target` events, feature branches, and forks),
+skipping pull-request and feature-branch completions so normal PR check failures
+do not create issues. Agent operational failures are classified separately so they do not
 recursively launch agents to repair their own unavailable authentication or runner.
 Because GitHub Actions suppresses downstream `workflow_run` events for runs
 dispatched with `GITHUB_TOKEN`, [`agentic-worker.yml`](../../.github/workflows/agentic-worker.yml)
@@ -33,7 +33,7 @@ run fails. That job reuses the same operational incident markers without secrets
 and posts a non-recursive failure notice on the target open product issue.
 
 The reporter groups unresolved failures only when the workflow ID, head
-repository, exact branch or PR scope, source SHA, and complete failure bundle
+repository, exact branch scope, source SHA, and complete failure bundle
 match. Matrix job names and failed step names remain part of the identity.
 Complete Trivy finding tables, pytest failure sections, exit-2
 object-storage missing-entry reports, and structured JupyterHub FSL notebook

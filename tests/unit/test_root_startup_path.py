@@ -501,6 +501,7 @@ def _run_before_notebook(
         "NB_UID": str(os.getuid()),
         "NB_GID": str(os.getgid()),
         "HOSTNAME": "test-host",
+        "JUPYTER_RUNTIME_DIR": str(tmp_path / "custom-jupyter-runtime"),
         "TEST_EUID": euid,
         "CVMFS_DISABLE": "false" if eager_cvmfs else "true",
         "NEURODESKTOP_CVMFS_STARTUP_MODE": "eager" if eager_cvmfs else "lazy",
@@ -573,6 +574,7 @@ def test_before_notebook_root_via_entrypoint_avoids_markers_and_preserves_user_p
     assert sudo_call["caller_path"] == SYSTEM_PATH
     # sudo sets PATH for the notebook user from its own secure_path.
     assert not any(arg.startswith("PATH=") for arg in sudo_call["args"])
+    assert f"JUPYTER_RUNTIME_DIR={tmp_path / 'custom-jupyter-runtime'}" in sudo_call["args"]
     assert sudo_call["args"][-1] == str(run.opt_dir / "jupyterlab_startup.sh")
     assert run.runuser_calls == [
         {
