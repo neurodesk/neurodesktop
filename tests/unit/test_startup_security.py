@@ -1081,7 +1081,71 @@ def test_cvmfs_cache_skips_entries_that_vanish_or_change_during_walk(
     assert not captured.err
 
 
-@pytest.mark.parametrize("problem", ["home-missing", "chown-unsupported", "no-cvmfs-user"])
+def test_cvmfs_cache_leaves_mounts_below_it_alone(security, tmp_path, monkeypatch):
+    module, _ = security
+    home = tmp_path / "home"
+    cache = home / "cvmfs_cache"
+    mounted = cache / "work/mounted"
+    mounted.mkdir(parents=True)
+    (mounted / "data").write_text("keep\n")
+    mounted_file = cache / "mounted-file"
+    mounted_file.write_text("keep\n")
+    own_file = cache / "entry"
+    own_file.write_text("cached\n")
+    other_mount = {path.stat().st_ino for path in (mounted, mounted / "data", mounted_file)}
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid() + 42, pw_gid=0)
+    )
+    monkeypatch.setattr(
+        module, "mount_id", lambda descriptor: os.fstat(descriptor).st_ino in other_mount
+    )
+    changed = set()
+    monkeypatch.setattr(
+        module.os, "fchown", lambda descriptor, *_: changed.add(os.fstat(descriptor).st_ino)
+    )
+
+    assert module.cvmfs_cache_command(home) == 0
+
+    assert changed == {path.stat().st_ino for path in (cache, cache / "work", own_file)}
+
+
+def test_mount_id_tells_mounts_apart(security, tmp_path):
+    module, _ = security
+    descriptors = [os.open(path, os.O_RDONLY) for path in (tmp_path, tmp_path.parent, "/proc")]
+    try:
+        same, parent, proc = map(module.mount_id, descriptors)
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+    assert same == parent != proc
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Root can list every directory")
+def test_cvmfs_cache_refuses_a_link_in_a_home_it_cannot_list(security, tmp_path, capsys):
+    module, _ = security
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "cvmfs_cache").symlink_to(outside, target_is_directory=True)
+    home.chmod(0o111)
+    try:
+        assert module.cvmfs_cache_command(home) == 1
+    finally:
+        home.chmod(0o700)
+    assert "[WARN] Refusing CVMFS cache" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="Root can open every directory")
+def test_neurocommand_with_matching_owner_is_not_opened(security, tmp_path, monkeypatch):
+    module, _ = security
+    checkout = tmp_path / "neurocommand"
+    checkout.mkdir(mode=0o000)
+    monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
+    module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid(), pw_gid=checkout.stat().st_gid))
+
+
+@pytest.mark.parametrize("problem", ["home-missing", "chown-unsupported", "no-cvmfs-user", "no-mount-id"])
 def test_cvmfs_cache_lets_the_mount_try_when_preparation_is_incomplete(
     security, tmp_path, monkeypatch, capsys, problem
 ):
@@ -1100,6 +1164,8 @@ def test_cvmfs_cache_lets_the_mount_try_when_preparation_is_incomplete(
 
     monkeypatch.setattr(module.pwd, "getpwnam", getpwnam)
     monkeypatch.setattr(module.os, "fchown", unsupported_chown)
+    if problem == "no-mount-id":
+        monkeypatch.setattr(module.Path, "read_text", lambda _path: "pos:\t0\nflags:\t0\n")
 
     assert module.cvmfs_cache_command(home) == 0
     assert "[WARN] Could not fully prepare CVMFS cache" in capsys.readouterr().err

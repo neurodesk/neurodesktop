@@ -16,10 +16,6 @@ for arg in "$@"; do
     esac
 done
 
-if [ "${EUID:-$(id -u)}" -eq 0 ]; then
-    SKIP_BASHRC_SYMLINK=1
-fi
-
 HOME_DIR="${HOME:-/home/${NB_USER:-jovyan}}"
 
 link_data_dir_if_present() {
@@ -50,13 +46,15 @@ link_data_dir_if_present() {
 }
 
 # An older image or a file copy can leave a .bashrc that belongs to root. The user
-# cannot change its owner, but can replace it with a copy.
+# cannot change its owner, but can replace a readable file with a copy.
 replace_with_own_copy() {
     local file="$1"
     local copy
 
     copy="$(mktemp "${file}.XXXXXX")" || return 1
-    if cp --preserve=mode "$file" "$copy" && chmod u+w "$copy" && mv -fT "$copy" "$file"; then
+    # Some file systems report one fixed owner for every file. A copy does not help there.
+    if [ -O "$copy" ] && cp --preserve=mode "$file" "$copy" \
+        && chmod u+w "$copy" && mv -fT "$copy" "$file"; then
         return 0
     fi
     rm -f "$copy"
@@ -78,12 +76,10 @@ ensure_bashrc_entries() {
         return 0
     fi
 
-    if [ -f "$bashrc_file" ] && [ ! -L "$bashrc_file" ] \
-        && [ ! -O "$bashrc_file" ] && [ ! -w "$bashrc_file" ]; then
-        if ! replace_with_own_copy "$bashrc_file"; then
-            echo "[WARN] Failed to fix ownership of ${bashrc_file}." >&2
-            return 1
-        fi
+    if [ -f "$bashrc_file" ] && [ ! -L "$bashrc_file" ] && [ ! -O "$bashrc_file" ] \
+        && ! replace_with_own_copy "$bashrc_file"; then
+        echo "[WARN] Failed to fix ownership of ${bashrc_file}." >&2
+        [ -r "$bashrc_file" ] && [ -w "$bashrc_file" ] || return 1
     fi
 
     if [ ! -e "$bashrc_file" ]; then

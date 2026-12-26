@@ -171,15 +171,22 @@ def prepare_storage(home, shared=None):
         print("[WARN] Existing root storage was preserved; it could not be linked to the home directory.", file=sys.stderr)
 
 
-def chown_tree(descriptor, uid, gid):
+def mount_id(descriptor):
+    # A bind mount can have the same device number as the directory around it.
+    fields = Path(f"/proc/self/fdinfo/{descriptor}").read_text().split()
+    return fields[fields.index("mnt_id:") + 1]
+
+
+def chown_tree(descriptor, uid, gid, *, one_mount=False):
     """Change the owner of an open directory and its content without following links.
 
     The directory itself changes last, so an interrupted run is repeated.
+    With one_mount, leave everything that is mounted below the directory alone.
     """
-    metadata = os.fstat(descriptor)
-    if (metadata.st_uid, metadata.st_gid) == (uid, gid):
-        return
+    mount = mount_id(descriptor) if one_mount else None
     for _, _, files, directory in os.fwalk(".", topdown=False, follow_symlinks=False, dir_fd=descriptor):
+        if one_mount and mount_id(directory) != mount:
+            continue
         for name in files:
             try:
                 metadata = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -195,6 +202,8 @@ def chown_tree(descriptor, uid, gid):
                 raise
             try:
                 metadata = os.fstat(file_descriptor)
+                if one_mount and mount_id(file_descriptor) != mount:
+                    continue
                 if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
                     os.fchown(file_descriptor, uid, gid)
             finally:
@@ -203,7 +212,10 @@ def chown_tree(descriptor, uid, gid):
 
 
 def prepare_neurocommand(account):
-    if not stat.S_ISDIR(NEUROCOMMAND.lstat().st_mode):
+    metadata = NEUROCOMMAND.lstat()
+    if not stat.S_ISDIR(metadata.st_mode):
+        return
+    if (metadata.st_uid, metadata.st_gid) == (account.pw_uid, account.pw_gid):
         return
     descriptor = os.open(NEUROCOMMAND, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -214,8 +226,9 @@ def prepare_neurocommand(account):
 
 def prepare_cvmfs_cache(home):
     """Create HOME/cvmfs_cache for cvmfs:root. Return False if it is not a real directory."""
-    # HOME itself may be a link supplied by the runtime, as in Kasm.
-    home_descriptor = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    # HOME itself may be a link supplied by the runtime, as in Kasm. O_PATH also
+    # works if root may enter the directory but not list it, as on some network homes.
+    home_descriptor = os.open(home, os.O_PATH | os.O_DIRECTORY)
     try:
         try:
             os.mkdir("cvmfs_cache", 0o755, dir_fd=home_descriptor)
@@ -231,8 +244,11 @@ def prepare_cvmfs_cache(home):
             raise
         try:
             # The cvmfs user has to reach the cache through HOME.
-            os.fchmod(home_descriptor, 0o755)
-            chown_tree(descriptor, pwd.getpwnam("cvmfs").pw_uid, 0)
+            os.chmod(".", 0o755, dir_fd=home_descriptor)
+            owner = pwd.getpwnam("cvmfs").pw_uid
+            metadata = os.fstat(descriptor)
+            if (metadata.st_uid, metadata.st_gid) != (owner, 0):
+                chown_tree(descriptor, owner, 0, one_mount=True)
         finally:
             os.close(descriptor)
     finally:
@@ -246,8 +262,9 @@ def cvmfs_cache_command(home):
         if not prepare_cvmfs_cache(home):
             print(f"[WARN] Refusing CVMFS cache {home}/cvmfs_cache: it is a link or not a directory.", file=sys.stderr)
             return 1
-    except (OSError, LookupError) as error:
-        # Some home file systems do not support ownership changes. CVMFS may still work.
+    except (OSError, LookupError, ValueError) as error:
+        # Some home file systems do not support ownership changes, and some container
+        # runtimes do not report mount IDs. CVMFS may still work.
         print(f"[WARN] Could not fully prepare CVMFS cache {home}/cvmfs_cache: {error}", file=sys.stderr)
     return 0
 

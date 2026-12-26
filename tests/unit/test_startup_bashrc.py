@@ -163,28 +163,55 @@ def _make_foreign_owner_script(tmp_path):
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="Root can write to every file")
-def test_prepare_home_replaces_unwritable_bashrc_of_another_user(tmp_path):
+@pytest.mark.parametrize("mode", [0o444, 0o644, 0o664])
+def test_prepare_home_replaces_readable_bashrc_of_another_user(tmp_path, mode):
     script = _make_foreign_owner_script(tmp_path)
     home = tmp_path / "home"
     home.mkdir()
     bashrc = home / ".bashrc"
     bashrc.write_text("export USER_SETTING=keep_me\n", encoding="utf-8")
-    bashrc.chmod(0o444)
+    bashrc.chmod(mode)
     old_inode = bashrc.stat().st_ino
 
     _run_prepare_home(home, script=script)
 
     assert bashrc.stat().st_ino != old_inode
-    assert stat.S_IMODE(bashrc.stat().st_mode) == 0o644
+    assert stat.S_IMODE(bashrc.stat().st_mode) == mode | stat.S_IWUSR
     content = bashrc.read_text(encoding="utf-8")
     assert content.startswith("export USER_SETTING=keep_me\n")
     assert "# Neurodesk persistent bash history" in content
     assert [path.name for path in home.glob(".bashrc*")] == [".bashrc"]
 
-    # A second start finds a writable file and leaves it in place.
-    new_inode = bashrc.stat().st_ino
-    _run_prepare_home(home, script=script)
-    assert bashrc.stat().st_ino == new_inode
+
+def test_prepare_home_keeps_own_bashrc_in_place(tmp_path):
+    bashrc = tmp_path / ".bashrc"
+    bashrc.write_text("export USER_SETTING=keep_me\n", encoding="utf-8")
+    inode = bashrc.stat().st_ino
+
+    _run_prepare_home(tmp_path)
+
+    assert bashrc.stat().st_ino == inode
+
+
+def test_prepare_home_updates_bashrc_where_every_file_has_a_fixed_owner(tmp_path):
+    source = PREPARE_HOME.read_text(encoding="utf-8")
+    script = tmp_path / "prepare_home.sh"
+    script.write_text(
+        source.replace('[ ! -O "$bashrc_file" ]', "true").replace('[ -O "$copy" ]', "false"),
+        encoding="utf-8",
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    bashrc = home / ".bashrc"
+    bashrc.write_text("export USER_SETTING=keep_me\n", encoding="utf-8")
+    inode = bashrc.stat().st_ino
+
+    result = _run_prepare_home(home, script=script)
+
+    assert "[WARN] Failed to fix ownership" in result.stderr
+    assert bashrc.stat().st_ino == inode
+    assert "# Neurodesk persistent bash history" in bashrc.read_text(encoding="utf-8")
+    assert [path.name for path in home.glob(".bashrc*")] == [".bashrc"]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="Root can read every file")

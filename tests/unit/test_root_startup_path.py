@@ -632,22 +632,19 @@ def test_before_notebook_prepare_home_failure_warns_and_continues_startup(tmp_pa
     assert run.sudo_calls[0]["args"][-1] == str(run.opt_dir / "jupyterlab_startup.sh")
 
 
-@pytest.mark.parametrize(
-    ("euid", "apptainer"),
-    [("1000", False), ("0", True)],
-    ids=["nonroot", "apptainer-root"],
-)
-def test_before_notebook_runs_prepare_home_directly_for_nonroot_and_apptainer(
-    tmp_path, euid, apptainer
-):
-    run = _run_before_notebook(
-        tmp_path, with_user_path=True, euid=euid, apptainer=apptainer
-    )
-    assert run.runuser_calls == []
-    assert len(run.prepare_home_calls) == 1
-    assert run.prepare_home_calls[0]["argv"] == []
-    assert run.prepare_home_calls[0]["HOME"] == str(run.home)
-    if euid != "0":
+@pytest.mark.parametrize("apptainer", [False, True], ids=["container", "apptainer"])
+@pytest.mark.parametrize("euid", ["0", "1000"], ids=["root", "nonroot"])
+def test_before_notebook_never_runs_prepare_home_as_root(tmp_path, euid, apptainer):
+    run = _run_before_notebook(tmp_path, with_user_path=True, euid=euid, apptainer=apptainer)
+
+    (call,) = run.prepare_home_calls
+    assert call["HOME"] == str(run.home)
+    if euid == "0":
+        assert [entry["args"][:2] for entry in run.runuser_calls] == [["-u", "jovyan"]]
+        assert call["argv"] == ["--no-follow-bashrc-symlink"]
+    else:
+        assert run.runuser_calls == []
+        assert call["argv"] == []
         assert run.jupyterlab_ran
 
 

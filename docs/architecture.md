@@ -81,18 +81,20 @@ The startup sequence follows this order (per
 3. [`config/jupyter/before_notebook.sh`](../config/jupyter/before_notebook.sh)
    runs [`config/jupyter/prepare_home.sh`](../config/jupyter/prepare_home.sh)
    as `NB_USER`, also when the container starts as root, because the notebook
-   user can replace any path in the home directory with a link. That script adds
-   the `/data` link, extends `.bashrc` under `HOME` (falling back to
-   `/home/${NB_USER}`) and restricts `~/.vnc/passwd` to its owner. It replaces a
-   read-only `.bashrc` that belongs to another user, for example root, with a
-   copy that belongs to `NB_USER`. It skips a `.bashrc` that is not a regular
-   file. A root start also skips a linked `.bashrc`, while other starts follow
-   the link. Failures warn without stopping startup.
+   user can replace any path in the home directory with a link. If root cannot
+   switch to `NB_USER`, it skips the script. The script adds the `/data` link,
+   extends `.bashrc` under `HOME` (falling back to `/home/${NB_USER}`) and
+   restricts `~/.vnc/passwd` to its owner. It replaces a readable `.bashrc` that
+   belongs to another user, for example root, with a copy that belongs to
+   `NB_USER`, and warns if it cannot read the file. It skips a `.bashrc` that is
+   not a regular file. A root start also skips a linked `.bashrc`, while other
+   starts follow the link. Failures warn without stopping startup.
    Root still creates `HOME/cvmfs_cache` for the `cvmfs` user, both in eager mode
    and in the deferred worker. `startup_security.py cvmfs-cache` does this through
-   open directory descriptors, so replacing a path during startup cannot redirect
-   it. It refuses a linked cache, and the deferred worker then does not mount
-   CVMFS. What the CVMFS client itself does in that directory is not covered.
+   open directory descriptors, so replacing a path during startup does not redirect
+   it. It changes owners only on the mount that holds the cache directory. It
+   refuses a linked cache, and the deferred worker then does not mount CVMFS. What
+   the CVMFS client itself does in that directory is not covered.
    The hook configures the environment, sources
    [`detect_resource_limits.sh`](../config/jupyter/detect_resource_limits.sh)
    and calls `detect_resource_limits` to export `MEM_LIMIT` and `CPU_LIMIT`

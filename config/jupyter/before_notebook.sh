@@ -191,7 +191,7 @@ fi
 # path with a link. Run these steps as the notebook user.
 if [ -x /opt/neurodesktop/prepare_home.sh ]; then
     _prepare_home_dir="${HOME:-/home/${NB_USER:-jovyan}}"
-    if [ "$EUID" -eq 0 ] && ! is_apptainer_runtime; then
+    if [ "$EUID" -eq 0 ]; then
         if ! /usr/sbin/runuser -u "${NB_USER:-jovyan}" -- /usr/bin/env \
             HOME="${_prepare_home_dir}" \
             NB_USER="${NB_USER:-jovyan}" \
