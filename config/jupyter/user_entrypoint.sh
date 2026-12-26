@@ -48,12 +48,15 @@ while IFS= read -r -d '' _nd_entry; do
     fi
 done < /proc/self/environ
 
-# sudo in start.sh accepts NAME=value arguments before the command. Collect them.
+# sudo in start.sh accepts NAME=value arguments and "--" before the command.
 _nd_assignments=()
 while [[ "${1:-}" =~ ^[^-/=][^=]*= ]]; do
     _nd_assignments+=("$1")
     shift
 done
+if [ "${1:-}" = "--" ]; then
+    shift
+fi
 if [ "$#" -eq 0 ]; then
     set -- bash
 fi
@@ -67,8 +70,20 @@ if [ "${EUID}" -ne 0 ]; then
         type -P -- "$1"
     )"
 fi
-if [ "${#_nd_assignments[@]}" -gt 0 ]; then
-    # Bash treats names such as UID and RANDOM specially. env passes them on as they are.
-    exec /usr/bin/env --argv0="$1" -- "${_nd_assignments[@]}" "${_nd_command:-$1}" "${@:2}"
+if ! _nd_command="${_nd_command:-$(type -P -- "$1")}"; then
+    printf '%s: command not found\n' "$1" >&2
+    exit 1 # As sudo does.
 fi
-exec -a "$1" -- "${_nd_command:-$1}" "${@:2}"
+if [ "${#_nd_assignments[@]}" -gt 0 ]; then
+    # Bash gives names such as UID and RANDOM a meaning of their own. Perl does not.
+    # shellcheck disable=SC2016
+    exec /usr/bin/perl -e '
+        my ($command, $count) = splice @ARGV, 0, 2;
+        for (splice @ARGV, 0, $count) {
+            my ($name, $value) = split /=/, $_, 2;
+            $ENV{$name} = $value;
+        }
+        exec { $command } @ARGV or die "$command: $!\n";
+    ' -- "${_nd_command}" "${#_nd_assignments[@]}" "${_nd_assignments[@]}" "$@"
+fi
+exec -a "$1" -- "${_nd_command}" "${@:2}"

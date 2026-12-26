@@ -61,8 +61,8 @@ The startup sequence follows this order (per
    `PATH` that the hooks leave, the command's `PATH` takes the place of the four
    system directories, so directories that a hook adds before or after them stay
    there. If the hooks leave a `PATH` without these four directories in a row, the
-   command gets it as it is. A deployment that adds root hooks must follow these
-   rules:
+   command gets that value, without empty or repeated entries. A deployment that
+   adds root hooks must follow these rules:
 
    - Name programs in `/usr/local/bin` by full path.
    - Do not run programs from `/opt/conda` or another directory that the notebook

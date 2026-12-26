@@ -920,6 +920,42 @@ def test_user_entrypoint_passes_variables_before_the_command_on_like_sudo(tmp_pa
     assert {name: env.get(name) for name in assignments} == assignments
 
 
+@pytest.mark.parametrize("assignments", [[], ["PATH={hidden}"]], ids=["plain", "assigned-path"])
+def test_user_entrypoint_reports_a_command_that_is_not_in_its_path(tmp_path, assignments):
+    hidden = _write_exec(tmp_path / "hidden/only-here", "#!/bin/sh\necho ran\n").parent
+    result = _run_user_entrypoint(
+        tmp_path,
+        {
+            "PATH": SYSTEM_PATH,
+            "HOME": str(tmp_path),
+            "CONDA_DIR": str(tmp_path / "no-conda"),
+            "NEURODESKTOP_SLURM_MODE": "local",
+            "NEURODESKTOP_USER_PATH": SYSTEM_PATH,
+        },
+        [*(value.format(hidden=hidden) for value in assignments), "only-here"],
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == "only-here: command not found\n"
+
+
+def test_user_entrypoint_accepts_an_equals_sign_in_the_command_path(tmp_path):
+    program = _write_exec(tmp_path / "run=1/show", '#!/bin/sh\necho "$SITE_OPTION" "$@"\n')
+    result = _run_user_entrypoint(
+        tmp_path,
+        {
+            "PATH": SYSTEM_PATH,
+            "HOME": str(tmp_path),
+            "CONDA_DIR": str(tmp_path / "no-conda"),
+            "NEURODESKTOP_SLURM_MODE": "local",
+            "NEURODESKTOP_USER_PATH": SYSTEM_PATH,
+        },
+        ["SITE_OPTION=on", "--", str(program), "/bin/echo", "A=1"],
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "on /bin/echo A=1\n"
+
+
 ROOT_PATH_DOCKER = r'''
 import json, os, sys
 args = sys.argv[1:]
