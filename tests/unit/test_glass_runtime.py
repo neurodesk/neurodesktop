@@ -164,9 +164,118 @@ def test_glass_healthchecks_display_without_requiring_jupyter(tmp_path, monkeypa
         health.main()
     calls = []
     monkeypatch.setenv("NEURODESKTOP_RUNTIME", "container")
+    monkeypatch.setattr(health.os, "geteuid", lambda: 1000)
     monkeypatch.setattr(health.os, "execv", lambda *args: calls.append(args))
     health.main()
     assert calls[0][0] == "/etc/jupyter/docker_healthcheck.py"
+
+
+@pytest.mark.parametrize("nb_user,expected_user,nb_uid,nb_gid", [
+    (None, "jovyan", None, None),
+    ("researcher", "researcher", "2345", "678"),
+    # The account tools accept zero-padded decimal IDs.
+    ("researcher", "researcher", "02345", "0678"),
+])
+def test_container_healthcheck_switches_to_notebook_user_before_exec(
+    monkeypatch, nb_user, expected_user, nb_uid, nb_gid
+):
+    health = load_source_module("glass_health", "/opt/neurodesktop/glass/healthcheck.py",
+                               "config/glass/healthcheck.py")
+    events = []
+    monkeypatch.setenv("NEURODESKTOP_RUNTIME", "container")
+    for name, value in {"NB_USER": nb_user, "NB_UID": nb_uid, "NB_GID": nb_gid}.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    monkeypatch.setattr(health.os, "geteuid", lambda: 0)
+
+    def lookup(name):
+        assert name == expected_user
+        return SimpleNamespace(pw_name=name, pw_uid=2345, pw_gid=678)
+
+    monkeypatch.setattr(health.pwd, "getpwnam", lookup)
+    monkeypatch.setattr(health.os, "initgroups", lambda name, gid: events.append(("initgroups", name, gid)))
+    monkeypatch.setattr(health.os, "setgid", lambda gid: events.append(("setgid", gid)))
+    monkeypatch.setattr(health.os, "setuid", lambda uid: events.append(("setuid", uid)))
+    monkeypatch.setattr(health.os, "execv", lambda path, args: events.append(("execv", path, args)))
+
+    health.main()
+
+    assert events == [
+        ("initgroups", expected_user, 678),
+        ("setgid", 678),
+        ("setuid", 2345),
+        ("execv", "/etc/jupyter/docker_healthcheck.py", ["docker_healthcheck.py"]),
+    ]
+
+
+def test_container_healthcheck_fails_when_notebook_user_is_unknown(monkeypatch):
+    health = load_source_module("glass_health", "/opt/neurodesktop/glass/healthcheck.py",
+                               "config/glass/healthcheck.py")
+    events = []
+    monkeypatch.setenv("NEURODESKTOP_RUNTIME", "container")
+    monkeypatch.setenv("NB_USER", "missing-user")
+    monkeypatch.setattr(health.os, "geteuid", lambda: 0)
+
+    def missing(name):
+        raise KeyError(name)
+
+    monkeypatch.setattr(health.pwd, "getpwnam", missing)
+    monkeypatch.setattr(health.os, "initgroups", lambda *args: events.append(("initgroups", *args)))
+    monkeypatch.setattr(health.os, "setgid", lambda *args: events.append(("setgid", *args)))
+    monkeypatch.setattr(health.os, "setuid", lambda *args: events.append(("setuid", *args)))
+    monkeypatch.setattr(health.os, "execv", lambda *args: events.append(("execv", *args)))
+
+    with pytest.raises(KeyError):
+        health.main()
+    assert events == []
+
+
+@pytest.mark.parametrize("name,value", [
+    ("NB_UID", "2345"), ("NB_UID", "02345"), ("NB_GID", "678"), ("NB_GID", "0678"),
+])
+def test_container_healthcheck_fails_until_the_account_has_the_configured_ids(
+    monkeypatch, name, value
+):
+    health = load_source_module("glass_health", "/opt/neurodesktop/glass/healthcheck.py",
+                               "config/glass/healthcheck.py")
+    events = []
+    for key, setting in {"NEURODESKTOP_RUNTIME": "container", "NB_USER": "jovyan",
+                         "NB_UID": "1000", "NB_GID": "100", name: value}.items():
+        monkeypatch.setenv(key, setting)
+    monkeypatch.setattr(health.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(health.pwd, "getpwnam",
+                        lambda user: SimpleNamespace(pw_name=user, pw_uid=1000, pw_gid=100))
+    for call in ("initgroups", "setgid", "setuid", "execv"):
+        monkeypatch.setattr(health.os, call, lambda *args, call=call: events.append(call))
+
+    with pytest.raises(RuntimeError, match=name):
+        health.main()
+    assert events == []
+
+
+@pytest.mark.parametrize("euid,nb_user", [(0, "root"), (1000, "jovyan")])
+def test_container_healthcheck_skips_privilege_switch_for_root_user_or_non_root_caller(
+    monkeypatch, euid, nb_user
+):
+    health = load_source_module("glass_health", "/opt/neurodesktop/glass/healthcheck.py",
+                               "config/glass/healthcheck.py")
+    events = []
+    monkeypatch.setenv("NEURODESKTOP_RUNTIME", "container")
+    monkeypatch.setenv("NB_USER", nb_user)
+    monkeypatch.setattr(health.os, "geteuid", lambda: euid)
+    monkeypatch.setattr(health.pwd, "getpwnam", lambda *args: events.append(("getpwnam", *args)))
+    monkeypatch.setattr(health.os, "initgroups", lambda *args: events.append(("initgroups", *args)))
+    monkeypatch.setattr(health.os, "setgid", lambda *args: events.append(("setgid", *args)))
+    monkeypatch.setattr(health.os, "setuid", lambda *args: events.append(("setuid", *args)))
+    monkeypatch.setattr(health.os, "execv", lambda path, args: events.append(("execv", path, args)))
+
+    health.main()
+
+    assert events == [
+        ("execv", "/etc/jupyter/docker_healthcheck.py", ["docker_healthcheck.py"]),
+    ]
 
 
 def test_root_glass_environment_does_not_create_user_owned_runtime_state(tmp_path):

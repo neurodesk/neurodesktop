@@ -3,7 +3,7 @@ title: Glass runtime
 description: Opt-in CrumbleCracker native desktop in the standard Neurodesktop image
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-18"
+last-reviewed: "2026-12-26"
 ---
 
 # Glass runtime (experimental)
@@ -120,10 +120,12 @@ in the user's terminal for the login page. It does not disable authentication.
 The product forwards guest port 8888; changing the Jupyter port also requires
 matching host-runtime forwarding. Inspect service journals for startup failures.
 
-In container mode, the image health check uses Jupyter Server's
-`jpserver-<pid>.json` runtime record to probe its API. MCP writes a separate
-runtime record in the same directory. In Glass mode, the check probes the X
-display socket so on-demand Jupyter can stay stopped.
+In container mode, an image health check that runs as root switches to
+`NB_USER` before running `/etc/jupyter/docker_healthcheck.py`. It fails until
+that account exists with the configured `NB_UID` and `NB_GID`. The script uses
+Jupyter Server's `jpserver-<pid>.json` runtime record to probe its API. MCP
+writes a separate runtime record in the same directory. In Glass mode, the
+check probes the X display socket so on-demand Jupyter can stay stopped.
 
 The root Glass session manages Xorg and the user LXDE session in one systemd
 control group. Xorg runs with `HOME=/root`, `USER=root`, a root-owned mode-0700

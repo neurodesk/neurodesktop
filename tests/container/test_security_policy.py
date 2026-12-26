@@ -127,6 +127,71 @@ def test_neurodesk_update_rejects_root():
     assert "Traceback" not in result.stderr
 
 
+def test_container_healthcheck_runs_as_notebook_user():
+    if os.geteuid() != 0:
+        pytest.skip("Container healthcheck privilege drop is checked by the root image profile")
+    nb_user = os.environ.get("NB_USER", "jovyan")
+    account = pwd.getpwnam(nb_user)
+    assert account.pw_uid != 0, "The root image profile needs a notebook user other than root"
+    expected_groups = set(os.getgrouplist(account.pw_name, account.pw_gid))
+    with tempfile.TemporaryDirectory(prefix="healthcheck-uid-", dir="/tmp") as directory:
+        root = Path(directory)
+        # Keep the temporary tree traversable by the notebook user, and keep the
+        # log directory non-sticky so both root and the notebook user can create
+        # the log file under fs.protected_regular=2.
+        root.chmod(0o755)
+        bin_dir = root / "bin"
+        bin_dir.mkdir(mode=0o755)
+        bin_dir.chmod(0o755)
+        log_dir = root / "log"
+        log_dir.mkdir(mode=0o777)
+        log_dir.chmod(0o777)
+        log_file = log_dir / "python3.log"
+        marker = bin_dir / "python3"
+        marker.write_text(
+            "#!/bin/sh\n"
+            'printf "%s:%s:%s\\n" "$(/usr/bin/id -u)" "$(/usr/bin/id -g)" '
+            '"$(/usr/bin/id -G)" >> "$NEURODESKTOP_HEALTHCHECK_UID_LOG"\n'
+            'exec /opt/conda/bin/python3 "$@"\n'
+        )
+        marker.chmod(0o755)
+        env = {
+            **os.environ,
+            "NB_USER": nb_user,
+            "NEURODESKTOP_RUNTIME": "container",
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "NEURODESKTOP_HEALTHCHECK_UID_LOG": str(log_file),
+        }
+        result = subprocess.run(
+            ["/usr/bin/python3", "-I", "/opt/neurodesktop/glass/healthcheck.py"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert log_file.is_file(), (
+            f"healthcheck did not invoke python3 from PATH (rc={result.returncode}): "
+            f"{result.stdout}{result.stderr}"
+        )
+        entries = []
+        for line in log_file.read_text().splitlines():
+            if not line:
+                continue
+            uid_str, gid_str, groups_str = line.split(":", 2)
+            entries.append((int(uid_str), int(gid_str), [int(g) for g in groups_str.split()]))
+        assert entries, (
+            f"healthcheck marker recorded no UIDs (rc={result.returncode}): "
+            f"{result.stdout}{result.stderr}"
+        )
+        for uid, gid, groups in entries:
+            assert (uid, gid) == (account.pw_uid, account.pw_gid), (
+                f"healthcheck ran python3 as {(uid, gid)}, "
+                f"expected {(account.pw_uid, account.pw_gid)}"
+            )
+            assert set(groups) == expected_groups
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_code_server_private_socket_serves_owner_and_rejects_other_uid():
     config = resolve_source("/opt/neurodesktop/jupyter_notebook_config.py.template",
                             "config/jupyter/jupyter_notebook_config.py.template").read_text()
