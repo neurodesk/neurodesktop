@@ -1723,7 +1723,10 @@ RUN --mount=type=bind,source=config/jupyter,target=/tmp/jupyter,ro \
     && chmod +x /usr/bin/fusermount \
     && mkdir -p /usr/local/bin/start-notebook.d /usr/local/bin/before-notebook.d /opt/neurodesktop/scripts /opt/neurodesktop/webapp_wrapper \
     && install -m 0755 /tmp/jupyter/start_notebook.sh /usr/local/bin/start-notebook.d/start_notebook.sh \
+    && install -m 0755 /tmp/jupyter/10activate-conda-env.sh /usr/local/bin/before-notebook.d/10activate-conda-env.sh \
     && install -m 0755 /tmp/jupyter/before_notebook.sh /usr/local/bin/before-notebook.d/before_notebook.sh \
+    && install -m 0755 /tmp/jupyter/entrypoint.sh /opt/neurodesktop/entrypoint.sh \
+    && install -m 0755 /tmp/jupyter/user_entrypoint.sh /opt/neurodesktop/user_entrypoint.sh \
     && install -m 0755 /tmp/jupyter/startup_security.py /opt/neurodesktop/startup_security.py \
     && install -m 0755 -o root -g root /tmp/jupyter/neurodesk_update.py /usr/local/bin/neurodesk-update \
     && /usr/bin/python3 -I -c 'import runpy; runpy.run_path("/usr/local/bin/neurodesk-update")["install_update_launcher"]()' \
@@ -1919,6 +1922,9 @@ RUN find /opt/neurodesktop/glass -type f -exec chmod 0644 {} + \
 USER root
 
 WORKDIR "/home/${NB_USER}"
+
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/opt/neurodesktop/entrypoint.sh"]
+CMD ["start-notebook.py"]
 
 HEALTHCHECK --interval=1m --timeout=1s --start-period=3s --retries=3 CMD /usr/bin/python3 -I /opt/neurodesktop/glass/healthcheck.py || exit 1
 

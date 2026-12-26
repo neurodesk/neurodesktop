@@ -734,6 +734,7 @@ non-obvious tiers protect.
 | Slurm dashboard launcher and user identity | `pytest tests/unit/test_launcher_webapps.py tests/unit/test_slurm_user_identity.py tests/unit/test_jupyterlab_slurm_build.py` | `pytest /opt/tests/test_slurm.py /opt/tests/test_workspace_link_routing_image.py` |
 | Local Slurm after a container restart | `pytest tests/unit/test_slurm_restart.py tests/unit/test_slurm_image_validation.py` | `bash scripts/verify_slurm_image.sh IMAGE` |
 | RDP after a container restart | `pytest tests/unit/test_startup_security.py -k rdp` | `bash scripts/verify_rdp_restart_image.sh IMAGE` |
+| Root startup system-program path | `pytest tests/unit/test_root_startup_path.py` | `bash scripts/verify_root_startup_path_image.sh IMAGE` |
 | Slurm private-worker source fetch and build | `pytest tests/unit/test_slurm_env_compat.py` (needs GNU `sha256sum`) | `bash scripts/verify_slurm_image.sh IMAGE` |
 | Subscription agent workflows and failure reporting | `pytest tests/unit/test_agentic_*.py tests/unit/test_report_workflow_failure.py` | Worker Docker sandbox probe |
 
@@ -966,6 +967,20 @@ verifies that `xrdp`, `xrdp-sesman`, the published port file under
 `/run/neurodesktop/rdp/`, and the `127.0.0.1` listener return after each
 restart, and runs `test_guac_rdp_tunnel`. PR image acceptance runs this check on
 both amd64 and native arm64 candidates.
+
+`bash scripts/verify_root_startup_path_image.sh IMAGE` starts a disposable
+container under default Docker permissions, records the Jupyter server's `PATH`,
+`PS1`, and conda environment, places harmless marker wrappers in `/opt/conda/bin`
+(covering `tini`, `start.sh`, `conda`, `stat`, `sudo`, `id`, `date`, `grep`,
+`tr`, `touch`, `mount`, `true`, `curl`, `chown`, and `python3`) and
+`/opt/conda/etc/conda/activate.d/` as the notebook user, verifies a root control
+call is logged, restarts the container, and confirms that no marker ran as UID 0,
+conda activation ran as the notebook user, Jupyter answers, and the server's
+`PATH`, `PS1`, and conda variables match before the restart. PR image acceptance
+runs this check on both amd64 and native arm64 candidates. Checkout tests in
+`tests/unit/test_root_startup_path.py` execute the startup scripts with marker
+programs first in `PATH` and check the image verification script against a
+Docker stand-in.
 
 voxl desktop streaming has checkout and installed-image tests.
 [`pytest tests/unit/test_voxl_launcher.py`](../tests/unit/test_voxl_launcher.py)
