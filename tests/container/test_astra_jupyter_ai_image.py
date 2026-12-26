@@ -218,9 +218,14 @@ def test_jupyter_server_mcp_banner_respects_fastmcp_setting():
             "print('ok')",
         ]
     )
-    code, output = run_cmd(["/opt/conda/bin/python", "-c", probe])
-    assert code == 0, output
-    assert "ok" in output
+    result = subprocess.run(
+        ["/opt/conda/bin/python", "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "ok"
 
 
 def test_jupyter_ai_server_and_frontend_extensions_are_compatible():
