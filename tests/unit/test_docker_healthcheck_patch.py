@@ -66,3 +66,46 @@ def test_patch_reports_upstream_selector_changes(healthcheck):
     assert result.returncode != 0
     assert "runtime-file selector changed" in result.stderr
     assert healthcheck.read_bytes() == original
+
+
+def _parse_duration_seconds(raw: str) -> int:
+    total = 0
+    num = ""
+    units = {"s": 1, "m": 60, "h": 3600}
+    for ch in raw:
+        if ch.isdigit():
+            num += ch
+        elif ch in units and num:
+            total += int(num) * units[ch]
+            num = ""
+        else:
+            raise ValueError(f"Unsupported duration format: {raw!r}")
+    if num or total <= 0:
+        raise ValueError(f"Unsupported duration format: {raw!r}")
+    return total
+
+
+def test_dockerfile_healthcheck_fits_slow_first_start_and_reports_failures():
+    dockerfile = repo_path("Dockerfile").read_text(encoding="utf-8")
+    healthchecks = [
+        line.strip()
+        for line in dockerfile.splitlines()
+        if line.strip().startswith("HEALTHCHECK ")
+    ]
+    assert len(healthchecks) == 1, healthchecks
+    line = healthchecks[0]
+    assert "CMD /usr/bin/python3 -I /opt/neurodesktop/glass/healthcheck.py || exit 1" in line
+
+    options = {}
+    for token in line.split("CMD", 1)[0].split()[1:]:
+        key, value = token.split("=", 1)
+        options[key] = value
+
+    # Slow first starts (e.g. cold WSL disk cache) must stay "starting" rather
+    # than tripping "unhealthy". Docker 25+ polls every 5s during start-period
+    # without needing --start-interval, which older OCI builders reject.
+    assert _parse_duration_seconds(options["--start-period"]) >= 300
+    assert "--start-interval" not in options
+    assert _parse_duration_seconds(options["--timeout"]) >= 10
+    assert _parse_duration_seconds(options["--interval"]) <= 60
+    assert int(options["--retries"]) >= 3

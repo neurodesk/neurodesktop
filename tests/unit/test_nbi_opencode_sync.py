@@ -544,6 +544,87 @@ def test_boot_sync_writes_config_without_contacting_running_server(tmp_path):
         server.server_close()
 
 
+def test_nbi_boot_fast_path_skips_redundant_python_on_default_synced_home(tmp_path):
+    """A synced default home skips redundant MCP/repair Python launches while keeping OpenCode mirroring."""
+    import shlex
+    import sys
+
+    test_script, home_dir = make_nbi_setup_sandbox(tmp_path)
+    # Seed the real image MCP default (which contains brain-researcher) and real opencode.json.
+    real_mcp = resolve_source(
+        "/opt/jovyan_defaults/.jupyter/nbi/mcp.json", "config/agents/nbi_mcp.json"
+    ).read_text(encoding="utf-8")
+    (tmp_path / "nbi-default-mcp.json").write_text(real_mcp, encoding="utf-8")
+    real_opencode = resolve_source(
+        "/opt/jovyan_defaults/.config/opencode/opencode.json",
+        "config/agents/opencode_config.json",
+    ).read_text(encoding="utf-8")
+    opencode_dir = home_dir / ".config/opencode"
+    opencode_dir.mkdir(parents=True)
+    (opencode_dir / "opencode.json").write_text(real_opencode, encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_log = tmp_path / "py_calls"
+    wrapper = bin_dir / "python3"
+    wrapper.write_text(
+        f"#!/bin/bash\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(calls_log))}\n"
+        f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+    env = {**os.environ, "HOME": str(home_dir), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    for name in ("NEURODESK_API_KEY", "BR_MCP_TOKEN", "JUPYTER_RUNTIME_DIR"):
+        env.pop(name, None)
+
+    # First boot on a seeded home: strips brain-researcher from mcp.json and runs
+    # nbi_mirror_opencode.py, but skips the redundant default-config repair pass.
+    first = subprocess.run(
+        ["bash", str(test_script), "--no-refresh"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert first.returncode == 0, first.stderr
+    first_calls = calls_log.read_text(encoding="utf-8").splitlines()
+    assert len(first_calls) == 2, first_calls
+    assert first_calls[0] == "-"
+    assert "nbi_mirror_opencode.py" in first_calls[1]
+    assert json.loads((home_dir / ".jupyter/nbi/mcp.json").read_text(encoding="utf-8")) == {
+        "mcpServers": {}
+    }
+
+    # Second boot on the synced home: skips both MCP sync and repair, running only
+    # nbi_mirror_opencode.py for the seeded opencode.json.
+    calls_log.unlink()
+    second = subprocess.run(
+        ["bash", str(test_script), "--no-refresh"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert second.returncode == 0, second.stderr
+    second_calls = calls_log.read_text(encoding="utf-8").splitlines()
+    assert len(second_calls) == 1, second_calls
+    assert "nbi_mirror_opencode.py" in second_calls[0]
+
+    # Without opencode.json on an already-synced home: zero Python launches.
+    (opencode_dir / "opencode.json").unlink()
+    calls_log.unlink()
+    third = subprocess.run(
+        ["bash", str(test_script), "--no-refresh"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+    assert third.returncode == 0, third.stderr
+    assert not calls_log.exists(), f"Unexpected Python launches: {calls_log.read_text()}"
+
+
 # --- Mirroring the OpenCode selection: wrapper contract ----------------------
 
 
