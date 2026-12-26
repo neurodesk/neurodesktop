@@ -21,8 +21,122 @@ else
 fi
 STARTUP_LOCK_DIR="${STARTUP_STATE_DIR}/lock"
 STARTUP_DONE_FILE="${STARTUP_STATE_DIR}/done"
+CODESERVER_LOCK_DIR="${STARTUP_STATE_DIR}/codeserver-extensions.lock"
+CODESERVER_DONE_FILE="${STARTUP_STATE_DIR}/codeserver-extensions.done"
+
+# Best-effort: install a small set of useful code-server extensions.
+ensure_codeserver_extension() {
+    local ext_name="$1"
+    shift
+    local ext_pattern="${1:-${ext_name}-*}"
+    if [ "$#" -gt 0 ]; then
+        shift
+    fi
+    if [ "$#" -eq 0 ]; then
+        set -- "${ext_name}"
+    fi
+
+    local ext_dir="${HOME}/.local/share/code-server/extensions"
+    local log_file="${STARTUP_STATE_DIR}/code-server-${ext_name,,}-extension-install.log"
+
+    mkdir -p "${ext_dir}"
+
+    if find "${ext_dir}" -maxdepth 1 -type d -iname "${ext_pattern}" -print -quit | grep -q .; then
+        return
+    fi
+
+    local ext_id
+    for ext_id in "$@"; do
+        echo "[INFO] Installing code-server ${ext_name} extension (${ext_id})..."
+        if code-server --install-extension "${ext_id}" >"${log_file}" 2>&1; then
+            return
+        fi
+    done
+
+    echo "[WARN] Could not install ${ext_name} extension. Check ${log_file} for details."
+}
+
+ensure_codeserver_extensions() {
+    if ! command -v code-server >/dev/null 2>&1; then
+        return
+    fi
+
+    # Prune obsolete extension directories and cached VSIX trash left by
+    # earlier sessions, and disable background extension auto-updates on
+    # existing homes unless the user explicitly opted in.
+    if [ -f /opt/neurodesktop/code_server_ready.py ]; then
+        /usr/bin/python3 -I /opt/neurodesktop/code_server_ready.py --prune-extensions || true
+    fi
+
+    # Anthropic Claude assistant
+    ensure_codeserver_extension "anthropic.claude-code"
+
+    # OpenAI Codex / ChatGPT assistant
+    ensure_codeserver_extension "openai.chatgpt"
+
+    # GitHub auth and PR integration
+    ensure_codeserver_extension "github.vscode-pull-request-github"
+
+    # Python and Jupyter notebook support
+    ensure_codeserver_extension "ms-python.python"
+    ensure_codeserver_extension "ms-toolsai.jupyter"
+
+    # CSV table viewer/editor
+    ensure_codeserver_extension "ReprEng.csv"
+
+    # NIfTI/medical image viewer
+    ensure_codeserver_extension "korbinianeckstein.niivue"
+
+    # slurm extension
+    ensure_codeserver_extension "xy-sss.slurm--extension"
+
+    # Clear VSIX archives moved into CachedExtensionVSIXs/.trash during install.
+    if [ -f /opt/neurodesktop/code_server_ready.py ]; then
+        /usr/bin/python3 -I /opt/neurodesktop/code_server_ready.py --prune-vsix-trash || true
+    fi
+}
+
+ensure_codeserver_extensions_after_jupyter() {
+    if [ -f "$CODESERVER_DONE_FILE" ]; then
+        return 0
+    fi
+
+    # Kernel-held flock ensures only one waiter/installer runs at a time while
+    # automatically releasing on container stop/restart if interrupted mid-wait.
+    local lock_status=0
+    { mkdir -p "$CODESERVER_LOCK_DIR" && exec 9<"$CODESERVER_LOCK_DIR" && flock -n -E 200 9; } || lock_status=$?
+    if [ "$lock_status" -eq 200 ]; then
+        return 0
+    elif [ "$lock_status" -ne 0 ]; then
+        echo "[WARN] Could not lock ${CODESERVER_LOCK_DIR}; continuing code-server extension setup without lock." >&2
+    fi
+
+    if [ -f "$CODESERVER_DONE_FILE" ]; then
+        exec 9<&- 2>/dev/null || true
+        return 0
+    fi
+
+    # In Glass mode Jupyter starts on demand rather than at boot, so do not
+    # block background extension installs on a server that may not launch.
+    # In container mode wait up to 300s (matching HEALTHCHECK --start-period)
+    # so first-run VS Code extension downloads/extractions do not contend with
+    # slow cold starts, then proceed as a bounded fallback if readiness times out.
+    if [ "${NEURODESKTOP_RUNTIME:-container}" != glass ] && [ -f /opt/neurodesktop/wait_for_jupyter.py ]; then
+        local -a wait_py=(python3)
+        if [ -x /usr/bin/python3 ]; then
+            wait_py=(/usr/bin/python3 -I)
+        fi
+        "${wait_py[@]}" /opt/neurodesktop/wait_for_jupyter.py --timeout 300 9<&- >/dev/null 2>&1 || true
+    fi
+    ensure_codeserver_extensions 9<&-
+    touch "$CODESERVER_DONE_FILE" 2>/dev/null || true
+    exec 9<&- 2>/dev/null || true
+}
 
 if [ -f "$STARTUP_DONE_FILE" ]; then
+    if [ ! -f "$CODESERVER_DONE_FILE" ]; then
+        ensure_codeserver_extensions_after_jupyter &
+    fi
     echo "[INFO] jupyterlab_startup already completed. Skipping."
     exit 0
 fi
@@ -238,94 +352,6 @@ if [ -x /opt/neurodesktop/nbi_setup.sh ]; then
     /opt/neurodesktop/nbi_setup.sh --no-refresh || \
         echo "[WARN] nbi_setup.sh failed; Notebook Intelligence may require manual configuration."
 fi
-
-# Best-effort: install a small set of useful code-server extensions.
-ensure_codeserver_extension() {
-    local ext_name="$1"
-    shift
-    local ext_pattern="${1:-${ext_name}-*}"
-    if [ "$#" -gt 0 ]; then
-        shift
-    fi
-    if [ "$#" -eq 0 ]; then
-        set -- "${ext_name}"
-    fi
-
-    local ext_dir="${HOME}/.local/share/code-server/extensions"
-    local log_file="${STARTUP_STATE_DIR}/code-server-${ext_name,,}-extension-install.log"
-
-    mkdir -p "${ext_dir}"
-
-    if find "${ext_dir}" -maxdepth 1 -type d -iname "${ext_pattern}" -print -quit | grep -q .; then
-        return
-    fi
-
-    local ext_id
-    for ext_id in "$@"; do
-        echo "[INFO] Installing code-server ${ext_name} extension (${ext_id})..."
-        if code-server --install-extension "${ext_id}" >"${log_file}" 2>&1; then
-            return
-        fi
-    done
-
-    echo "[WARN] Could not install ${ext_name} extension. Check ${log_file} for details."
-}
-
-ensure_codeserver_extensions() {
-    if ! command -v code-server >/dev/null 2>&1; then
-        return
-    fi
-
-    # Prune obsolete extension directories and cached VSIX trash left by
-    # earlier sessions, and disable background extension auto-updates on
-    # existing homes unless the user explicitly opted in.
-    if [ -f /opt/neurodesktop/code_server_ready.py ]; then
-        /usr/bin/python3 -I /opt/neurodesktop/code_server_ready.py --prune-extensions || true
-    fi
-
-    # Anthropic Claude assistant
-    ensure_codeserver_extension "anthropic.claude-code"
-
-    # OpenAI Codex / ChatGPT assistant
-    ensure_codeserver_extension "openai.chatgpt"
-
-    # GitHub auth and PR integration
-    ensure_codeserver_extension "github.vscode-pull-request-github"
-
-    # Python and Jupyter notebook support
-    ensure_codeserver_extension "ms-python.python"
-    ensure_codeserver_extension "ms-toolsai.jupyter"
-
-    # CSV table viewer/editor
-    ensure_codeserver_extension "ReprEng.csv"
-
-    # NIfTI/medical image viewer
-    ensure_codeserver_extension "korbinianeckstein.niivue"
-    
-    # slurm extension
-    ensure_codeserver_extension "xy-sss.slurm--extension"
-
-    # Clear VSIX archives moved into CachedExtensionVSIXs/.trash during install.
-    if [ -f /opt/neurodesktop/code_server_ready.py ]; then
-        /usr/bin/python3 -I /opt/neurodesktop/code_server_ready.py --prune-vsix-trash || true
-    fi
-}
-
-ensure_codeserver_extensions_after_jupyter() {
-    # In Glass mode Jupyter starts on demand rather than at boot, so do not
-    # block background extension installs on a server that may not launch.
-    # In container mode wait up to 300s (matching HEALTHCHECK --start-period)
-    # so first-run VS Code extension downloads/extractions do not contend with
-    # slow cold starts, then proceed as a bounded fallback if readiness times out.
-    if [ "${NEURODESKTOP_RUNTIME:-container}" != glass ] && [ -f /opt/neurodesktop/wait_for_jupyter.py ]; then
-        local -a wait_py=(python3)
-        if [ -x /usr/bin/python3 ]; then
-            wait_py=(/usr/bin/python3 -I)
-        fi
-        "${wait_py[@]}" /opt/neurodesktop/wait_for_jupyter.py --timeout 300 >/dev/null 2>&1 || true
-    fi
-    ensure_codeserver_extensions
-}
 
 ensure_codeserver_extensions_after_jupyter &
 

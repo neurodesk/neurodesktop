@@ -37,10 +37,12 @@ def test_codeserver_extension_install_waits_for_jupyter(tmp_path):
     """Background extension installs wait up to 300s in container mode, fall back on timeout, and run directly in Glass mode."""
     script = _startup_script_path().read_text(encoding="utf-8")
     start = script.index("ensure_codeserver_extensions_after_jupyter() {")
-    end = script.index("\nensure_codeserver_extensions_after_jupyter &", start)
+    end = script.index('\nif [ -f "$STARTUP_DONE_FILE" ]; then', start)
     func = script[start:end]
 
     order_log = tmp_path / "order.log"
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
     fake_wait = tmp_path / "wait_for_jupyter.py"
     fake_wait.write_text(
         "import os, sys\n"
@@ -51,18 +53,26 @@ def test_codeserver_extension_install_waits_for_jupyter(tmp_path):
     )
     driver = tmp_path / "driver.sh"
     driver.write_text(
-        func.replace("/opt/neurodesktop/wait_for_jupyter.py", str(fake_wait))
+        f'CODESERVER_LOCK_DIR="{state_dir}/codeserver-extensions.lock"\n'
+        f'CODESERVER_DONE_FILE="{state_dir}/codeserver-extensions.done"\n'
+        + func.replace("/opt/neurodesktop/wait_for_jupyter.py", str(fake_wait))
         + f"\nensure_codeserver_extensions() {{ echo install >> '{order_log}'; }}\n"
         + "ensure_codeserver_extensions_after_jupyter\n",
         encoding="utf-8",
     )
 
-    # Container mode: waits with 300s budget before installing.
+    # Container mode: waits with 300s budget before installing and records done marker.
     subprocess.run(["bash", str(driver)], check=True, timeout=15)
     assert order_log.read_text(encoding="utf-8").splitlines() == ["wait:--timeout 300", "install"]
+    assert (state_dir / "codeserver-extensions.done").is_file()
+
+    # Completed marker prevents duplicate installation on a subsequent call.
+    order_log.unlink()
+    subprocess.run(["bash", str(driver)], check=True, timeout=15)
+    assert not order_log.exists()
 
     # Container mode timeout fallback: non-zero exit still proceeds to install.
-    order_log.unlink()
+    (state_dir / "codeserver-extensions.done").unlink()
     subprocess.run(
         ["bash", str(driver)],
         env={**os.environ, "FAKE_WAIT_RC": "1"},
@@ -73,6 +83,7 @@ def test_codeserver_extension_install_waits_for_jupyter(tmp_path):
 
     # Glass mode: Jupyter starts on demand, so skip waiting and install directly.
     order_log.unlink()
+    (state_dir / "codeserver-extensions.done").unlink()
     subprocess.run(
         ["bash", str(driver)],
         env={**os.environ, "NEURODESKTOP_RUNTIME": "glass"},
@@ -80,6 +91,53 @@ def test_codeserver_extension_install_waits_for_jupyter(tmp_path):
         timeout=15,
     )
     assert order_log.read_text(encoding="utf-8").splitlines() == ["install"]
+
+
+def test_codeserver_extension_install_recovers_after_interrupted_startup(tmp_path):
+    """A container restart after STARTUP_DONE_FILE was written still schedules unfinished extension installs."""
+    script = _startup_script_path().read_text(encoding="utf-8")
+    start = script.index("ensure_codeserver_extensions_after_jupyter() {")
+    end = script.index("\nif ! mkdir \"$STARTUP_LOCK_DIR\"", start)
+    snippet = script[start:end]
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    done_file = state_dir / "done"
+    done_file.touch()
+    order_log = tmp_path / "order.log"
+    fake_wait = tmp_path / "wait_for_jupyter.py"
+    fake_wait.write_text(
+        f"with open({str(order_log)!r}, 'a', encoding='utf-8') as f: f.write('wait\\n')\n",
+        encoding="utf-8",
+    )
+    driver = tmp_path / "restart.sh"
+    driver.write_text(
+        f'STARTUP_DONE_FILE="{done_file}"\n'
+        f'CODESERVER_LOCK_DIR="{state_dir}/codeserver-extensions.lock"\n'
+        f'CODESERVER_DONE_FILE="{state_dir}/codeserver-extensions.done"\n'
+        f"ensure_codeserver_extensions() {{ echo install >> '{order_log}'; }}\n"
+        + snippet.replace("/opt/neurodesktop/wait_for_jupyter.py", str(fake_wait))
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # First restart after an interrupted wait: STARTUP_DONE_FILE exists,
+    # CODESERVER_DONE_FILE does not -> re-schedules and completes extension install.
+    subprocess.run(["bash", "-c", f'bash "{driver}"; wait'], check=True, timeout=15)
+    # Background child inside restart.sh may finish slightly after restart.sh exits.
+    import time
+
+    deadline = time.monotonic() + 5
+    while not (state_dir / "codeserver-extensions.done").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert (state_dir / "codeserver-extensions.done").is_file()
+    assert order_log.read_text(encoding="utf-8").splitlines() == ["wait", "install"]
+
+    # Next restart after completion: does not re-run.
+    order_log.unlink()
+    subprocess.run(["bash", str(driver)], check=True, timeout=15)
+    time.sleep(0.1)
+    assert not order_log.exists()
 
 
 def test_default_vscode_settings_disable_extension_auto_updates():
