@@ -912,4 +912,83 @@ async function reportWorkflowFailure({ github, context, core, repairEnabled = tr
   return { issue: issue.number, dispatched: true, operational };
 }
 
-module.exports = { reportWorkflowFailure, WORKFLOWS, OPERATIONAL_WORKFLOWS };
+// GitHub Actions suppresses downstream workflow_run events for runs dispatched
+// with GITHUB_TOKEN, so a bot-dispatched operational workflow reports its own
+// failure from a hosted job using the same incident markers and deduplication.
+async function reportOperationalRunFailure({
+  github, context, core, kind = null, subject = null, runAttempt = null,
+}) {
+  const { owner, repo } = context.repo;
+  const runId = context.runId;
+  const attempt = Number(runAttempt ?? process.env.GITHUB_RUN_ATTEMPT ?? context.runAttempt ?? 1);
+  if (!Number.isSafeInteger(runId) || runId <= 0 || !Number.isSafeInteger(attempt) || attempt <= 0) {
+    throw new Error("Operational failure run has an invalid run ID or attempt");
+  }
+  const run = (await github.rest.actions.getWorkflowRunAttempt({
+    owner, repo, run_id: runId, attempt_number: attempt,
+  })).data;
+  if (!run || run.id !== runId || run.run_attempt !== attempt || !OPERATIONAL_WORKFLOWS.has(run.name)) {
+    return { skipped: true };
+  }
+  const defaultBranch = context.payload?.repository?.default_branch
+    || (await github.rest.repos.get({ owner, repo })).data.default_branch;
+  if (typeof defaultBranch !== "string" || !defaultBranch) {
+    throw new Error("Repository default branch is missing");
+  }
+  // Exclude the still-running self-reporting job so observationOf computes a
+  // finite completion timestamp from the finished jobs in this attempt.
+  const wrappedGithub = {
+    rest: github.rest,
+    async paginate(method, params) {
+      const items = await github.paginate(method, params);
+      if (method === github.rest.actions.listJobsForWorkflowRunAttempt
+          && params.run_id === runId && params.attempt_number === attempt) {
+        return items.filter((job) => job.status === "completed"
+          && (FAILED.has(job.conclusion) || job.conclusion === "cancelled" || Boolean(job.completed_at)));
+      }
+      return items;
+    },
+  };
+  const serverUrl = context.serverUrl || "https://github.com";
+  const syntheticContext = {
+    repo: { owner, repo },
+    serverUrl,
+    payload: {
+      repository: { default_branch: defaultBranch },
+      workflow_run: { ...run, status: "completed", conclusion: "failure" },
+    },
+  };
+  const reported = await reportWorkflowFailure({
+    github: wrappedGithub, context: syntheticContext, core, repairEnabled: false,
+  });
+  if (kind === "issue" && /^[1-9]\d*$/.test(String(subject || "")) && reported?.issue) {
+    const targetNumber = Number(subject);
+    if (targetNumber !== reported.issue) {
+      try {
+        const target = (await github.rest.issues.get({
+          owner, repo, issue_number: targetNumber,
+        })).data;
+        const operationalTarget = (target.labels || []).some((label) => label.name === "agentic-operations");
+        if (target.state === "open" && !target.pull_request && !operationalTarget) {
+          const noticeMarker = `<!-- neurodesktop-agentic-failure: run=${runId} attempt=${attempt} -->`;
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner, repo, issue_number: targetNumber, per_page: 100,
+          });
+          if (!comments.some((comment) => ownsMarker(comment, noticeMarker))) {
+            const runUrl = `${serverUrl}/${owner}/${repo}/actions/runs/${runId}/attempts/${attempt}`;
+            await github.rest.issues.createComment({
+              owner, repo, issue_number: targetNumber,
+              body: `${noticeMarker}\nAutomatic issue repair failed in [run ${runId} (attempt ${attempt})](${runUrl}). Operational failure tracked in #${reported.issue}.`,
+            });
+          }
+          return { ...reported, notifiedIssue: targetNumber };
+        }
+      } catch (error) {
+        core.warning?.(`Could not notify issue #${targetNumber} of operational failure: ${error.message}`);
+      }
+    }
+  }
+  return reported;
+}
+
+module.exports = { reportWorkflowFailure, reportOperationalRunFailure, WORKFLOWS, OPERATIONAL_WORKFLOWS };

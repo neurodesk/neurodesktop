@@ -101,7 +101,10 @@ Use `--sudo` only when your local Docker installation requires `sudo -n`.
 The probe uses dummy credentials and makes no model call. It verifies stdin,
 checkout writes, denied credential/process/output reads, protected writes,
 and denied tool network access. It also checks that temporary bind mounts
-are visible to Docker. Every worker run executes this probe before Codex.
+are visible to Docker. Each attempt allows 120 seconds and retries once on a
+timeout (never on a non-zero exit or modified dummy auth file), reporting
+container state and bounded output tails when a timeout occurs. Every worker
+run executes this probe before Codex.
 The administrator must still verify the real persistent auth mount.
 
 The workflows use no `OPENAI_API_KEY` or `CODEX_API_KEY`. Do not copy the login

@@ -315,3 +315,33 @@ def test_auth_storage_readiness_requires_built_image_but_not_passing_canary():
     build = next(step for step in steps if step.get('id') == 'build_worker')
     assert 'docker build --tag neurodesktop-agentic:' in build['run']
     assert steps.index(build) < steps.index(auth)
+
+
+def test_worker_reports_bot_dispatched_operational_failures_from_hosted_job():
+    import yaml
+
+    job = yaml.safe_load(source('agentic-worker.yml'))['jobs']['report_failure']
+    assert job['runs-on'] == 'ubuntu-latest'
+    assert job['needs'] == ['prepare', 'candidate', 'publish']
+    condition = job['if']
+    assert 'always()' in condition
+    assert "github.event_name == 'workflow_dispatch'" in condition
+    assert "github.triggering_actor == 'github-actions[bot]'" in condition
+    for dependency in ('prepare', 'candidate', 'publish'):
+        assert f"needs.{dependency}.result == 'failure'" in condition
+    assert job['permissions'] == {
+        'contents': 'read',
+        'actions': 'read',
+        'issues': 'write',
+        'pull-requests': 'read',
+    }
+    assert 'secrets.' not in str(job)
+    checkout = next(step for step in job['steps'] if step.get('uses', '').startswith('actions/checkout@'))
+    assert checkout['with']['ref'] == '${{ github.event.repository.default_branch }}'
+    assert checkout['with']['persist-credentials'] is False
+    report_step = next(step for step in job['steps'] if step.get('uses', '').startswith('actions/github-script@'))
+    assert report_step['env'] == {
+        'TASK_KIND': '${{ inputs.kind }}',
+        'TASK_SUBJECT': '${{ inputs.subject }}',
+    }
+    assert 'reportOperationalRunFailure' in report_step['with']['script']
