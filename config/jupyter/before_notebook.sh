@@ -86,33 +86,7 @@ fix_home_ownership_if_needed() {
     fi
 }
 
-link_data_dir_if_present() {
-    local source_dir="/data"
-    local home_dir="${HOME:-/home/${NB_USER}}"
-    local target_link="${home_dir}/data"
-
-    if [ ! -d "$source_dir" ] || [ ! -d "$home_dir" ]; then
-        return
-    fi
-
-    if [ -L "$target_link" ]; then
-        if [ "$(readlink "$target_link")" = "$source_dir" ]; then
-            return
-        fi
-        echo "[WARN] ${target_link} already exists as a symlink to a different location. Skipping."
-        return
-    fi
-
-    if [ -e "$target_link" ]; then
-        echo "[WARN] ${target_link} already exists and is not a symlink. Skipping."
-        return
-    fi
-
-    ln -s "$source_dir" "$target_link"
-}
-
 fix_home_ownership_if_needed
-link_data_dir_if_present
 
 if [ "$EUID" -eq 0 ]; then
     /usr/bin/python3 -I /opt/neurodesktop/startup_security.py || exit 1
@@ -161,24 +135,8 @@ if [ "$EUID" -eq 0 ]; then
             # CVMFS_DISABLE is false and CVMFS should be enabled.
 
             # needs to be kept in sync with config/cvmfs/default.local
-            CACHE_DIR="${HOME}/cvmfs_cache"
-
-            if [ -L "$CACHE_DIR" ]; then
-                echo "[WARN] Refusing symlinked CVMFS cache directory at $CACHE_DIR"
-            else
-                # Create the cache directory if it doesn't exist
-                if [ ! -d "$CACHE_DIR" ]; then
-                    echo "Creating CVMFS cache directory at $CACHE_DIR"
-                    mkdir -p "$CACHE_DIR"
-                else
-                    echo "CVMFS cache directory already exists at $CACHE_DIR"
-                fi
-
-                # Make sure the CVMFS user can access the cache directory
-                chmod 755 "${HOME}"
-                # The cache directory needs to be owned by cvmfs user and group
-                chown -R cvmfs:root "$CACHE_DIR"
-            fi
+            /usr/bin/python3 -I /opt/neurodesktop/startup_security.py cvmfs-cache "${HOME:-/home/${NB_USER}}" || \
+                echo "[WARN] Continuing without a prepared CVMFS cache directory."
 
             # try to list the directory in case it's autofs mounted outside
             ls /cvmfs/neurodesk.ardc.edu.au/neurodesk-modules/ 2>/dev/null && echo "CVMFS is ready" || echo "CVMFS directory not there. Trying internal fuse mount next."
@@ -229,56 +187,24 @@ if [ "$EUID" -eq 0 ]; then
     fi
 fi
 
-# Source custom scripts in .bashrc if they are not already there.
-# Refuse to follow a user-controlled symlink when running as root.
-BASHRC_FILE="${HOME:-/home/${NB_USER}}/.bashrc"
-INIT_MODULES="if [ -f '/usr/share/module.sh' ]; then source /usr/share/module.sh; fi"
-PERSISTENT_HISTORY_MARKER="# Neurodesk persistent bash history"
-
-if [ "$EUID" -eq 0 ] && [ -L "$BASHRC_FILE" ]; then
-    echo "[WARN] Refusing to modify symlinked ${BASHRC_FILE} as root."
-else
-touch "$BASHRC_FILE"
-# Add module.sh if not already in .bashrc
-if ! grep -qF "$INIT_MODULES" "$BASHRC_FILE"; then
-    echo "$INIT_MODULES" >> "$BASHRC_FILE"
-fi
-
-# Ensure bash history is durable across terminal and session restarts.
-if ! grep -qF "$PERSISTENT_HISTORY_MARKER" "$BASHRC_FILE"; then
-    cat >> "$BASHRC_FILE" <<'EOF'
-
-# Neurodesk persistent bash history
-if [[ $- == *i* ]]; then
-    shopt -s histappend
-    if [ -d "${HOME}/neurodesktop-storage" ] && [ -w "${HOME}/neurodesktop-storage" ]; then
-        export HISTFILE="${HOME}/neurodesktop-storage/.bash_history"
-    elif [ -d "/neurodesktop-storage" ] && [ -w "/neurodesktop-storage" ]; then
-        export HISTFILE="/neurodesktop-storage/.bash_history"
+# Root must not change files under HOME, where the notebook user can replace any
+# path with a link. Run these steps as the notebook user.
+if [ -x /opt/neurodesktop/prepare_home.sh ]; then
+    _prepare_home_dir="${HOME:-/home/${NB_USER:-jovyan}}"
+    if [ "$EUID" -eq 0 ]; then
+        if ! /usr/sbin/runuser -u "${NB_USER:-jovyan}" -- /usr/bin/env \
+            HOME="${_prepare_home_dir}" \
+            NB_USER="${NB_USER:-jovyan}" \
+            PATH="/usr/sbin:/usr/bin:/sbin:/bin" \
+            /opt/neurodesktop/prepare_home.sh --no-follow-bashrc-symlink; then
+            echo "[WARN] Failed to prepare home files in ${_prepare_home_dir}; continuing startup."
+        fi
     else
-        export HISTFILE="${HISTFILE:-$HOME/.bash_history}"
-    fi
-    export HISTSIZE=100000
-    export HISTFILESIZE=200000
-    export HISTCONTROL=ignoredups:erasedups
-
-    # Persist history continuously so abrupt terminal/session closes do not lose commands.
-    if [[ "${PROMPT_COMMAND:-}" != *"history -a"* ]]; then
-        if [ -n "${PROMPT_COMMAND:-}" ]; then
-            export PROMPT_COMMAND="history -a; history -n; ${PROMPT_COMMAND}"
-        else
-            export PROMPT_COMMAND="history -a; history -n"
+        if ! /opt/neurodesktop/prepare_home.sh; then
+            echo "[WARN] Failed to prepare home files in ${_prepare_home_dir}; continuing startup."
         fi
     fi
-fi
-EOF
-fi
-fi
-
-if [ "$EUID" -eq 0 ] && ! is_apptainer_runtime; then
-    if ! chown -h "${NB_UID}:${NB_GID}" "$BASHRC_FILE"; then
-        echo "[WARN] Failed to fix ownership of $BASHRC_FILE."
-    fi
+    unset _prepare_home_dir
 fi
 
 # Note: environment_variables.sh is sourced via /etc/bash.bashrc (set in Dockerfile)
@@ -411,13 +337,6 @@ if [ "${NEURODESKTOP_RUNTIME:-container}" != glass ] && [ -x /opt/neurodesktop/p
         /opt/neurodesktop/print_access_url.sh &
     fi
 fi
-
-# Ensure the VNC password file has the correct permissions without following symlinks
-_vnc_passwd_path="${HOME:-/home/${NB_USER}}/.vnc/passwd"
-if [ ! -L "${_vnc_passwd_path}" ] && [ -f "${_vnc_passwd_path}" ] && [ "$(stat -c %a "${_vnc_passwd_path}")" != "600" ]; then
-    chmod 600 "${_vnc_passwd_path}"
-fi
-unset _vnc_passwd_path
 
 apply_chown_if_needed() {
     local dir="$1"

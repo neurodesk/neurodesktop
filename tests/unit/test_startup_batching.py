@@ -322,6 +322,26 @@ def test_bashrc_append_preserves_symlink_and_target(tmp_path, content, mode):
     assert not calls.exists(), calls.read_text()
 
 
+@pytest.mark.parametrize("kind", ["fifo", "directory"])
+def test_bashrc_append_skips_special_files(tmp_path, kind):
+    defaults = tmp_path / "defaults"
+    defaults.mkdir()
+    (defaults / ".bashrc_append").write_text("export IMAGE_SETTING=enabled\n")
+    home = tmp_path / "home"
+    home.mkdir()
+    bashrc = home / ".bashrc"
+    if kind == "fifo":
+        os.mkfifo(bashrc)
+    else:
+        bashrc.mkdir()
+    calls = tmp_path / "calls"
+
+    append_bashrc(home, defaults, calls)
+
+    assert not calls.exists()
+    assert not bashrc.is_file()
+
+
 def _file_write_metadata(path):
     """Return stat fields affected by writes or metadata mutations, ignoring atime."""
     status = path.stat()

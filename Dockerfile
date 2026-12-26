@@ -1728,6 +1728,7 @@ RUN --mount=type=bind,source=config/jupyter,target=/tmp/jupyter,ro \
     && install -m 0755 /tmp/jupyter/entrypoint.sh /opt/neurodesktop/entrypoint.sh \
     && install -m 0755 /tmp/jupyter/user_entrypoint.sh /opt/neurodesktop/user_entrypoint.sh \
     && install -m 0755 /tmp/jupyter/startup_security.py /opt/neurodesktop/startup_security.py \
+    && install -m 0755 /tmp/jupyter/prepare_home.sh /opt/neurodesktop/prepare_home.sh \
     && install -m 0755 -o root -g root /tmp/jupyter/neurodesk_update.py /usr/local/bin/neurodesk-update \
     && /usr/bin/python3 -I -c 'import runpy; runpy.run_path("/usr/local/bin/neurodesk-update")["install_update_launcher"]()' \
     && install -m 0755 /tmp/jupyter/code_server_ready.py /opt/neurodesktop/code_server_ready.py \

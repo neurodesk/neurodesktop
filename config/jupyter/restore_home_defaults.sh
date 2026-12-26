@@ -125,6 +125,11 @@ handle_bashrc_append() {
         return 0
     fi
 
+    if [ -e "$bashrc" ] && [ ! -f "$bashrc" ]; then
+        log_warn "Not a regular file, skipping: $bashrc"
+        return 0
+    fi
+
     # Check if marker already exists in .bashrc
     if [ -f "$bashrc" ] && grep -q "$marker" "$bashrc"; then
         return 0

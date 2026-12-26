@@ -4,7 +4,7 @@ description: Two-tier test suite, per-area focused test commands, container
   build/run modes, and the negative-test convention
 parent: index.md
 status: current
-last-reviewed: "2026-12-25"
+last-reviewed: "2026-12-26"
 ---
 
 # Testing
@@ -972,13 +972,16 @@ both amd64 and native arm64 candidates.
 container under default Docker permissions, records the Jupyter server's `PATH`,
 `PS1`, and conda environment, places harmless marker wrappers in `/opt/conda/bin`
 (covering `tini`, `start.sh`, `conda`, `stat`, `sudo`, `id`, `date`, `grep`,
-`tr`, `touch`, `mount`, `true`, `curl`, `chown`, and `python3`) and
-`/opt/conda/etc/conda/activate.d/` as the notebook user, verifies a root control
-call is logged, restarts the container, waits for the background startup worker
-to finish again, and confirms that no marker ran as UID 0,
-conda activation ran as the notebook user, Jupyter answers, and the server's
-`PATH`, `PS1`, and conda variables match before the restart. PR image acceptance
-runs this check on both amd64 and native arm64 candidates. Checkout tests in
+`tr`, `touch`, `mount`, `true`, `curl`, `chown`, `chmod`, `runuser`, and `python3`)
+and `/opt/conda/etc/conda/activate.d/` as the notebook user, verifies a root
+control call is logged, links `~/.vnc` to a root-owned directory, gives
+`~/.bashrc` to root, restarts the container, waits for the background startup
+worker to finish again, and confirms that no marker ran as UID 0, conda
+activation ran as the notebook user, the root-owned `passwd` file kept its mode
+and owner, `~/.bashrc` belongs to the notebook user again with its content, the
+user's startup tasks finished, Jupyter answers, and the server's `PATH`, `PS1`,
+and conda variables match before the restart. PR image acceptance runs this
+check on both amd64 and native arm64 candidates. Checkout tests in
 `tests/unit/test_root_startup_path.py` execute the startup scripts with marker
 programs first in `PATH` and check the image verification script against a
 Docker stand-in.
@@ -1637,12 +1640,15 @@ evaluating them again. These checks need no CVMFS server or network access.
 The menu-update and startup-ownership checks run with:
 
 ```bash
-pytest tests/unit/test_neurodesk_update.py tests/unit/test_startup_security.py
+pytest tests/unit/test_neurodesk_update.py tests/unit/test_startup_security.py tests/unit/test_startup_bashrc.py
 ```
 
 They execute consecutive updates against a local Git origin, check launcher
 restoration after success and failure, reject root and read-only updates, and
-cover ownership migration without following symbolic or hard links.
+cover ownership changes in `/neurocommand` and `HOME/cvmfs_cache` without
+following symbolic or hard links, including paths that change during the run.
+`test_startup_bashrc.py` runs `prepare_home.sh` with linked, special, read-only,
+and ordinary home files.
 `tests/container/test_security_policy.py` checks the installed menu entry,
 checkout ownership, root refusal, and package-only sudo restrictions.
 

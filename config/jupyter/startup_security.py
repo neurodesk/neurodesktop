@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Root startup policy. Never grant users sudo access to this program."""
 
+import contextlib
 import errno
 import json
 import os
@@ -202,6 +203,136 @@ def prepare_neurocommand(account):
         os.close(descriptor)
 
 
+def mount_id(descriptor):
+    # A bind mount can have the same device number as the directory around it.
+    fields = Path(f"/proc/self/fdinfo/{descriptor}").read_text().split()
+    return fields[fields.index("mnt_id:") + 1]
+
+
+def change_owner(descriptor, uid, gid):
+    # fchown does not accept an O_PATH descriptor. This path always leads to the open entry.
+    os.chown(f"/proc/self/fd/{descriptor}", uid, gid)
+
+
+def chown_entry(name, directory, uid, gid, mount):
+    """Change the owner of a directory, or of a file without other hard links."""
+    try:
+        # O_PATH works without permission to read the entry, and does not wait for a named pipe.
+        entry = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
+    except FileNotFoundError:
+        return  # It was removed after it was listed.
+    try:
+        metadata = os.fstat(entry)
+        if not stat.S_ISDIR(metadata.st_mode) and not (
+            stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+        ):
+            return
+        if (metadata.st_uid, metadata.st_gid) == (uid, gid):
+            return
+        if mount_id(entry) != mount:
+            return
+        change_owner(entry, uid, gid)
+    finally:
+        os.close(entry)
+
+
+def chown_content(descriptor, uid, gid, *, topdown, onerror):
+    """Change the owner of everything below an open directory without following links.
+
+    Leave everything that is mounted below the directory alone. Pass the error of
+    each entry that fails to onerror, and continue.
+    """
+    mount = mount_id(descriptor)
+    walk = os.fwalk(".", topdown=topdown, onerror=onerror, follow_symlinks=False, dir_fd=descriptor)
+    for _, directories, files, directory in walk:
+        if mount_id(directory) != mount:
+            continue
+        for name in directories + files:
+            try:
+                chown_entry(name, directory, uid, gid, mount)
+            except OSError as error:
+                error.filename = name
+                onerror(error)
+
+
+def open_cvmfs_cache(home_descriptor):
+    """Open cvmfs_cache, or create it. Raise NotADirectoryError for a link or a file."""
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        return os.open("cvmfs_cache", flags, dir_fd=home_descriptor)
+    except FileNotFoundError:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir("cvmfs_cache", 0o755, dir_fd=home_descriptor)
+    return os.open("cvmfs_cache", flags, dir_fd=home_descriptor)
+
+
+def allow_access_through(home, home_descriptor):
+    """Set the mode of HOME like chmod 755, which keeps the setgid bit of a shared home."""
+    mode = os.fstat(home_descriptor).st_mode & (stat.S_ISUID | stat.S_ISGID) | 0o755
+    try:
+        os.chmod(f"/proc/self/fd/{home_descriptor}", mode)
+    except OSError as error:
+        print(f"[WARN] Could not make {home} accessible to CVMFS: {error.strerror}", file=sys.stderr)
+
+
+def prepare_cvmfs_cache(home):
+    """Create HOME/cvmfs_cache for cvmfs:root, and let the cvmfs user reach it through HOME.
+
+    A step that fails does not prevent the next one. Raise the first error at the end.
+    """
+    failure = None
+
+    def keep_first(error):
+        nonlocal failure
+        # CVMFS may remove entries during the walk.
+        if failure is None and not isinstance(error, FileNotFoundError):
+            failure = error
+
+    descriptor = None
+    # HOME itself may be a link supplied by the runtime, as in Kasm. O_PATH also
+    # works if root may not list the directory, as on some network homes.
+    home_descriptor = os.open(home, os.O_PATH | os.O_DIRECTORY)
+    try:
+        # Without CAP_DAC_OVERRIDE, root can enter a private home only after its mode changes.
+        with contextlib.suppress(PermissionError):
+            descriptor = open_cvmfs_cache(home_descriptor)
+        allow_access_through(home, home_descriptor)
+        if descriptor is None:
+            descriptor = open_cvmfs_cache(home_descriptor)
+        owner = pwd.getpwnam("cvmfs").pw_uid
+        # Without CAP_DAC_OVERRIDE, root can list some directories only before their owner
+        # changes, and others only after their group is root. The second pass covers the latter.
+        for topdown in (False, True):
+            failure = None
+            try:
+                chown_content(descriptor, owner, 0, topdown=topdown, onerror=keep_first)
+            except (OSError, ValueError) as error:
+                # Root cannot list the cache, or this container runtime does not report mount IDs.
+                keep_first(error)
+            change_owner(descriptor, owner, 0)
+            if failure is None:
+                break
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        os.close(home_descriptor)
+    if failure is not None:
+        raise failure
+
+
+def cvmfs_cache_command(home):
+    """Return 1 only if CVMFS must not use the cache path."""
+    try:
+        prepare_cvmfs_cache(home)
+    except NotADirectoryError:
+        print(f"[WARN] Refusing CVMFS cache {home}/cvmfs_cache: it is a link or not a directory.", file=sys.stderr)
+        return 1
+    except (OSError, LookupError, ValueError) as error:
+        # Some home file systems do not support ownership changes. CVMFS may still work.
+        print(f"[WARN] Could not fully prepare CVMFS cache {home}/cvmfs_cache: {error}", file=sys.stderr)
+    return 0
+
+
 def main():
     if os.geteuid() != 0:
         raise PermissionError("Security initialization requires root")
@@ -227,4 +358,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["cvmfs-cache"]:
+        raise SystemExit(cvmfs_cache_command(*sys.argv[2:]))
     main()
