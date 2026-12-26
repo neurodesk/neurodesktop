@@ -168,17 +168,64 @@ def test_jupyter_ai_acp_client_per_event_logging_is_demoted_to_debug():
 
 def test_jupyter_server_mcp_banner_respects_fastmcp_setting():
     """The anchored build-time patch gates jupyter_server_mcp's unconditional
-    FastMCP banner on FASTMCP_SHOW_SERVER_BANNER, which the image sets to 0;
-    see patch_jupyter_server_mcp.py."""
+    FastMCP banner on FASTMCP_SHOW_SERVER_BANNER (0) and defers MCPServer
+    import/startup off Jupyter's pre-HTTP critical path; see
+    patch_jupyter_server_mcp.py."""
     import jupyter_server_mcp
 
     assert os.environ.get("FASTMCP_SHOW_SERVER_BANNER") == "0"
 
     package_dir = Path(jupyter_server_mcp.__file__).parent
-    text = (package_dir / "mcp_server.py").read_text(encoding="utf-8")
-    assert "neurodesktop-mcp-honor-banner-setting" in text
-    assert "if fastmcp_settings.show_server_banner:" in text
-    assert "\n        log_server_banner(server=self.mcp)\n" not in text
+    server_text = (package_dir / "mcp_server.py").read_text(encoding="utf-8")
+    assert "neurodesktop-mcp-honor-banner-setting" in server_text
+    assert "if fastmcp_settings.show_server_banner:" in server_text
+    assert "\n        log_server_banner(server=self.mcp)\n" not in server_text
+
+    ext_text = (package_dir / "extension.py").read_text(encoding="utf-8")
+    assert "neurodesktop-mcp-lazy-start" in ext_text
+    assert "\nfrom .mcp_server import MCPServer\n" not in ext_text
+
+    # Fresh interpreter probe: importing the extension must not import fastmcp,
+    # importing jupyter_ai_acp_client must not import acp.schema, rfc3987_syntax
+    # validates lazily while preserving make_syntax_validator error semantics,
+    # and CondaKernelSpecManager warms conda info in a background daemon thread.
+    probe = "\n".join(
+        [
+            "import importlib, sys",
+            "from lark.exceptions import GrammarError",
+            "importlib.import_module('jupyter_server_mcp.extension')",
+            "assert 'fastmcp' not in sys.modules",
+            "importlib.import_module('jupyter_ai_acp_client')",
+            "assert 'acp.schema' not in sys.modules",
+            "import rfc3987_syntax, rfc3987_syntax.syntax_helpers as sh",
+            "assert sh.is_valid_syntax_iri('https://example.org/foo') is True",
+            "assert sh.is_valid_syntax_iri('not an iri') is False",
+            "assert rfc3987_syntax.parse('iri', 'https://example.org/foo') is not None",
+            "try:",
+            "    sh.make_syntax_validator('missing_rule')",
+            "    raise AssertionError('expected GrammarError')",
+            "except GrammarError:",
+            "    pass",
+            "from nb_conda_kernels import CondaKernelSpecManager",
+            "import inspect, jupyter_server.services.kernelspecs.handlers as ksh, jupyter_server.kernelspecs.handlers as krh",
+            "assert 'neurodesktop-nb-conda-kernels-lazy-init' in inspect.getsource(ksh)",
+            "assert 'neurodesktop-nb-conda-kernels-lazy-init' in inspect.getsource(krh)",
+            "mgr = CondaKernelSpecManager()",
+            "assert mgr._conda_info_cache_expiry is None",
+            "assert mgr._conda_info_cache_thread is not None and mgr._conda_info_cache_thread.daemon",
+            "specs = mgr.find_kernel_specs()",
+            "assert specs",
+            "print('ok')",
+        ]
+    )
+    result = subprocess.run(
+        ["/opt/conda/bin/python", "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip() == "ok"
 
 
 def test_jupyter_ai_server_and_frontend_extensions_are_compatible():

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Patch two jupyter-ai-acp-client 0.3.4 behaviors at image build time.
+"""Patch three jupyter-ai-acp-client 0.3.4 behaviors at image build time.
 
 ``jupyter-ai-acp-client==0.3.4`` logs every streamed agent message chunk at
 INFO — two lines per chunk, where a chunk is often a handful of characters —
@@ -13,8 +13,15 @@ Its OpenCode persona also refuses every OpenCode release from 2.0 on, although
 OpenCode 2 still speaks the same Agent Client Protocol through ``opencode acp``.
 The second workaround admits the 2.x line the image installs.
 
+Finally, ``routes.py`` imports ``BaseAcpPersona`` at module top level solely for
+an ``isinstance()`` check inside ``PermissionHandler._find_client_for_session``.
+That eager import pulls ``acp.schema`` (Pydantic v2 models) into every Jupyter
+server boot (~0.6-0.7 s warm, ~4.9 s cold) even when no ACP permission endpoint
+is called. The third workaround defers that import into
+``_find_client_for_session``.
+
 No fixed release exists yet. Exact anchors make a future package update fail
-loudly instead of silently retaining or misapplying either workaround.
+loudly instead of silently retaining or misapplying any workaround.
 """
 
 from __future__ import annotations
@@ -97,6 +104,37 @@ OPENCODE_SEAMS = (
     ("OpenCode version guard", OPENCODE_VERSION_BEFORE, OPENCODE_VERSION_AFTER),
 )
 
+LAZY_IMPORT_MARKER = "neurodesktop-acp-lazy-persona-import"
+
+ROUTES_IMPORT_BEFORE = """\
+from .base_acp_persona import BaseAcpPersona
+"""
+
+ROUTES_IMPORT_AFTER = f"""\
+# {LAZY_IMPORT_MARKER}
+"""
+
+ROUTES_METHOD_BEFORE = """\
+        import logging
+        logger = logging.getLogger(__name__)
+"""
+
+ROUTES_METHOD_AFTER = f"""\
+        # {LAZY_IMPORT_MARKER}
+        import logging
+        from .base_acp_persona import BaseAcpPersona
+        logger = logging.getLogger(__name__)
+"""
+
+ROUTES_SEAMS = (
+    ("routes top-level BaseAcpPersona import", ROUTES_IMPORT_BEFORE, ROUTES_IMPORT_AFTER),
+    (
+        "routes _find_client_for_session local import",
+        ROUTES_METHOD_BEFORE,
+        ROUTES_METHOD_AFTER,
+    ),
+)
+
 WORKAROUNDS = (
     (
         "per-event log-level",
@@ -104,6 +142,7 @@ WORKAROUNDS = (
         {"default_acp_client.py": CLIENT_SEAMS, "tool_call_manager.py": MANAGER_SEAMS},
     ),
     ("OpenCode 2 persona", OPENCODE_MARKER, {"acp_personas/opencode.py": OPENCODE_SEAMS}),
+    ("lazy BaseAcpPersona import", LAZY_IMPORT_MARKER, {"routes.py": ROUTES_SEAMS}),
 )
 
 

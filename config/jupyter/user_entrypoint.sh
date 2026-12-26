@@ -21,7 +21,11 @@ done
 unset _NEURODESKTOP_ENV_VARS_TO_UNSET _nd_listed_vars _nd_var
 
 # As in the base image, a PATH without conda means no activation.
-if command -v conda >/dev/null 2>&1; then
+if [ -r /opt/neurodesktop/activate_conda_base.sh ]; then
+    # shellcheck source=/dev/null
+    . /opt/neurodesktop/activate_conda_base.sh
+    neurodesktop_activate_conda_base
+elif command -v conda >/dev/null 2>&1; then
     eval "$(conda shell.bash hook)"
 fi
 unset "${_nd_unset_vars[@]}" _nd_unset_vars
