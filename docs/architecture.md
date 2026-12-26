@@ -51,7 +51,15 @@ The startup sequence follows this order (per
    [`config/jupyter/10activate-conda-env.sh`](../config/jupyter/10activate-conda-env.sh)
    returns early for that root path so conda activation and
    `/opt/conda/etc/conda/activate.d` run in `user_entrypoint.sh` after
-   `start.sh` drops privileges to `NB_USER`. `user_entrypoint.sh` restores
+   `start.sh` drops privileges to `NB_USER`. Both `user_entrypoint.sh` and
+   `10activate-conda-env.sh` source
+   [`config/jupyter/activate_conda_base.sh`](../config/jupyter/activate_conda_base.sh),
+   which activates the default `/opt/conda` base environment directly in bash
+   (exporting the same `CONDA_*` variables, defining the `conda` shell
+   function, and sourcing `/opt/conda/etc/conda/activate.d/*.sh`) without
+   spawning `conda` twice, falling back to `eval "$(conda shell.bash hook)"`
+   whenever a custom `conda`, `CONDA_DIR`, `condarc`, `conda-meta/state`, or
+   activation variable is present. `user_entrypoint.sh` restores
    `PATH` in the order set by `environment_variables.sh` and execs the command
    with every other variable that root startup exported.
 
@@ -166,7 +174,18 @@ The startup sequence follows this order (per
    and defines JupyterLab server proxies for webapps. It also installs
    [`config/jupyter/jupyterlmod_modulepath.py`](../config/jupyter/jupyterlmod_modulepath.py)
    so the jupyter-lmod side panel refreshes the Jupyter server process
-   `MODULEPATH` after lazy CVMFS startup.
+   `MODULEPATH` after lazy CVMFS startup. To keep pre-HTTP Jupyter startup
+   fast (especially on cold container page caches), anchored build-time
+   patches defer four upstream eager-startup costs until first use or
+   background startup:
+   [`patch_rfc3987_syntax.py`](../config/jupyter/patch_rfc3987_syntax.py)
+   (lazy Lark Earley validators),
+   [`patch_conda_kernel_discovery.py`](../config/jupyter/patch_conda_kernel_discovery.py)
+   (lazy `nb_conda_kernels` discovery in dynamic mode),
+   [`patch_jupyter_server_mcp.py`](../config/jupyter/patch_jupyter_server_mcp.py)
+   (async background `MCPServer` import/start), and
+   [`patch_jupyter_ai_acp_client.py`](../config/jupyter/patch_jupyter_ai_acp_client.py)
+   (lazy `BaseAcpPersona` import in `routes.py`).
 
 ## Services
 

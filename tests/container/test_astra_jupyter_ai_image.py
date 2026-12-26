@@ -168,17 +168,45 @@ def test_jupyter_ai_acp_client_per_event_logging_is_demoted_to_debug():
 
 def test_jupyter_server_mcp_banner_respects_fastmcp_setting():
     """The anchored build-time patch gates jupyter_server_mcp's unconditional
-    FastMCP banner on FASTMCP_SHOW_SERVER_BANNER, which the image sets to 0;
-    see patch_jupyter_server_mcp.py."""
+    FastMCP banner on FASTMCP_SHOW_SERVER_BANNER (0) and defers MCPServer
+    import/startup off Jupyter's pre-HTTP critical path; see
+    patch_jupyter_server_mcp.py."""
     import jupyter_server_mcp
 
     assert os.environ.get("FASTMCP_SHOW_SERVER_BANNER") == "0"
 
     package_dir = Path(jupyter_server_mcp.__file__).parent
-    text = (package_dir / "mcp_server.py").read_text(encoding="utf-8")
-    assert "neurodesktop-mcp-honor-banner-setting" in text
-    assert "if fastmcp_settings.show_server_banner:" in text
-    assert "\n        log_server_banner(server=self.mcp)\n" not in text
+    server_text = (package_dir / "mcp_server.py").read_text(encoding="utf-8")
+    assert "neurodesktop-mcp-honor-banner-setting" in server_text
+    assert "if fastmcp_settings.show_server_banner:" in server_text
+    assert "\n        log_server_banner(server=self.mcp)\n" not in server_text
+
+    ext_text = (package_dir / "extension.py").read_text(encoding="utf-8")
+    assert "neurodesktop-mcp-lazy-start" in ext_text
+    assert "\nfrom .mcp_server import MCPServer\n" not in ext_text
+
+    # Fresh interpreter probe: importing the extension must not import fastmcp,
+    # and importing jupyter_ai_acp_client must not import acp.schema.
+    code, output = run_cmd(
+        "/opt/conda/bin/python -c '"
+        "import importlib, sys; "
+        "importlib.import_module(\"jupyter_server_mcp.extension\"); "
+        "assert \"fastmcp\" not in sys.modules; "
+        "importlib.import_module(\"jupyter_ai_acp_client\"); "
+        "assert \"acp.schema\" not in sys.modules; "
+        "import rfc3987_syntax, rfc3987_syntax.syntax_helpers as sh; "
+        "assert sh.is_valid_syntax_iri(\"https://example.org/foo\") is True; "
+        "assert sh.is_valid_syntax_iri(\"not an iri\") is False; "
+        "assert rfc3987_syntax.parse(\"iri\", \"https://example.org/foo\") is not None; "
+        "from nb_conda_kernels import CondaKernelSpecManager; "
+        "mgr = CondaKernelSpecManager(); "
+        "assert mgr._conda_info_cache_expiry is None; "
+        "specs = mgr.find_kernel_specs(); "
+        "assert specs; "
+        "print(\"ok\")'"
+    )
+    assert code == 0, output
+    assert "ok" in output
 
 
 def test_jupyter_ai_server_and_frontend_extensions_are_compatible():

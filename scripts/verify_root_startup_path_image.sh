@@ -256,8 +256,8 @@ if printf '%s\n' "$marker_log" | grep -q '^uid=0 '; then
     printf '%s\n' "$marker_log" >&2
     exit 1
 fi
-if ! printf '%s\n' "$marker_log" | grep -Eq '^uid=[1-9][0-9]* conda$'; then
-    echo "Expected notebook-user conda activation marker was not recorded:" >&2
+if ! printf '%s\n' "$marker_log" | grep -Eq '^uid=[1-9][0-9]* python3$'; then
+    echo "Expected notebook-user python3 marker was not recorded:" >&2
     printf '%s\n' "$marker_log" >&2
     exit 1
 fi

@@ -1724,6 +1724,7 @@ RUN --mount=type=bind,source=config/jupyter,target=/tmp/jupyter,ro \
     && mkdir -p /usr/local/bin/start-notebook.d /usr/local/bin/before-notebook.d /opt/neurodesktop/scripts /opt/neurodesktop/webapp_wrapper \
     && install -m 0755 /tmp/jupyter/start_notebook.sh /usr/local/bin/start-notebook.d/start_notebook.sh \
     && install -m 0755 /tmp/jupyter/10activate-conda-env.sh /usr/local/bin/before-notebook.d/10activate-conda-env.sh \
+    && install -m 0644 /tmp/jupyter/activate_conda_base.sh /opt/neurodesktop/activate_conda_base.sh \
     && install -m 0755 /tmp/jupyter/before_notebook.sh /usr/local/bin/before-notebook.d/before_notebook.sh \
     && install -m 0755 /tmp/jupyter/entrypoint.sh /opt/neurodesktop/entrypoint.sh \
     && install -m 0755 /tmp/jupyter/user_entrypoint.sh /opt/neurodesktop/user_entrypoint.sh \
@@ -1874,10 +1875,9 @@ RUN --mount=type=bind,source=config/jupyter/patch_jupyterlab_rise.py,target=/tmp
     install -m 0755 -o root -g users /tmp/patch_jupyterlab_rise.py /opt/neurodesktop/patch_jupyterlab_rise.py \
     && /opt/conda/bin/python /opt/neurodesktop/patch_jupyterlab_rise.py
 
-# jupyter-server-mcp starts FastMCP through its own embedded runner and prints
-# the FastMCP banner unconditionally, ignoring the image's
-# FASTMCP_SHOW_SERVER_BANNER=0. Keep this anchored patch until a release
-# gates the banner on the setting itself.
+# jupyter-server-mcp prints the FastMCP banner unconditionally (ignoring
+# FASTMCP_SHOW_SERVER_BANNER=0) and imports/starts MCPServer synchronously
+# during Jupyter startup. Keep this anchored patch until a release fixes both.
 RUN --mount=type=bind,source=config/jupyter/patch_jupyter_server_mcp.py,target=/tmp/patch_jupyter_server_mcp.py,ro \
     install -m 0755 -o root -g users /tmp/patch_jupyter_server_mcp.py /opt/neurodesktop/patch_jupyter_server_mcp.py \
     && /opt/conda/bin/python /opt/neurodesktop/patch_jupyter_server_mcp.py
@@ -1887,11 +1887,22 @@ RUN --mount=type=bind,source=config/jupyter/patch_docker_healthcheck.py,target=/
     /opt/conda/bin/python -I /tmp/patch_docker_healthcheck.py /etc/jupyter/docker_healthcheck.py
 
 # jupyter-ai-acp-client logs every streamed chunk and tool-call tick at INFO,
-# flooding the server log during any persona reply. Keep this anchored
-# demotion to DEBUG until a fixed jupyter-ai-acp-client release is pinned.
+# rejects OpenCode 2.x, and eagerly imports BaseAcpPersona (pulling acp.schema)
+# at server boot. Keep these anchored workarounds until a fixed release is pinned.
 RUN --mount=type=bind,source=config/jupyter/patch_jupyter_ai_acp_client.py,target=/tmp/patch_jupyter_ai_acp_client.py,ro \
     install -m 0755 -o root -g users /tmp/patch_jupyter_ai_acp_client.py /opt/neurodesktop/patch_jupyter_ai_acp_client.py \
     && /opt/conda/bin/python /opt/neurodesktop/patch_jupyter_ai_acp_client.py
+
+# rfc3987-syntax 1.1.0 eagerly compiles 33 Lark Earley parsers at import time,
+# and CondaKernelSpecManager.__init__ runs `conda info --json` synchronously
+# just to log a kernel count before Jupyter binds its HTTP port. Defer both
+# until first use with exact-anchor patches.
+RUN --mount=type=bind,source=config/jupyter/patch_rfc3987_syntax.py,target=/tmp/patch_rfc3987_syntax.py,ro \
+    --mount=type=bind,source=config/jupyter/patch_conda_kernel_discovery.py,target=/tmp/patch_conda_kernel_discovery.py,ro \
+    install -m 0755 -o root -g users /tmp/patch_rfc3987_syntax.py /opt/neurodesktop/patch_rfc3987_syntax.py \
+    && install -m 0755 -o root -g users /tmp/patch_conda_kernel_discovery.py /opt/neurodesktop/patch_conda_kernel_discovery.py \
+    && /opt/conda/bin/python /opt/neurodesktop/patch_rfc3987_syntax.py \
+    && /opt/conda/bin/python /opt/neurodesktop/patch_conda_kernel_discovery.py
 
 COPY --from=builder /opt/glass/bin/ /usr/local/bin/
 # voxl streams a dedicated Xvfb LXDE desktop as H.264 over one WebSocket; see
