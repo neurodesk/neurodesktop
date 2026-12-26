@@ -192,6 +192,8 @@ def chown_tree(descriptor, uid, gid, *, one_mount=False):
                 metadata = os.stat(name, dir_fd=directory, follow_symlinks=False)
                 if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     continue
+                if (metadata.st_uid, metadata.st_gid) == (uid, gid):
+                    continue
                 file_descriptor = os.open(
                     name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory,
                 )
@@ -243,12 +245,14 @@ def prepare_cvmfs_cache(home):
                 return False
             raise
         try:
-            # The cvmfs user has to reach the cache through HOME.
-            os.chmod(".", 0o755, dir_fd=home_descriptor)
-            owner = pwd.getpwnam("cvmfs").pw_uid
-            metadata = os.fstat(descriptor)
-            if (metadata.st_uid, metadata.st_gid) != (owner, 0):
-                chown_tree(descriptor, owner, 0, one_mount=True)
+            # The cvmfs user has to reach the cache through HOME. Like chmod 755, keep
+            # the bit that makes new files inherit the group of a shared home.
+            mode = os.stat(".", dir_fd=home_descriptor).st_mode
+            try:
+                os.chmod(".", mode & (stat.S_ISUID | stat.S_ISGID) | 0o755, dir_fd=home_descriptor)
+            except OSError as error:
+                print(f"[WARN] Could not make {home} accessible to CVMFS: {error}", file=sys.stderr)
+            chown_tree(descriptor, pwd.getpwnam("cvmfs").pw_uid, 0, one_mount=True)
         finally:
             os.close(descriptor)
     finally:

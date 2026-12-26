@@ -893,43 +893,82 @@ def test_cvmfs_cache_existing_tree_chowns_bottom_up_and_skips_links(
     assert sentinel.stat().st_ino not in order
 
 
-def test_cvmfs_cache_matching_owner_skips_walk_and_sets_home_mode(
-    security, tmp_path, monkeypatch
+def test_cvmfs_cache_repairs_wrong_owners_below_a_matching_directory(security, tmp_path, monkeypatch):
+    module, _ = security
+    home = tmp_path / "home"
+    nested = home / "cvmfs_cache/00"
+    nested.mkdir(parents=True)
+    wrong = nested / "wrong"
+    wrong.write_text("cached\n")
+    right = nested / "right"
+    right.write_text("cached\n")
+    cache_uid = os.getuid() + 42
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cache_uid, pw_gid=cache_uid)
+    )
+    wrong_inode = wrong.stat().st_ino
+    real_stat = os.stat
+
+    def stat_with_cache_owner(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        if path not in {"wrong", "right"} or info.st_ino == wrong_inode:
+            return info
+        return SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink, st_uid=cache_uid, st_gid=0)
+
+    changed = set()
+    monkeypatch.setattr(module.os, "stat", stat_with_cache_owner)
+    monkeypatch.setattr(
+        module.os, "fchown", lambda descriptor, *_: changed.add(os.fstat(descriptor).st_ino)
+    )
+
+    module.prepare_cvmfs_cache(home)
+
+    assert changed == {path.lstat().st_ino for path in (home / "cvmfs_cache", nested, wrong)}
+
+
+@pytest.mark.parametrize(
+    ("before", "after"), [(0o700, 0o755), (0o2770, 0o2755), (0o1777, 0o755)]
+)
+def test_cvmfs_cache_opens_home_and_keeps_group_inheritance(
+    security, tmp_path, monkeypatch, before, after
 ):
     module, _ = security
     home = tmp_path / "home"
-    cache = home / "cvmfs_cache"
-    cache.mkdir(parents=True)
-    (cache / "entry").write_text("cached\n")
-    home.chmod(0o700)
-    cache_ino = cache.stat().st_ino
-    cvmfs_uid = os.getuid()
+    home.mkdir()
+    home.chmod(before)
     monkeypatch.setattr(
-        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=cvmfs_uid, pw_gid=0)
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid(), pw_gid=0)
     )
-    orig_fstat = os.fstat
+    monkeypatch.setattr(module.os, "fchown", lambda *_: None)
 
-    def matching_fstat(descriptor):
-        info = orig_fstat(descriptor)
-        if info.st_ino == cache_ino:
-            return SimpleNamespace(
-                st_mode=info.st_mode,
-                st_ino=info.st_ino,
-                st_dev=info.st_dev,
-                st_nlink=info.st_nlink,
-                st_uid=cvmfs_uid,
-                st_gid=0,
-            )
-        return info
-
-    monkeypatch.setattr(module.os, "fstat", matching_fstat)
-
-    def unexpected_chown(*args, **kwargs):
-        pytest.fail("Cache directory with matching cvmfs:root owner must not be walked again")
-
-    monkeypatch.setattr(module.os, "fchown", unexpected_chown)
     module.prepare_cvmfs_cache(home)
-    assert stat.S_IMODE(home.stat().st_mode) == 0o755
+
+    assert stat.S_IMODE(home.stat().st_mode) == after
+
+
+def test_cvmfs_cache_changes_owner_when_home_mode_cannot_change(
+    security, tmp_path, monkeypatch, capsys
+):
+    module, _ = security
+    home = tmp_path / "home"
+    home.mkdir()
+    changed = []
+
+    def refuse_chmod(*_args, **_kwargs):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(
+        module.pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=os.getuid() + 42, pw_gid=0)
+    )
+    monkeypatch.setattr(module.os, "chmod", refuse_chmod)
+    monkeypatch.setattr(
+        module.os, "fchown", lambda descriptor, *_: changed.append(os.fstat(descriptor).st_ino)
+    )
+
+    assert module.cvmfs_cache_command(home) == 0
+
+    assert changed == [(home / "cvmfs_cache").stat().st_ino]
+    assert "[WARN] Could not make" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
