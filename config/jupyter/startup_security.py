@@ -2,6 +2,7 @@
 """Root startup policy. Never grant users sudo access to this program."""
 
 import contextlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -171,6 +172,37 @@ def prepare_storage(home, shared=None):
         print("[WARN] Existing root storage was preserved; it could not be linked to the home directory.", file=sys.stderr)
 
 
+def prepare_neurocommand(account):
+    metadata = NEUROCOMMAND.lstat()
+    if not stat.S_ISDIR(metadata.st_mode):
+        return
+    if (metadata.st_uid, metadata.st_gid) == (account.pw_uid, account.pw_gid):
+        return
+    descriptor = os.open(NEUROCOMMAND, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for _, _, files, directory in os.fwalk(".", topdown=False, follow_symlinks=False, dir_fd=descriptor):
+            for name in files:
+                metadata = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
+                    try:
+                        file_descriptor = os.open(
+                            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory,
+                        )
+                    except OSError as error:
+                        if error.errno == errno.ELOOP:
+                            continue
+                        raise
+                    try:
+                        metadata = os.fstat(file_descriptor)
+                        if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
+                            os.fchown(file_descriptor, account.pw_uid, account.pw_gid)
+                    finally:
+                        os.close(file_descriptor)
+            os.fchown(directory, account.pw_uid, account.pw_gid)
+    finally:
+        os.close(descriptor)
+
+
 def mount_id(descriptor):
     # A bind mount can have the same device number as the directory around it.
     fields = Path(f"/proc/self/fdinfo/{descriptor}").read_text().split()
@@ -197,47 +229,30 @@ def chown_entry(name, directory, uid, gid, mount):
             return
         if (metadata.st_uid, metadata.st_gid) == (uid, gid):
             return
-        if mount is not None and mount_id(entry) != mount:
+        if mount_id(entry) != mount:
             return
         change_owner(entry, uid, gid)
     finally:
         os.close(entry)
 
 
-def chown_content(descriptor, uid, gid, *, mount=None, onerror=None, topdown=False):
+def chown_content(descriptor, uid, gid, *, topdown, onerror):
     """Change the owner of everything below an open directory without following links.
 
-    With a mount ID, leave everything that is mounted below the directory alone.
-    With onerror, report each entry that fails and continue. Without it, raise the
-    first failed change and ignore directories that cannot be listed, like os.fwalk.
+    Leave everything that is mounted below the directory alone. Pass the error of
+    each entry that fails to onerror, and continue.
     """
+    mount = mount_id(descriptor)
     walk = os.fwalk(".", topdown=topdown, onerror=onerror, follow_symlinks=False, dir_fd=descriptor)
     for _, directories, files, directory in walk:
-        if mount is not None and mount_id(directory) != mount:
+        if mount_id(directory) != mount:
             continue
         for name in directories + files:
             try:
                 chown_entry(name, directory, uid, gid, mount)
             except OSError as error:
                 error.filename = name
-                if onerror is None:
-                    raise
                 onerror(error)
-
-
-def prepare_neurocommand(account):
-    metadata = NEUROCOMMAND.lstat()
-    if not stat.S_ISDIR(metadata.st_mode):
-        return
-    if (metadata.st_uid, metadata.st_gid) == (account.pw_uid, account.pw_gid):
-        return
-    descriptor = os.open(NEUROCOMMAND, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        chown_content(descriptor, account.pw_uid, account.pw_gid)
-        # This comes last, so the next start repeats a run that failed or was interrupted.
-        change_owner(descriptor, account.pw_uid, account.pw_gid)
-    finally:
-        os.close(descriptor)
 
 
 def open_cvmfs_cache(home_descriptor):
@@ -290,8 +305,7 @@ def prepare_cvmfs_cache(home):
         for topdown in (False, True):
             failure = None
             try:
-                mount = mount_id(descriptor)
-                chown_content(descriptor, owner, 0, mount=mount, onerror=keep_first, topdown=topdown)
+                chown_content(descriptor, owner, 0, topdown=topdown, onerror=keep_first)
             except (OSError, ValueError) as error:
                 # Root cannot list the cache, or this container runtime does not report mount IDs.
                 keep_first(error)

@@ -84,7 +84,6 @@ def test_security_glass_mode_keeps_package_sudo_without_rdp_or_password_mutation
     security.NEUROCOMMAND.mkdir()
     monkeypatch.setattr(security.os, "geteuid", lambda: 0)
     monkeypatch.setattr(security.os, "fchown", lambda *args: None)
-    monkeypatch.setattr(security.os, "chown", lambda *args: None)
     user = SimpleNamespace(pw_name="jovyan", pw_uid=1000, pw_gid=100,
                            pw_dir=str(tmp_path / "home"))
     monkeypatch.setattr(security.pwd, "getpwnam", lambda _: user)

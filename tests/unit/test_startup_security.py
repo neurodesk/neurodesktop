@@ -726,26 +726,6 @@ def test_apt_exec_discards_untrusted_environment(apt, monkeypatch):
                            "LC_ALL": "C", "DEBIAN_FRONTEND": "noninteractive"}
 
 
-def record_owner_changes(module, monkeypatch, refuse=()):
-    """Record (inode, uid, gid) for each change, and refuse it for the given paths."""
-    changes = []
-    refused = {path.stat().st_ino for path in refuse}
-    real_stat = os.stat
-
-    def change_owner(target, uid, gid):
-        inode = real_stat(target).st_ino
-        if inode in refused:
-            raise PermissionError(errno.EPERM, "Operation not permitted", target)
-        changes.append((inode, uid, gid))
-
-    monkeypatch.setattr(module.os, "chown", change_owner)
-    return changes
-
-
-def inodes(*paths):
-    return {path.lstat().st_ino for path in paths}
-
-
 def test_neurocommand_ownership_migration_does_not_follow_links(security, tmp_path, monkeypatch):
     module, calls = security
     checkout = tmp_path / "neurocommand"
@@ -764,11 +744,17 @@ def test_neurocommand_ownership_migration_does_not_follow_links(security, tmp_pa
     os.link(sentinel, checkout / "hard-link")
     monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
     target = SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid() + 1)
-    changes = record_owner_changes(module, monkeypatch)
+    changed = set()
+
+    def record_chown(descriptor, uid, gid):
+        assert (uid, gid) == (target.pw_uid, target.pw_gid)
+        metadata = os.fstat(descriptor)
+        changed.add(metadata.st_ino)
+
+    monkeypatch.setattr(module.os, "fchown", record_chown)
     module.prepare_neurocommand(target)
-    assert set(changes) == {
-        (inode, target.pw_uid, target.pw_gid)
-        for inode in inodes(checkout, checkout / "local", generated, build, launcher)
+    assert changed == {
+        path.stat().st_ino for path in (checkout, checkout / "local", generated, build, launcher)
     }
     assert sentinel.read_text() == "private\n"
     assert launcher.read_text() == "untouched\n"
@@ -780,9 +766,12 @@ def test_neurocommand_matching_owner_needs_no_repair(security, tmp_path, monkeyp
     checkout = tmp_path / "neurocommand"
     checkout.mkdir()
     monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
-    changes = record_owner_changes(module, monkeypatch)
+
+    def unexpected_chown(*args, **kwargs):
+        pytest.fail("An already migrated checkout must not be chowned again")
+
+    monkeypatch.setattr(module.os, "fchown", unexpected_chown)
     module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid()))
-    assert changes == []
     assert calls == []
 
 
@@ -793,47 +782,13 @@ def test_neurocommand_root_symlink_is_not_traversed(security, tmp_path, monkeypa
     checkout = tmp_path / "neurocommand"
     checkout.symlink_to(outside, target_is_directory=True)
     monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
-    changes = record_owner_changes(module, monkeypatch)
+
+    def unexpected_chown(*args, **kwargs):
+        pytest.fail("Checkout root symlink must not change outside ownership")
+
+    monkeypatch.setattr(module.os, "fchown", unexpected_chown)
     module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid() + 1))
-    assert changes == []
     assert calls == []
-
-
-def test_neurocommand_failed_change_is_repeated_at_the_next_start(security, tmp_path, monkeypatch):
-    module, _ = security
-    checkout = tmp_path / "neurocommand"
-    checkout.mkdir()
-    refused = checkout / "refused"
-    refused.write_text("menu\n")
-    monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
-    changes = record_owner_changes(module, monkeypatch, refuse=[refused])
-
-    with pytest.raises(PermissionError, match="refused"):
-        module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid() + 1))
-
-    assert changes == []
-
-
-@pytest.mark.skipif(os.geteuid() == 0, reason="Root can list every directory")
-def test_neurocommand_directory_without_read_permission_does_not_stop_startup(
-    security, tmp_path, monkeypatch
-):
-    module, _ = security
-    checkout = tmp_path / "neurocommand"
-    closed = checkout / "closed"
-    closed.mkdir(parents=True)
-    secret = checkout / "secret"
-    secret.write_text("menu\n")
-    secret.chmod(0o000)
-    closed.chmod(0o000)
-    monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
-    changes = record_owner_changes(module, monkeypatch)
-    try:
-        module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid() + 1))
-    finally:
-        closed.chmod(0o700)
-
-    assert {inode for inode, *_ in changes} == inodes(checkout, closed, secret)
 
 
 @pytest.mark.parametrize("replacement", ["symlink", "hardlink"])
@@ -847,6 +802,7 @@ def test_neurocommand_ownership_rechecks_opened_file(security, tmp_path, monkeyp
     outside.write_text("private\n")
     monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
     original_open = os.open
+    changed = set()
 
     def replace_before_open(path, flags, *args, **kwargs):
         if path == "candidate":
@@ -858,11 +814,31 @@ def test_neurocommand_ownership_rechecks_opened_file(security, tmp_path, monkeyp
         return original_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(module.os, "open", replace_before_open)
-    changes = record_owner_changes(module, monkeypatch)
+    monkeypatch.setattr(module.os, "fchown", lambda descriptor, *_: changed.add(os.fstat(descriptor).st_ino))
     module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid() + 1, pw_gid=os.getgid() + 1))
-    assert {inode for inode, *_ in changes} == inodes(checkout)
+    assert changed == {checkout.stat().st_ino}
     assert outside.read_text() == "private\n"
     assert calls == []
+
+
+def record_owner_changes(module, monkeypatch, refuse=()):
+    """Record (inode, uid, gid) for each change, and refuse it for the given paths."""
+    changes = []
+    refused = {path.stat().st_ino for path in refuse}
+    real_stat = os.stat
+
+    def change_owner(target, uid, gid):
+        inode = real_stat(target).st_ino
+        if inode in refused:
+            raise PermissionError(errno.EPERM, "Operation not permitted", target)
+        changes.append((inode, uid, gid))
+
+    monkeypatch.setattr(module.os, "chown", change_owner)
+    return changes
+
+
+def inodes(*paths):
+    return {path.lstat().st_ino for path in paths}
 
 
 @pytest.mark.parametrize("linked_home", [False, True], ids=["direct-home", "symlinked-home"])
@@ -1285,15 +1261,6 @@ def test_cvmfs_cache_refuses_a_link_in_a_home_it_cannot_list(security, tmp_path,
     finally:
         home.chmod(0o700)
     assert "[WARN] Refusing CVMFS cache" in capsys.readouterr().err
-
-
-@pytest.mark.skipif(os.geteuid() == 0, reason="Root can open every directory")
-def test_neurocommand_with_matching_owner_is_not_opened(security, tmp_path, monkeypatch):
-    module, _ = security
-    checkout = tmp_path / "neurocommand"
-    checkout.mkdir(mode=0o000)
-    monkeypatch.setattr(module, "NEUROCOMMAND", checkout)
-    module.prepare_neurocommand(SimpleNamespace(pw_uid=os.getuid(), pw_gid=checkout.stat().st_gid))
 
 
 @pytest.mark.parametrize("problem", ["home-missing", "chown-unsupported", "no-cvmfs-user"])

@@ -79,7 +79,12 @@ ensure_bashrc_entries() {
     if [ -f "$bashrc_file" ] && [ ! -L "$bashrc_file" ] && [ ! -O "$bashrc_file" ] \
         && ! replace_with_own_copy "$bashrc_file"; then
         echo "[WARN] Failed to fix ownership of ${bashrc_file}." >&2
-        [ -r "$bashrc_file" ] && [ -w "$bashrc_file" ] || return 1
+    fi
+
+    # Without reading the file, every start would add the same entries again.
+    if [ -e "$bashrc_file" ] && { [ ! -r "$bashrc_file" ] || [ ! -w "$bashrc_file" ]; }; then
+        echo "[WARN] Skipping ${bashrc_file}, which ${NB_USER:-jovyan} cannot read and write." >&2
+        return 1
     fi
 
     if [ ! -e "$bashrc_file" ]; then

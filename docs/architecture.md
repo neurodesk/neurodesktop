@@ -84,11 +84,13 @@ The startup sequence follows this order (per
    user can replace any path in the home directory with a link. If root cannot
    switch to `NB_USER`, it skips the script. The script adds the `/data` link,
    extends `.bashrc` under `HOME` (falling back to `/home/${NB_USER}`) and
-   restricts `~/.vnc/passwd` to its owner. It replaces a readable `.bashrc` that
+   restricts `~/.vnc/passwd` to its owner. It can change only what `NB_USER` can
+   change, and warns about anything else. It replaces a readable `.bashrc` that
    belongs to another user, for example root, with a copy that belongs to
-   `NB_USER`, and warns if it cannot read the file. It skips a `.bashrc` that is
-   not a regular file. A root start also skips a linked `.bashrc`, while other
-   starts follow the link. Failures warn without stopping startup.
+   `NB_USER`. It skips a `.bashrc` that is not a regular file, or that `NB_USER`
+   cannot read and write, also when the container starts as root. A root start
+   also skips a linked `.bashrc`, while other starts follow the link. Failures warn
+   without stopping startup.
    Root still creates `HOME/cvmfs_cache` for the `cvmfs` user, both in eager mode
    and in the deferred worker. `startup_security.py cvmfs-cache` does this through
    open directory descriptors, so replacing a path during startup does not redirect

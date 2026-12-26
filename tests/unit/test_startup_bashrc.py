@@ -232,6 +232,23 @@ def test_prepare_home_keeps_unreadable_bashrc_of_another_user(tmp_path):
     assert bashrc.read_text(encoding="utf-8") == "export USER_SETTING=keep_me\n"
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="Root can read and write every file")
+@pytest.mark.parametrize("mode", [0o000, 0o200, 0o400])
+def test_prepare_home_leaves_own_bashrc_without_read_and_write_permission(tmp_path, mode):
+    bashrc = tmp_path / ".bashrc"
+    bashrc.write_text("export USER_SETTING=keep_me\n", encoding="utf-8")
+    bashrc.chmod(mode)
+
+    for _ in range(2):
+        result = _run_prepare_home(tmp_path, check=False)
+        assert result.returncode == 1
+        assert "[WARN] Skipping" in result.stderr
+
+    assert stat.S_IMODE(bashrc.stat().st_mode) == mode
+    bashrc.chmod(0o600)
+    assert bashrc.read_text(encoding="utf-8") == "export USER_SETTING=keep_me\n"
+
+
 @pytest.mark.skipif(os.geteuid() != 0, reason="Requires root to change file owners")
 def test_prepare_home_as_notebook_user_repairs_root_owned_bashrc(tmp_path):
     for parent in (tmp_path, *tmp_path.parents):
