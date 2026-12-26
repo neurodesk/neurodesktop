@@ -20,20 +20,11 @@ for _nd_var in "${_nd_listed_vars[@]}"; do
 done
 unset _NEURODESKTOP_ENV_VARS_TO_UNSET _nd_listed_vars _nd_var
 
-_nd_conda_bin=""
+# As in the base image, a PATH without conda means no activation.
 if command -v conda >/dev/null 2>&1; then
-    _nd_conda_bin="$(command -v conda)"
-elif [ -x "${CONDA_DIR:-/opt/conda}/bin/conda" ]; then
-    _nd_conda_bin="${CONDA_DIR:-/opt/conda}/bin/conda"
+    eval "$(conda shell.bash hook)"
 fi
-if [ -n "${_nd_conda_bin}" ]; then
-    if _nd_conda_hook="$("${_nd_conda_bin}" shell.bash hook)"; then
-        eval "${_nd_conda_hook}"
-    else
-        echo "[WARN] Failed to initialize conda hook from ${_nd_conda_bin}; continuing without conda activation." >&2
-    fi
-fi
-unset _nd_conda_bin _nd_conda_hook "${_nd_unset_vars[@]}" _nd_unset_vars
+unset "${_nd_unset_vars[@]}" _nd_unset_vars
 
 # Take only the PATH order from environment_variables.sh. Root startup already
 # exported its other variables, and a later hook may have changed them. Keep
@@ -42,7 +33,8 @@ if [ -f /opt/neurodesktop/environment_variables.sh ]; then
     PATH="$(
         # shellcheck source=/dev/null
         source /opt/neurodesktop/environment_variables.sh >/dev/null 2>&1
-        PATH="${_nd_hook_path/"${_nd_system_path}"/"${PATH}"}"
+        _nd_hook_path=":${_nd_hook_path}:"
+        PATH="${_nd_hook_path/":${_nd_system_path}:"/":${PATH}:"}"
         path_deduplicate
         printf '%s' "${PATH}"
     )"
@@ -65,7 +57,7 @@ fi
 _nd_command=""
 if [ "${EUID}" -ne 0 ]; then
     _nd_command="$(
-        PATH="${CONDA_DIR:-/opt/conda}/bin:/usr/local/sbin:/usr/local/bin:${_nd_system_path}"
+        PATH="${CONDA_DIR:-/opt/conda}/bin:/usr/local/sbin:/usr/local/bin:${_nd_system_path}:/snap/bin"
         type -P -- "$1"
     )"
 fi

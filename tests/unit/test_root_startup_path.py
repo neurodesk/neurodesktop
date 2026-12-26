@@ -498,7 +498,8 @@ def test_before_notebook_root_via_entrypoint_avoids_markers_and_preserves_user_p
     assert deferred["NEURODESKTOP_USER_PATH"] == user_incoming_path
     assert deferred["CVMFS_DISABLE"] == "true"
     assert sudo_call["caller_path"] == SYSTEM_PATH
-    assert f"PATH={user_incoming_path}" in sudo_call["args"]
+    # sudo sets PATH for the notebook user from its own secure_path.
+    assert not any(arg.startswith("PATH=") for arg in sudo_call["args"])
     assert sudo_call["args"][-1] == str(opt_dir / "jupyterlab_startup.sh")
 
 
@@ -714,10 +715,13 @@ def test_user_entrypoint_restores_path_activates_conda_sets_ps1_and_cleans_helpe
         (f"{SYSTEM_PATH}:/hook/bin", "{user_path}:/hook/bin"),
         (f"/usr/local/bin:{SYSTEM_PATH}", "/usr/local/bin:{user_path_without_local_bin}"),
         ("/hook/bin:/usr/bin:/bin", "/hook/bin:/usr/bin:/bin"),
+        (f"/hook{SYSTEM_PATH}-tools", f"/hook{SYSTEM_PATH}-tools"),
     ],
-    ids=["prepended", "appended", "already-in-user-path", "replaced"],
+    ids=["prepended", "appended", "already-in-user-path", "replaced", "similar"],
 )
 def test_user_entrypoint_keeps_environment_changes_of_root_hooks(tmp_path, hook_path, expected):
+    if os.geteuid() == 0:
+        pytest.skip("Command lookup as after sudo requires an unprivileged test runner")
     home = tmp_path / "home"
     home.mkdir()
     conda_dir = _make_fake_conda(tmp_path)
@@ -770,8 +774,7 @@ def test_user_entrypoint_honors_custom_path_and_vars_to_unset(tmp_path, separato
     home = tmp_path / "home"
     home.mkdir()
     conda_dir = _make_fake_conda(tmp_path)
-    # Operator PATH without conda still reaches the user and activates CONDA_DIR/bin/conda.
-    saved_path = "/custom/tools:/usr/bin:/bin"
+    saved_path = f"/custom/tools:{conda_dir}/bin:/usr/bin:/bin"
     result = _run_user_entrypoint(
         tmp_path,
         {
@@ -803,6 +806,32 @@ def test_user_entrypoint_honors_custom_path_and_vars_to_unset(tmp_path, separato
     assert env["CONDA_PREFIX"] == str(conda_dir)
     assert "NEURODESKTOP_USER_PATH" not in env
     assert "_NEURODESKTOP_ENV_VARS_TO_UNSET" not in env
+
+
+def test_user_entrypoint_does_not_activate_conda_missing_from_path(tmp_path):
+    """As in the base image: a deployment's PATH decides whether conda is active."""
+    home = tmp_path / "home"
+    home.mkdir()
+    result = _run_user_entrypoint(
+        tmp_path,
+        {
+            "PATH": SYSTEM_PATH,
+            "HOME": str(home),
+            "USER": "jovyan",
+            "NB_USER": "jovyan",
+            "CONDA_DIR": str(_make_fake_conda(tmp_path)),
+            "NEURODESKTOP_SLURM_MODE": "local",
+            "NEURODESKTOP_USER_PATH": f"/custom/tools:/usr/local/bin:{SYSTEM_PATH}",
+        },
+        [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+    )
+    assert result.returncode == 0, result.stderr
+    env = json.loads(result.stdout)
+    assert env["PATH"] == (
+        f"/usr/local/sbin:/custom/tools:/usr/local/bin:{SYSTEM_PATH}:{home}/.local/bin:"
+        "/opt/conda/bin:/opt/conda/condabin"
+    )
+    assert "CONDA_PREFIX" not in env
 
 
 def test_user_entrypoint_defaults_empty_command_to_bash_and_supports_start_sh_compat(tmp_path):

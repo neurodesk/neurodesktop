@@ -457,19 +457,13 @@ apply_chown_if_needed "/usr/local/tomcat"
 
 # Run user-level startup tasks once before Jupyter server initialization.
 if [ "$EUID" -eq 0 ]; then
-    _sudo_path=()
-    if [ -n "${NEURODESKTOP_USER_PATH:-}" ]; then
-        _sudo_path=("PATH=${NEURODESKTOP_USER_PATH}")
-    fi
     sudo -H -u "${NB_USER}" \
-        "${_sudo_path[@]}" \
         NB_USER="${NB_USER}" \
         NB_UID="${NB_UID}" \
         NB_GID="${NB_GID}" \
         HOSTNAME="${HOSTNAME}" \
         NEURODESKTOP_RUNTIME="${NEURODESKTOP_RUNTIME:-container}" \
         /opt/neurodesktop/jupyterlab_startup.sh
-    unset _sudo_path
 else
     /opt/neurodesktop/jupyterlab_startup.sh
 fi
