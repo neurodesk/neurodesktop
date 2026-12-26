@@ -85,3 +85,12 @@ def test_munge_key_is_removed_in_its_install_layer():
     assert removal in layer
     before_removal = layer.split(removal, 1)[0]
     assert re.search(r"(?:^|\s)munge(?:\s|\\|$)", before_removal)
+
+
+def test_ssh_host_keys_are_removed_in_their_install_layer():
+    """Remove package-generated SSH host keys before the install layer commits."""
+    layer = instruction_containing("openssh-server")
+    removal = "&& rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub"
+    assert removal in layer
+    before_removal = layer.split(removal, 1)[0]
+    assert re.search(r"(?:^|\s)openssh-server(?:\s|\\|$)", before_removal)

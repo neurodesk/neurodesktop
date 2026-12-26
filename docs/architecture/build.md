@@ -265,8 +265,9 @@ expose one package bundle through a symlink in Jupyter's extension
 directory. Guacamole's WAR is downloaded, migrated, extracted, patched, and
 deleted in one layer. Apptainer's unused CNI plugins are removed in its builder
 before the runtime tree is copied. The package-generated `/etc/munge/munge.key`
-is deleted in the same `apt` install layer that installs `munge`, so each
-container creates its own key on first local Slurm startup.
+and `/etc/ssh/ssh_host_*` keys are deleted in the same `apt` install layer that
+installs `munge` and `openssh-server`, so each container creates its own keys at
+runtime.
 
 ## ipyniivue Frontend Packaging
 
