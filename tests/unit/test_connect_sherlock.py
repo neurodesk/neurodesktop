@@ -318,6 +318,35 @@ def write_executable(path, content: str):
     return path
 
 
+def write_fake_lsof(fake_bin, *, in_use: bool = False, args_file=None):
+    lines = ["#!/bin/bash"]
+    if args_file is not None:
+        lines.append(f"printf '%s\\n' \"$@\" > {shlex.quote(str(args_file))}")
+    lines.append(f"exit {0 if in_use else 1}")
+    return write_executable(fake_bin / "lsof", "\n".join(lines) + "\n")
+
+
+def sherlock_setup_env(
+    fake_home, fake_group_home, fake_scratch, fake_bin, slurm_conf, port: str
+) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("SLURM_", "APPTAINER", "SINGULARITY", "NEURODESKTOP_"))
+    }
+    env.update(
+        {
+            "HOME": str(fake_home),
+            "GROUP_HOME": str(fake_group_home),
+            "SCRATCH": str(fake_scratch),
+            "SLURM_CONF": str(slurm_conf),
+            "NEURODESKTOP_NOTEBOOK_PORT": port,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        }
+    )
+    return env
+
+
 def extract_binds(argv: list[str]) -> list[str]:
     return [
         argv[index + 1]
@@ -413,21 +442,10 @@ case "$1" in
 esac
 """,
     )
+    write_fake_lsof(fake_bin)
 
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(("SLURM_", "APPTAINER", "SINGULARITY", "NEURODESKTOP_"))
-    }
-    env.update(
-        {
-            "HOME": str(fake_home),
-            "GROUP_HOME": str(fake_group_home),
-            "SCRATCH": str(fake_scratch),
-            "SLURM_CONF": str(conf_link),
-            "NEURODESKTOP_NOTEBOOK_PORT": "46644",
-            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
-        }
+    env = sherlock_setup_env(
+        fake_home, fake_group_home, fake_scratch, fake_bin, conf_link, "46644"
     )
 
     result = subprocess.run(
@@ -493,21 +511,10 @@ def test_sherlock_setup_parses_plugindir_with_case_quotes_and_comments_when_scon
     write_executable(fake_bin / "scontrol", "#!/bin/bash\nexit 1\n")
     write_executable(fake_bin / "sinfo", "#!/bin/bash\nexit 0\n")
     write_executable(fake_bin / "ldd", "#!/bin/bash\nexit 0\n")
+    write_fake_lsof(fake_bin)
 
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(("SLURM_", "APPTAINER", "SINGULARITY", "NEURODESKTOP_"))
-    }
-    env.update(
-        {
-            "HOME": str(fake_home),
-            "GROUP_HOME": str(fake_group_home),
-            "SCRATCH": str(fake_scratch),
-            "SLURM_CONF": str(conf_file),
-            "NEURODESKTOP_NOTEBOOK_PORT": "46645",
-            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
-        }
+    env = sherlock_setup_env(
+        fake_home, fake_group_home, fake_scratch, fake_bin, conf_file, "46645"
     )
 
     result = subprocess.run(
@@ -568,21 +575,10 @@ case "$1" in
 esac
 """,
     )
+    write_fake_lsof(fake_bin)
 
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(("SLURM_", "APPTAINER", "SINGULARITY", "NEURODESKTOP_"))
-    }
-    env.update(
-        {
-            "HOME": str(fake_home),
-            "GROUP_HOME": str(fake_group_home),
-            "SCRATCH": str(fake_scratch),
-            "SLURM_CONF": str(conf_file),
-            "NEURODESKTOP_NOTEBOOK_PORT": "46646",
-            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
-        }
+    env = sherlock_setup_env(
+        fake_home, fake_group_home, fake_scratch, fake_bin, conf_file, "46646"
     )
 
     result = subprocess.run(
@@ -597,6 +593,53 @@ esac
     assert result.returncode == 0, result.stderr
     binds = extract_binds(apptainer_args_file.read_text(encoding="utf-8").splitlines())
     assert f"{plugin_dir}:{plugin_dir}" in binds
+
+
+def test_sherlock_setup_exits_when_notebook_port_is_already_in_use(tmp_path):
+    setup_script = tmp_path / "neurodesk_setup.sh"
+    setup_script.write_text(extract_neurodesk_setup_script(), encoding="utf-8")
+
+    fake_home = tmp_path / "home"
+    fake_group_home = tmp_path / "group_home"
+    fake_scratch = tmp_path / "scratch"
+    fake_bin = tmp_path / "bin"
+    conf_dir = tmp_path / "etc_slurm"
+    for directory in (fake_home, fake_group_home, fake_scratch, fake_bin, conf_dir):
+        directory.mkdir(parents=True)
+
+    conf_file = conf_dir / "slurm.conf"
+    conf_file.write_text("ClusterName=sherlock\n", encoding="utf-8")
+
+    apptainer_args_file = tmp_path / "apptainer-args"
+    lsof_args_file = tmp_path / "lsof-args"
+    write_executable(
+        fake_bin / "apptainer",
+        f"#!/bin/bash\nprintf '%s\\n' \"$@\" > {shlex.quote(str(apptainer_args_file))}\n",
+    )
+    write_executable(fake_bin / "scontrol", "#!/bin/bash\nexit 1\n")
+    write_executable(fake_bin / "sinfo", "#!/bin/bash\nexit 0\n")
+    write_executable(fake_bin / "ldd", "#!/bin/bash\nexit 0\n")
+    write_fake_lsof(fake_bin, in_use=True, args_file=lsof_args_file)
+
+    env = sherlock_setup_env(
+        fake_home, fake_group_home, fake_scratch, fake_bin, conf_file, "46647"
+    )
+
+    result = subprocess.run(
+        ["bash", str(setup_script)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30,
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "ERROR: notebook port 46647 is already in use" in result.stdout
+    assert not apptainer_args_file.exists()
+    lsof_args = lsof_args_file.read_text(encoding="utf-8").splitlines()
+    assert "-iTCP:46647" in lsof_args
+    assert "-sTCP:LISTEN" in lsof_args
 
 
 def test_sherlock_resolve_slurm_plugin_dirs_falls_back_to_populated_standard_dir(
