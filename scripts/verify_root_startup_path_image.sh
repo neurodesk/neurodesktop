@@ -218,7 +218,7 @@ EOF
 # Control: prove that a marker invoked by root is actually recorded in the log.
 docker exec -u root "$test_container" /opt/conda/bin/id -u >/dev/null
 control_log=$(docker exec -u root "$test_container" /usr/bin/cat /opt/conda/nd-marker/log)
-if ! printf '%s\n' "$control_log" | grep -qx 'uid=0 id'; then
+if ! grep -qx 'uid=0 id' <<< "$control_log"; then
     echo "Control failed: root invocation of /opt/conda/bin/id was not recorded." >&2
     printf '%s\n' "$control_log" >&2
     exit 1
@@ -251,17 +251,17 @@ wait_for_jupyter "docker restart"
 wait_for_deferred_startup "docker restart"
 
 marker_log=$(docker exec -u root "$test_container" /usr/bin/cat /opt/conda/nd-marker/log)
-if printf '%s\n' "$marker_log" | grep -q '^uid=0 '; then
+if grep -q '^uid=0 ' <<< "$marker_log"; then
     echo "Root startup executed marker program(s) from /opt/conda:" >&2
     printf '%s\n' "$marker_log" >&2
     exit 1
 fi
-if ! printf '%s\n' "$marker_log" | grep -Eq '^uid=[1-9][0-9]* python3$'; then
+if ! grep -Eq '^uid=[1-9][0-9]* python3$' <<< "$marker_log"; then
     echo "Expected notebook-user python3 marker was not recorded:" >&2
     printf '%s\n' "$marker_log" >&2
     exit 1
 fi
-if ! printf '%s\n' "$marker_log" | grep -Eq '^uid=[1-9][0-9]* activate\.d$'; then
+if ! grep -Eq '^uid=[1-9][0-9]* activate\.d$' <<< "$marker_log"; then
     echo "Expected notebook-user conda activate.d marker was not recorded:" >&2
     printf '%s\n' "$marker_log" >&2
     exit 1

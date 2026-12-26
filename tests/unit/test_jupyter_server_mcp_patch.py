@@ -43,12 +43,24 @@ class MCPExtensionApp:
     mcp_server_instance = None
     mcp_server_task = None
 
-    def __init__(self, *, fail_start=False, start_gate=None):
+    def __init__(
+        self,
+        *,
+        fail_start=False,
+        bind_gate=None,
+        bind_entered=None,
+        stop_gate=None,
+        stop_entered=None,
+    ):
         self.fail_start = fail_start
-        self.start_gate = start_gate
+        self.bind_gate = bind_gate
+        self.bind_entered = bind_entered
+        self.stop_gate = stop_gate
+        self.stop_entered = stop_entered
         self.logs = []
         self.stopped = False
         self.cleared = False
+        self.start_calls = 0
         self.log = self
 
     def info(self, msg):
@@ -61,18 +73,36 @@ class MCPExtensionApp:
         self.cleared = True
 
     async def _stop_mcp_server_task(self):
+        if self.stop_entered is not None:
+            self.stop_entered.set()
+        if self.stop_gate is not None:
+            await self.stop_gate.wait()
+        if self.mcp_server_task is not None and not self.mcp_server_task.done():
+            self.mcp_server_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.mcp_server_task
         self.stopped = True
 
     async def start_extension(self):
+        self.start_calls += 1
         try:
-            if self.start_gate is not None:
-                await self.start_gate.wait()
             if self.fail_start:
                 raise RuntimeError("boom")
             self.mcp_server_instance = MCPServer(
                 parent=self, name=self.mcp_name, port=self.mcp_port
             )
+            self.mcp_server_task = asyncio.create_task(
+                self.mcp_server_instance.start_server()
+            )
+            if self.bind_entered is not None:
+                self.bind_entered.set()
+            if self.bind_gate is not None:
+                await self.bind_gate.wait()
         except Exception as e:
+            if self.mcp_server_task and not self.mcp_server_task.done():
+                self.mcp_server_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self.mcp_server_task
             self._clear_runtime_info()
             self.mcp_server_task = None
             self.mcp_server_instance = None
@@ -132,7 +162,7 @@ def test_patch_gates_banner_and_defers_startup_idempotently(tmp_path):
     assert not patcher.patch_package(tmp_path)
 
 
-def test_patched_extension_starts_lazily_cancels_cleanly_and_handles_errors(
+def test_patched_extension_lifecycle_idempotency_cancellation_and_errors(
     tmp_path, monkeypatch
 ):
     patcher = load_patcher_module()
@@ -142,14 +172,23 @@ def test_patched_extension_starts_lazily_cancels_cleanly_and_handles_errors(
     assert patcher.patch_package(pkg_dir)
 
     # Replace mcp_server.py with a lightweight spy after patching so we can
-    # verify that importing extension.py does not import mcp_server.py.
+    # verify that importing extension.py does not import mcp_server.py and
+    # simulate an active server task.
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     (pkg_dir / "mcp_server.py").write_text(
+        "import asyncio\n"
         "class MCPServer:\n"
         "    def __init__(self, *, parent, name, port):\n"
         "        self.parent = parent\n"
         "        self.name = name\n"
-        "        self.port = port\n",
+        "        self.port = port\n"
+        "        self.cancelled = False\n"
+        "    async def start_server(self):\n"
+        "        try:\n"
+        "            await asyncio.Future()\n"
+        "        except asyncio.CancelledError:\n"
+        "            self.cancelled = True\n"
+        "            raise\n",
         encoding="utf-8",
     )
 
@@ -165,36 +204,108 @@ def test_patched_extension_starts_lazily_cancels_cleanly_and_handles_errors(
         assert "jupyter_server_mcp.mcp_server" not in sys.modules
 
         async def scenario():
-            # 1. Deferred start returns immediately while start_gate blocks,
-            #    then completes in background and imports MCPServer.
-            gate = asyncio.Event()
-            app = ext_mod.MCPExtensionApp(start_gate=gate)
+            # 1. Deferred start returns immediately before bind finishes;
+            #    repeated start while booting or running is idempotent.
+            bind_entered = asyncio.Event()
+            bind_gate = asyncio.Event()
+            app = ext_mod.MCPExtensionApp(
+                bind_entered=bind_entered, bind_gate=bind_gate
+            )
             await app._start_jupyter_server_extension(None)
-            assert app.mcp_server_instance is None
-            assert not app._mcp_boot_task.done()
-            gate.set()
-            await app._mcp_boot_task
+            await bind_entered.wait()
+            first_boot_task = app._mcp_boot_task
+            assert first_boot_task is not None and not first_boot_task.done()
+
+            # Repeated start while booting must NOT replace or duplicate the task.
+            await app._start_jupyter_server_extension(None)
+            assert app._mcp_boot_task is first_boot_task
+            assert app.start_calls == 1
+
+            bind_gate.set()
+            await first_boot_task
+            assert app._mcp_boot_task is None
             assert app.mcp_server_instance is not None
-            assert app.mcp_server_instance.port == 3001
+            assert app.mcp_server_task is not None and not app.mcp_server_task.done()
+
+            # Repeated start while already running is a no-op.
+            await app._start_jupyter_server_extension(None)
+            assert app._mcp_boot_task is None
+            assert app.start_calls == 1
+
+            server_inst = app.mcp_server_instance
             await app.stop_extension()
+            assert server_inst.cancelled is True
             assert app.stopped is True
             assert app.cleared is True
+            assert app.mcp_server_instance is None
 
-            # 2. Stopping while boot task is still pending cancels it cleanly.
-            blocked_gate = asyncio.Event()
-            stopping_app = ext_mod.MCPExtensionApp(start_gate=blocked_gate)
+            # 2. Overlapping starts followed by stop while in-flight at bind gate
+            #    must cancel both boot and server tasks and never resurrect later.
+            in_flight_entered = asyncio.Event()
+            in_flight_gate = asyncio.Event()
+            overlap_app = ext_mod.MCPExtensionApp(
+                bind_entered=in_flight_entered, bind_gate=in_flight_gate
+            )
+            await overlap_app._start_jupyter_server_extension(None)
+            await in_flight_entered.wait()
+            await overlap_app._start_jupyter_server_extension(None)
+            assert overlap_app.start_calls == 1
+            in_flight_server = overlap_app.mcp_server_instance
+            await overlap_app.stop_extension()
+            in_flight_gate.set()
+            await asyncio.sleep(0)
+            assert in_flight_server.cancelled is True
+            assert overlap_app.mcp_server_instance is None
+            assert overlap_app.mcp_server_task is None
+            assert overlap_app._mcp_boot_task is None
+
+            # 3. Cancellation while in-flight inside asyncio.to_thread import.
+            import_entered = asyncio.Event()
+            import_gate = asyncio.Event()
+            orig_to_thread = ext_mod.asyncio.to_thread
+
+            async def slow_to_thread(fn, *args, **kwargs):
+                import_entered.set()
+                await import_gate.wait()
+                return await orig_to_thread(fn, *args, **kwargs)
+
+            monkeypatch.setattr(ext_mod.asyncio, "to_thread", slow_to_thread)
+            try:
+                imp_app = ext_mod.MCPExtensionApp()
+                await imp_app._start_jupyter_server_extension(None)
+                await import_entered.wait()
+                await imp_app.stop_extension()
+                import_gate.set()
+                await asyncio.sleep(0)
+                assert imp_app.mcp_server_instance is None
+                assert imp_app._mcp_boot_task is None
+            finally:
+                monkeypatch.setattr(ext_mod.asyncio, "to_thread", orig_to_thread)
+
+            # 4. New starts requested while stop_extension() is in progress are ignored.
+            stop_entered = asyncio.Event()
+            stop_gate = asyncio.Event()
+            stopping_app = ext_mod.MCPExtensionApp(
+                stop_entered=stop_entered, stop_gate=stop_gate
+            )
+            stop_coro = asyncio.create_task(stopping_app.stop_extension())
+            await stop_entered.wait()
             await stopping_app._start_jupyter_server_extension(None)
-            await stopping_app.stop_extension()
             assert stopping_app._mcp_boot_task is None
-            assert stopping_app.stopped is True
-            assert stopping_app.cleared is True
+            stop_gate.set()
+            await stop_coro
+            assert stopping_app.start_calls == 0
 
-            # 3. Background startup failure is logged without unretrieved task
+            # 5. Background startup failure is logged without unretrieved task
             #    exception, while direct start_extension() still raises.
             failing_app = ext_mod.MCPExtensionApp(fail_start=True)
             await failing_app._start_jupyter_server_extension(None)
+            assert failing_app._mcp_boot_task is not None
             await failing_app._mcp_boot_task
-            assert any(level == "error" and "boom" in msg for level, msg in failing_app.logs)
+            assert failing_app._mcp_boot_task is None
+            assert any(
+                level == "error" and "boom" in msg for level, msg in failing_app.logs
+            )
 
             direct_fail = ext_mod.MCPExtensionApp(fail_start=True)
             with pytest.raises(RuntimeError, match="boom"):

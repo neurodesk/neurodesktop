@@ -1893,6 +1893,12 @@ RUN --mount=type=bind,source=config/jupyter/patch_jupyter_ai_acp_client.py,targe
     install -m 0755 -o root -g users /tmp/patch_jupyter_ai_acp_client.py /opt/neurodesktop/patch_jupyter_ai_acp_client.py \
     && /opt/conda/bin/python /opt/neurodesktop/patch_jupyter_ai_acp_client.py
 
+# Snapshot the image-default /opt/conda/.condarc for activate_conda_base.sh
+# and verify it defines no activation overrides. Any runtime edit to .condarc
+# (or any user/system condarc) automatically falls back to `conda shell.bash hook`.
+RUN /opt/conda/bin/python -c 'import pathlib, yaml; cfg = yaml.safe_load(pathlib.Path("/opt/conda/.condarc").read_text()) or {}; forbidden = {"auto_activate_base", "auto_activate", "default_activation_env", "changeps1", "env_prompt", "auto_stack"} & set(cfg); assert not forbidden, f"Unexpected activation keys in /opt/conda/.condarc: {forbidden}"' \
+    && install -m 0644 -o root -g root /opt/conda/.condarc /opt/neurodesktop/default-condarc
+
 # rfc3987-syntax 1.1.0 eagerly compiles 33 Lark Earley parsers at import time,
 # and CondaKernelSpecManager.__init__ runs `conda info --json` synchronously
 # just to log a kernel count before Jupyter binds its HTTP port. Defer both

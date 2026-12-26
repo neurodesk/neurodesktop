@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lazily compile per-rule Lark parsers in rfc3987-syntax 1.1.0.
+"""Lazily compile predefined per-rule Lark parsers in rfc3987-syntax 1.1.0.
 
 ``jsonschema[format-nongpl]`` (inherited from ``quay.io/jupyter/base-notebook``)
 imports ``rfc3987_syntax`` whenever Jupyter Server validates schemas at startup.
@@ -8,9 +8,11 @@ times at import time, compiling 33 separate Lark Earley parsers (~1.5-2.2 s warm
 CPU, ~4-6 s cold) even though ``jsonschema`` only uses ``is_valid_syntax()`` and
 the shared ``syntax_parser``.
 
-This build-time patch defers each validator's ``Lark(...)`` construction until
-its first invocation (with a per-validator lock for thread safety), preserving
-every public function and exception behavior.
+This build-time patch preserves the public ``make_syntax_validator(rule_name)``
+factory (including its immediate ``GrammarError`` validation on invalid rule
+names) and switches only the 33 module-level predefined ``is_valid_syntax_*``
+validators to a private thread-safe lazy factory that compiles each parser on
+first invocation.
 
 Exact anchors make a future base-image upgrade fail loudly instead of silently
 retaining or misapplying this workaround.
@@ -19,13 +21,14 @@ retaining or misapplying this workaround.
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
 
 MARKER = "neurodesktop-rfc3987-lazy-validators"
 
-VALIDATOR_BEFORE = """\
+FACTORY_BEFORE = """\
 def make_syntax_validator(rule_name):
     parser = Lark(grammar, start=rule_name, parser=RFC3987_SYNTAX_PARSER_TYPE)
 
@@ -39,8 +42,9 @@ def make_syntax_validator(rule_name):
     return syntax_validator
 """
 
-VALIDATOR_AFTER = f"""\
-def make_syntax_validator(rule_name):
+FACTORY_AFTER = FACTORY_BEFORE + f"""
+
+def _make_lazy_syntax_validator(rule_name):
     # {MARKER}
     import threading
 
@@ -69,6 +73,13 @@ def make_syntax_validator(rule_name):
     return syntax_validator
 """
 
+PREDEFINED_VALIDATOR_RE = re.compile(
+    r"^(is_valid_syntax_[a-z0-9_]+ = )make_syntax_validator(\(\"[a-z0-9_]+\"\))$",
+    re.MULTILINE,
+)
+
+EXPECTED_PREDEFINED_COUNT = 38
+
 
 def installed_package_dir() -> Path:
     """Locate rfc3987_syntax without importing its eager Lark parsers."""
@@ -86,15 +97,22 @@ def patch_package(package_dir: Path) -> bool:
     if MARKER in text:
         return False
 
-    if text.count(VALIDATOR_BEFORE) != 1:
+    if text.count(FACTORY_BEFORE) != 1:
         raise ValueError(
             "make_syntax_validator anchor did not match exactly once; "
             "reassess the rfc3987-syntax lazy-parser workaround"
         )
 
-    helpers_path.write_text(
-        text.replace(VALIDATOR_BEFORE, VALIDATOR_AFTER), encoding="utf-8"
-    )
+    matches = PREDEFINED_VALIDATOR_RE.findall(text)
+    if len(matches) != EXPECTED_PREDEFINED_COUNT:
+        raise ValueError(
+            f"expected {EXPECTED_PREDEFINED_COUNT} predefined validators, "
+            f"found {len(matches)}; reassess the rfc3987-syntax lazy-parser workaround"
+        )
+
+    patched = text.replace(FACTORY_BEFORE, FACTORY_AFTER, 1)
+    patched = PREDEFINED_VALIDATOR_RE.sub(r"\1_make_lazy_syntax_validator\2", patched)
+    helpers_path.write_text(patched, encoding="utf-8")
     return True
 
 

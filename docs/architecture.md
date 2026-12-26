@@ -55,10 +55,12 @@ The startup sequence follows this order (per
    `10activate-conda-env.sh` source
    [`config/jupyter/activate_conda_base.sh`](../config/jupyter/activate_conda_base.sh),
    which activates the default `/opt/conda` base environment directly in bash
-   (exporting the same `CONDA_*` variables, defining the `conda` shell
-   function, and sourcing `/opt/conda/etc/conda/activate.d/*.sh`) without
-   spawning `conda` twice, falling back to `eval "$(conda shell.bash hook)"`
-   whenever a custom `conda`, `CONDA_DIR`, `condarc`, `conda-meta/state`, or
+   (sourcing Conda's `etc/profile.d/conda.sh`, exporting the base `CONDA_*`
+   variables, and sourcing `/opt/conda/etc/conda/activate.d/*.sh` in C-locale
+   order) without spawning `conda` twice, falling back to
+   `eval "$(conda shell.bash hook)"` whenever a custom `conda`, `CONDA_DIR`,
+   modified `.condarc` (compared against `/opt/neurodesktop/default-condarc`),
+   any user/system `condarc`/`condarc.d`, `conda-meta/state`, `env_vars.d`, or
    activation variable is present. `user_entrypoint.sh` restores
    `PATH` in the order set by `environment_variables.sh` and execs the command
    with every other variable that root startup exported.
@@ -181,7 +183,7 @@ The startup sequence follows this order (per
    [`patch_rfc3987_syntax.py`](../config/jupyter/patch_rfc3987_syntax.py)
    (lazy Lark Earley validators),
    [`patch_conda_kernel_discovery.py`](../config/jupyter/patch_conda_kernel_discovery.py)
-   (lazy `nb_conda_kernels` discovery in dynamic mode),
+   (background `nb_conda_kernels` warm-up in dynamic mode),
    [`patch_jupyter_server_mcp.py`](../config/jupyter/patch_jupyter_server_mcp.py)
    (async background `MCPServer` import/start), and
    [`patch_jupyter_ai_acp_client.py`](../config/jupyter/patch_jupyter_ai_acp_client.py)

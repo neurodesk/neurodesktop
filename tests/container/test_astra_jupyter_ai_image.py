@@ -186,25 +186,36 @@ def test_jupyter_server_mcp_banner_respects_fastmcp_setting():
     assert "\nfrom .mcp_server import MCPServer\n" not in ext_text
 
     # Fresh interpreter probe: importing the extension must not import fastmcp,
-    # and importing jupyter_ai_acp_client must not import acp.schema.
-    code, output = run_cmd(
-        "/opt/conda/bin/python -c '"
-        "import importlib, sys; "
-        "importlib.import_module(\"jupyter_server_mcp.extension\"); "
-        "assert \"fastmcp\" not in sys.modules; "
-        "importlib.import_module(\"jupyter_ai_acp_client\"); "
-        "assert \"acp.schema\" not in sys.modules; "
-        "import rfc3987_syntax, rfc3987_syntax.syntax_helpers as sh; "
-        "assert sh.is_valid_syntax_iri(\"https://example.org/foo\") is True; "
-        "assert sh.is_valid_syntax_iri(\"not an iri\") is False; "
-        "assert rfc3987_syntax.parse(\"iri\", \"https://example.org/foo\") is not None; "
-        "from nb_conda_kernels import CondaKernelSpecManager; "
-        "mgr = CondaKernelSpecManager(); "
-        "assert mgr._conda_info_cache_expiry is None; "
-        "specs = mgr.find_kernel_specs(); "
-        "assert specs; "
-        "print(\"ok\")'"
+    # importing jupyter_ai_acp_client must not import acp.schema, rfc3987_syntax
+    # validates lazily while preserving make_syntax_validator error semantics,
+    # and CondaKernelSpecManager warms conda info in a background daemon thread.
+    probe = "\n".join(
+        [
+            "import importlib, sys",
+            "from lark.exceptions import GrammarError",
+            "importlib.import_module('jupyter_server_mcp.extension')",
+            "assert 'fastmcp' not in sys.modules",
+            "importlib.import_module('jupyter_ai_acp_client')",
+            "assert 'acp.schema' not in sys.modules",
+            "import rfc3987_syntax, rfc3987_syntax.syntax_helpers as sh",
+            "assert sh.is_valid_syntax_iri('https://example.org/foo') is True",
+            "assert sh.is_valid_syntax_iri('not an iri') is False",
+            "assert rfc3987_syntax.parse('iri', 'https://example.org/foo') is not None",
+            "try:",
+            "    sh.make_syntax_validator('missing_rule')",
+            "    raise AssertionError('expected GrammarError')",
+            "except GrammarError:",
+            "    pass",
+            "from nb_conda_kernels import CondaKernelSpecManager",
+            "mgr = CondaKernelSpecManager()",
+            "assert mgr._conda_info_cache_expiry is None",
+            "assert mgr._conda_info_cache_thread is not None and mgr._conda_info_cache_thread.daemon",
+            "specs = mgr.find_kernel_specs()",
+            "assert specs",
+            "print('ok')",
+        ]
     )
+    code, output = run_cmd(["/opt/conda/bin/python", "-c", probe])
     assert code == 0, output
     assert "ok" in output
 

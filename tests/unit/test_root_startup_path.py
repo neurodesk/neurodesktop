@@ -101,6 +101,10 @@ def test_dockerfile_configures_absolute_entrypoint_and_installs_wrappers():
         "/opt/neurodesktop/activate_conda_base.sh"
     ) in dockerfile
     assert (
+        "install -m 0644 -o root -g root /opt/conda/.condarc "
+        "/opt/neurodesktop/default-condarc"
+    ) in dockerfile
+    assert (
         "install -m 0755 /tmp/jupyter/entrypoint.sh /opt/neurodesktop/entrypoint.sh"
     ) in dockerfile
     assert (
@@ -813,12 +817,47 @@ def _make_fake_conda(tmp_path: Path) -> Path:
     return conda_dir
 
 
+def _write_fake_profile_conda_sh(conda_dir: Path) -> None:
+    profile_d = conda_dir / "etc/profile.d"
+    profile_d.mkdir(parents=True, exist_ok=True)
+    (profile_d / "conda.sh").write_text(
+        f"export CONDA_EXE='{conda_dir}/bin/conda'\n"
+        f"export _CONDA_EXE='{conda_dir}/bin/conda'\n"
+        "export _CE_M=''\n"
+        "export _CE_CONDA=''\n"
+        f"export CONDA_PYTHON_EXE='{conda_dir}/bin/python'\n"
+        f"export _CONDA_ROOT='{conda_dir}'\n"
+        "__conda_exe() (\n"
+        '    "$CONDA_EXE" "$@"\n'
+        ")\n"
+        "__conda_activate() {\n"
+        '    local ask_conda\n'
+        '    ask_conda="$(PS1="${PS1:-}" __conda_exe shell.posix "$@")" || return\n'
+        '    eval "$ask_conda"\n'
+        "}\n"
+        "conda() {\n"
+        '    local cmd="${1-__missing__}"\n'
+        '    case "$cmd" in\n'
+        '        activate|deactivate) __conda_activate "$@" ;;\n'
+        '        *) __conda_exe "$@" ;;\n'
+        "    esac\n"
+        "}\n"
+        'if [ -z "${CONDA_SHLVL+x}" ]; then\n'
+        "    export CONDA_SHLVL=0\n"
+        f'    PATH="{conda_dir}/condabin${{PATH:+:${{PATH}}}}"\n'
+        "    export PATH\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+
+
 def _run_user_entrypoint(
     tmp_path: Path,
     env: dict[str, str],
     args: list[str],
     *,
     fast_conda_root: Path | None = None,
+    default_condarc: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     wrapper = tmp_path / "user_entrypoint.sh"
     source = repo_path("config/jupyter/user_entrypoint.sh").read_text(encoding="utf-8")
@@ -833,6 +872,11 @@ def _run_user_entrypoint(
     if fast_conda_root is not None:
         activate_src = activate_src.replace(
             'conda_root="/opt/conda"', f'conda_root="{fast_conda_root}"'
+        )
+    if default_condarc is not None:
+        activate_src = activate_src.replace(
+            'default_condarc="/opt/neurodesktop/default-condarc"',
+            f'default_condarc="{default_condarc}"',
         )
     activate_copy.write_text(activate_src, encoding="utf-8")
     source = source.replace(
@@ -1149,7 +1193,8 @@ def test_user_entrypoint_accepts_an_equals_sign_in_the_command_path(tmp_path):
 
 def test_user_entrypoint_fast_activates_default_conda_without_spawning_conda(tmp_path):
     """Default base conda activation avoids spawning conda twice while matching
-    its exports, PATH update, and activate.d script execution."""
+    its exports, PATH update, C-locale hidden+regular activate.d execution,
+    and clean shell options during script sourcing."""
     home = tmp_path / "home"
     home.mkdir()
     conda_dir = tmp_path / "fast-conda"
@@ -1163,13 +1208,25 @@ def test_user_entrypoint_fast_activates_default_conda_without_spawning_conda(tmp
         'echo "conda-stub $*"\n',
     )
     _write_exec(conda_dir / "bin/python", "#!/bin/sh\nexit 0\n")
-    (conda_dir / ".condarc").write_text(
-        "auto_update_conda: false\nsolver: libmamba\n", encoding="utf-8"
-    )
+    _write_fake_profile_conda_sh(conda_dir)
+
+    condarc_body = "auto_update_conda: false\nsolver: libmamba\n"
+    (conda_dir / ".condarc").write_text(condarc_body, encoding="utf-8")
+    default_condarc = tmp_path / "default-condarc"
+    default_condarc.write_text(condarc_body, encoding="utf-8")
+
     activate_d = conda_dir / "etc/conda/activate.d"
     activate_d.mkdir(parents=True)
+    # Dotfile sorts before ASCII digits/letters in C locale (same as Python's sorted()).
+    (activate_d / ".00-hidden.sh").write_text(
+        'export FAST_ORDER="hidden"\n'
+        'shopt -q nullglob && export FAST_NULLGLOB="on" || export FAST_NULLGLOB="off"\n'
+        'shopt -q dotglob && export FAST_DOTGLOB="on" || export FAST_DOTGLOB="off"\n',
+        encoding="utf-8",
+    )
     (activate_d / "10-first.sh").write_text(
-        'export FAST_ORDER="first"\nexport FAST_PREFIX_SEEN="${CONDA_PREFIX}"\n',
+        'export FAST_ORDER="${FAST_ORDER},first"\n'
+        'export FAST_PREFIX_SEEN="${CONDA_PREFIX}"\n',
         encoding="utf-8",
     )
     (activate_d / "20-second.sh").write_text(
@@ -1183,6 +1240,7 @@ def test_user_entrypoint_fast_activates_default_conda_without_spawning_conda(tmp
             "HOME": str(home),
             "USER": "jovyan",
             "NB_USER": "jovyan",
+            "LC_ALL": "C.UTF-8",
             "CONDA_DIR": str(conda_dir),
             "CVMFS_DISABLE": "true",
             "NEURODESKTOP_SLURM_MODE": "local",
@@ -1190,6 +1248,7 @@ def test_user_entrypoint_fast_activates_default_conda_without_spawning_conda(tmp
         },
         [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
         fast_conda_root=conda_dir,
+        default_condarc=default_condarc,
     )
     assert result.returncode == 0, result.stderr
     # Fast path must NOT spawn conda during startup.
@@ -1206,8 +1265,11 @@ def test_user_entrypoint_fast_activates_default_conda_without_spawning_conda(tmp
     assert env["CONDA_PROMPT_MODIFIER"] == "(base) "
     assert env["_CE_M"] == ""
     assert env["_CE_CONDA"] == ""
-    assert env["FAST_ORDER"] == "first,second"
+    assert env["FAST_ORDER"] == "hidden,first,second"
+    assert env["FAST_NULLGLOB"] == "off"
+    assert env["FAST_DOTGLOB"] == "off"
     assert env["FAST_PREFIX_SEEN"] == str(conda_dir)
+    assert env["LC_ALL"] == "C.UTF-8"
     assert f"{conda_dir}/bin:{conda_dir}/condabin" in env["PATH"]
 
 
@@ -1215,10 +1277,16 @@ def test_user_entrypoint_fast_activates_default_conda_without_spawning_conda(tmp
     ("trigger", "extra_env"),
     [
         ("home-condarc", {}),
-        ("root-condarc-custom", {}),
+        ("home-conda-condarc-d", {}),
+        ("home-dot-config-with-xdg-elsewhere", {}),
+        ("xdg-condarc-d", {}),
+        ("root-condarc-modified", {}),
+        ("missing-default-snapshot", {}),
         ("conda-meta-state", {}),
+        ("env-vars-d", {}),
         ("env-condarc", {"CONDARC": "/tmp/custom.condarc"}),
         ("env-auto-activate", {"CONDA_AUTO_ACTIVATE_BASE": "false"}),
+        ("env-default-activation-env", {"CONDA_DEFAULT_ACTIVATION_ENV": "research"}),
         ("env-shlvl", {"CONDA_SHLVL": "0"}),
         ("custom-conda-dir", {"CONDA_DIR": "/custom/other-conda"}),
     ],
@@ -1230,13 +1298,46 @@ def test_activate_conda_base_falls_back_to_conda_hook_when_customized(
     home.mkdir()
     conda_dir = _make_fake_conda(tmp_path)
     _write_exec(conda_dir / "bin/python", "#!/bin/sh\nexit 0\n")
+    _write_fake_profile_conda_sh(conda_dir)
+
+    condarc_body = "auto_update_conda: false\nsolver: libmamba\n"
+    (conda_dir / ".condarc").write_text(condarc_body, encoding="utf-8")
+    default_condarc = tmp_path / "default-condarc"
+    default_condarc.write_text(condarc_body, encoding="utf-8")
+
+    run_extra_env = dict(extra_env)
     if trigger == "home-condarc":
         (home / ".condarc").write_text("auto_activate_base: false\n", encoding="utf-8")
-    elif trigger == "root-condarc-custom":
-        (conda_dir / ".condarc").write_text("changeps1: false\n", encoding="utf-8")
+    elif trigger == "home-conda-condarc-d":
+        d = home / ".conda/condarc.d"
+        d.mkdir(parents=True)
+        (d / "10-custom.yml").write_text("changeps1: false\n", encoding="utf-8")
+    elif trigger == "home-dot-config-with-xdg-elsewhere":
+        alt_xdg = tmp_path / "alt-xdg"
+        alt_xdg.mkdir()
+        run_extra_env["XDG_CONFIG_HOME"] = str(alt_xdg)
+        d = home / ".config/conda"
+        d.mkdir(parents=True)
+        (d / ".condarc").write_text("default_activation_env: research\n", encoding="utf-8")
+    elif trigger == "xdg-condarc-d":
+        xdg = tmp_path / "xdg"
+        d = xdg / "conda/condarc.d"
+        d.mkdir(parents=True)
+        (d / ".hidden.yml").write_text("changeps1: false\n", encoding="utf-8")
+        run_extra_env["XDG_CONFIG_HOME"] = str(xdg)
+    elif trigger == "root-condarc-modified":
+        (conda_dir / ".condarc").write_text(
+            condarc_body + "default_activation_env: research\n", encoding="utf-8"
+        )
+    elif trigger == "missing-default-snapshot":
+        default_condarc.unlink()
     elif trigger == "conda-meta-state":
         (conda_dir / "conda-meta").mkdir(parents=True)
         (conda_dir / "conda-meta/state").write_text('{"env_vars": {}}', encoding="utf-8")
+    elif trigger == "env-vars-d":
+        d = conda_dir / "etc/conda/env_vars.d"
+        d.mkdir(parents=True)
+        (d / "pkg.json").write_text('{"PKG_VAR": "1"}', encoding="utf-8")
 
     # Mark fake conda so we can tell it was actually invoked (fallback ran).
     conda_exe = conda_dir / "bin/conda"
@@ -1258,13 +1359,14 @@ def test_activate_conda_base_falls_back_to_conda_hook_when_customized(
         "CVMFS_DISABLE": "true",
         "NEURODESKTOP_SLURM_MODE": "local",
         "NEURODESKTOP_USER_PATH": f"{conda_dir}/bin:/usr/local/bin:{SYSTEM_PATH}",
-        **extra_env,
+        **run_extra_env,
     }
     result = _run_user_entrypoint(
         tmp_path,
         env,
         [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
         fast_conda_root=conda_dir,
+        default_condarc=default_condarc,
     )
     assert result.returncode == 0, result.stderr
     out_env = json.loads(result.stdout)
@@ -1278,6 +1380,7 @@ def test_activate_conda_base_defines_working_conda_shell_function(tmp_path):
     conda_dir = tmp_path / "fast-conda"
     (conda_dir / "bin").mkdir(parents=True)
     _write_exec(conda_dir / "bin/python", "#!/bin/sh\nexit 0\n")
+    _write_fake_profile_conda_sh(conda_dir)
     _write_exec(
         conda_dir / "bin/conda",
         "#!/bin/sh\n"
@@ -1359,6 +1462,9 @@ elif args[0] == "exec":
             print("" if failure == "control-missing" else "uid=0 id")
         elif failure == "uid0-hit":
             print("uid=0 tini\nuid=1000 python3\nuid=1000 activate.d")
+        elif failure == "large-uid0-hit":
+            # >64 KiB log to catch SIGPIPE under pipefail when grep -q exits early.
+            print("uid=0 tini\n" + ("uid=1000 python3\n" * 6000) + "uid=1000 activate.d")
         elif failure == "missing-python3-hit":
             print("uid=1000 activate.d")
         elif failure == "missing-activate-hit":
@@ -1430,6 +1536,7 @@ def test_root_startup_path_image_check_runs_control_restart_and_env_comparison(
     [
         "control-missing",
         "uid0-hit",
+        "large-uid0-hit",
         "missing-python3-hit",
         "missing-activate-hit",
         "check-home-files",

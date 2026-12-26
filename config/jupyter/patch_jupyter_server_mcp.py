@@ -83,6 +83,11 @@ EXTENSION_START_STOP_BEFORE = """\
         \"\"\"Stop the extension - called when Jupyter Server shuts down.\"\"\"
         try:
             await self._stop_mcp_server_task()
+        finally:
+            self._clear_runtime_info()
+            self.mcp_server_task = None
+            self.mcp_server_instance = None
+        self.log.info("MCP server stopped")
 """
 
 EXTENSION_START_STOP_AFTER = f"""\
@@ -95,23 +100,42 @@ EXTENSION_START_STOP_AFTER = f"""\
         except Exception:
             # start_extension() already logged and cleaned up the failure.
             pass
+        finally:
+            if getattr(self, "_mcp_boot_task", None) is asyncio.current_task():
+                self._mcp_boot_task = None
 
     async def _start_jupyter_server_extension(self, serverapp):  # noqa: ARG002
         \"\"\"Start the extension - called after Jupyter Server starts.\"\"\"
         # {LAZY_START_MARKER}
+        if getattr(self, "_mcp_stopping", False):
+            return
+        boot_task = getattr(self, "_mcp_boot_task", None)
+        if boot_task is not None and not boot_task.done():
+            return
+        if self.mcp_server_task is not None and not self.mcp_server_task.done():
+            return
         self._mcp_boot_task = asyncio.create_task(self._run_deferred_start())
 
     async def stop_extension(self):
         \"\"\"Stop the extension - called when Jupyter Server shuts down.\"\"\"
         # {LAZY_START_MARKER}
-        boot_task = getattr(self, "_mcp_boot_task", None)
-        if boot_task is not None and not boot_task.done():
-            boot_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await boot_task
-        self._mcp_boot_task = None
+        self._mcp_stopping = True
         try:
-            await self._stop_mcp_server_task()
+            boot_task = getattr(self, "_mcp_boot_task", None)
+            if boot_task is not None and not boot_task.done():
+                boot_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await boot_task
+            self._mcp_boot_task = None
+            try:
+                await self._stop_mcp_server_task()
+            finally:
+                self._clear_runtime_info()
+                self.mcp_server_task = None
+                self.mcp_server_instance = None
+            self.log.info("MCP server stopped")
+        finally:
+            self._mcp_stopping = False
 """
 
 
