@@ -27,6 +27,7 @@ const WORKFLOWS = new Set([
 ]);
 
 const FAILED = new Set(["failure", "timed_out"]);
+const PR_EVENTS = new Set(["pull_request", "pull_request_target"]);
 const BOT = "github-actions[bot]";
 const DISPATCH_RECEIPT = "<!-- neurodesktop-workflow-failure-dispatched:";
 // Image check logs reach 6.8 MB. The log is untrusted, so no part of the diagnosis may take quadratic time.
@@ -765,6 +766,11 @@ async function reportWorkflowFailure({ github, context, core, repairEnabled = tr
   if (typeof ref !== "string" || !ref) {
     throw new Error("Repository default branch is missing");
   }
+  const trustedHead = run.head_repository?.full_name?.toLowerCase() === repository.toLowerCase();
+  const defaultBranchRun = run.head_branch === ref;
+  if (PR_EVENTS.has(run.event) || !trustedHead || !defaultBranchRun) {
+    return { skipped: true };
+  }
 
   const params = {owner, repo};
   const issues = await github.paginate(github.rest.issues.listForRepo, {
@@ -787,13 +793,9 @@ async function reportWorkflowFailure({ github, context, core, repairEnabled = tr
   const cancelledJobs = failedJobs.length ? [] : jobs.filter((job) => job.conclusion === "cancelled");
   const cancelledWithoutSteps = cancelledJobs.length > 0 && cancelledJobs.every((job) => !job.steps?.length);
   const operational = OPERATIONAL_WORKFLOWS.has(run.name);
-  const trustedHead = run.head_repository?.full_name?.toLowerCase() === repository.toLowerCase();
-  const defaultBranchRun = run.head_branch === ref;
   let repairNote = "The completed run's failing jobs are recorded below. Automatic issue repair is dispatched explicitly because GITHUB_TOKEN-created issues do not trigger issue-opened workflows.";
   if (!repairEnabled) repairNote = "Automatic repair is not enabled. After runner setup, manually dispatch repair for this issue.";
-  if (!trustedHead) repairNote = "This failure came from an untrusted or unavailable head repository. A maintainer must add agentic-approved or manually dispatch repair.";
   if (cancelledWithoutSteps) repairNote = "Cancelled jobs have no recorded steps. Automatic repair is skipped; inspect the run summary before re-running the workflow.";
-  if (!defaultBranchRun) repairNote = "This feature-branch failure is recorded without automatic repair because issue repair edits the default branch.";
   if (operational) repairNote = "Agent infrastructure needs attention. Automatic repair is disabled for this report to prevent recursive agent runs.";
   const issueMarker = `<!-- neurodesktop-workflow-failure: run=${run.id} -->`;
   const attemptMarker = `<!-- neurodesktop-workflow-failure-attempt: run=${run.id} attempt=${run.run_attempt} -->`;
@@ -823,9 +825,6 @@ async function reportWorkflowFailure({ github, context, core, repairEnabled = tr
   if (!issue && bundle) episode = {key, origin: {runId: run.id, attempt: run.run_attempt}, bundle, observations: [observation]};
 
   if (!issue) {
-    const pullRequests = (run.pull_requests || [])
-      .filter((pr) => Number.isSafeInteger(pr.number) && pr.number > 0)
-      .map((pr) => `#${pr.number}`).join(", ");
     issue = (await github.rest.issues.create({
       owner, repo,
       title: `${operational ? "Agent operation failure" : "Job failure"} - ${inline(run.name)} - run ${run.id}`,
@@ -837,7 +836,6 @@ async function reportWorkflowFailure({ github, context, core, repairEnabled = tr
         `Workflow **${inline(run.name)}** completed with \`${run.conclusion}\`.`,
         "", runUrl, "",
         `Event: \`${inline(run.event)}\`; branch: \`${inline(run.head_branch)}\`; commit: \`${inline(run.head_sha)}\`.`,
-        ...(pullRequests ? [`Related pull requests: ${pullRequests}.`] : []),
         "",
         repairNote,
       ].join("\n"),
@@ -895,7 +893,7 @@ async function reportWorkflowFailure({ github, context, core, repairEnabled = tr
   const repairOnce = episode && !revisionBound(episode.bundle);
   const alreadyDispatched = comments.some((comment) => ownsMarker(comment, dispatchMarker) ||
     (repairOnce && comment.user?.login === BOT && comment.body?.startsWith(DISPATCH_RECEIPT)));
-  if (operational || cancelledWithoutSteps || !repairEnabled || !trustedHead || !defaultBranchRun || alreadyDispatched) {
+  if (operational || cancelledWithoutSteps || !repairEnabled || alreadyDispatched) {
     return { issue: issue.number, dispatched: false, operational };
   }
 

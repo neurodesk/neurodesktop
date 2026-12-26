@@ -3,7 +3,7 @@ title: Agentic maintenance workflows
 description: Run subscription-authenticated Codex on the existing self-hosted runner and review its proposed fixes
 parent: index.md
 status: current
-last-reviewed: "2026-11-09"
+last-reviewed: "2026-12-26"
 ---
 
 # Agentic maintenance workflows
@@ -189,19 +189,20 @@ number. Issues from repository owners, organization members, and collaborators
 start automatically. For an external reporter's issue, a maintainer must add
 `agentic-approved` or manually dispatch repair. Adding other labels does not
 start work. This admission check limits public consumption of the subscription;
-issue contents remain untrusted even after approval. Failure reports from fork branches
-also need approval or manual dispatch, so fork CI cannot bypass issue admission.
+issue contents remain untrusted even after approval. Pull-request,
+feature-branch, and fork CI runs are skipped by the failure reporter, so fork CI
+cannot open issues or bypass issue admission.
 A confirmed repository defect leads to implementation and validation in the
 same task. The agent must not
 stop at a diagnosis when it can produce a fix. Insufficient evidence,
 external-service failures, and requests with no safe code change produce an
 explicit blocker or no-change result instead of an empty PR.
 
-The completed-workflow reporter watches CI, deployment, and agent jobs. It
-creates or updates a failure issue with a link to the run. Product failures
-on the default branch enter automatic issue handling. Feature-branch failures
-are recorded with their related pull requests but do not dispatch a repair
-worker, because issue repair edits the default branch. Agent authentication,
+The completed-workflow reporter watches CI, deployment, and agent jobs on the
+repository's default branch. It creates or updates a failure issue with a link
+to the run, and product failures enter automatic issue handling. Pull-request,
+feature-branch, and fork runs are skipped so normal PR check failures do not
+create issues. Agent authentication,
 runner, and other operational failures are marked as operational so their
 reports do not launch a recursive chain of repair jobs. The reporter does not
 watch Self-hosted Runner Test, a manual probe of the cluster's runner pool,
