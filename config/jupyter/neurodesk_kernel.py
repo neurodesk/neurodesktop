@@ -14,8 +14,8 @@ and a bare ``python3`` would silently fall back to the image's own Python
 whenever the module was not loaded.
 
 A wrapper belongs to the requested module when the container image it runs is
-named after that module and its build date: ``fsl/6.0.7.16`` runs
-``fsl_6.0.7.16_<YYYYMMDD>.simg``.
+named after that module and its build date: ``fsl/6.0.7.24`` runs
+``fsl_6.0.7.24_<YYYYMMDD>.simg``.
 Searching the loaded PATH for such a wrapper never admits a dependency's
 container or the image's own Python, and needs no parsing of modulefiles.
 """
@@ -357,7 +357,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
     add = commands.add_parser(
         "add", help="register a container module's Python as a kernel")
-    add.add_argument("module", help="module to register, for example fsl/6.0.7.16")
+    add.add_argument("module", help="module to register, for example fsl/6.0.7.24")
     add.add_argument(
         "--python", metavar="COMMAND",
         help="Python command provided by the module "

@@ -60,7 +60,7 @@ initializer. Do not rely on the tool shell loading an rc file or inheriting
    already in the main environment and data-only scripts do not load a
    neuroimaging module. The specification carries the same pin: in ASTRA 0.1,
    declare the software producing an output in `tags:` (for example
-   `tags: ["neurodesk:fsl/6.0.7.22"]`) on the output or enclosing analysis
+   `tags: ["neurodesk:fsl/6.0.7.24"]`) on the output or enclosing analysis
    (ASTRA 0.1 rejects the retired `container:` key). `astra validate` never
    asks for software tags, so nothing but this rule and the completion check
    below will. Read the version from the tool itself, not from the module name;
@@ -171,7 +171,7 @@ initializer. Do not rely on the tool shell loading an rc file or inheriting
 - Give every output an explicit `format:` field (required in ASTRA 0.1),
   including QC images and metric artifacts.
 - For plain `sbatch` runs, give every output or enclosing analysis an explicit
-  software tag in `tags:` (e.g. `tags: ["neurodesk:fsl/6.0.7.22"]`). Load the
+  software tag in `tags:` (e.g. `tags: ["neurodesk:fsl/6.0.7.24"]`). Load the
   module first, then read the version out of the tool (`bet --version`,
   `antsRegistration --version`, `dcm2niix -v`) and record what you observed.
   A spec whose recipes shell out to pinned tools while naming no software
@@ -350,7 +350,7 @@ needs `format`. Put walltime on the allocation, not
 (`OUTPUT#UNIVERSE`, `STAGE.OUTPUT#UNIVERSE`, or `OUTPUT` for every universe).
 
 For module recipes, commit `[tool.neurodesk.lightcone]` with `execution =
-"modules"` and exact pins such as `modules = ["fsl/6.0.7.22"]`. Run
+"modules"` and exact pins such as `modules = ["fsl/6.0.7.24"]`. Run
 `neurodesk-lc-materialize OUTPUT#UNIVERSE` outside `sbatch`. The helper owns
 native allocation and cleanup. Set `LC_COMPUTE_CONFIG` for a host cluster or a
 resource shape different from the installed two-CPU, 8-GiB Slurm offer.

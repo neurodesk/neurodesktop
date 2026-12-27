@@ -269,7 +269,7 @@ use `--export=NIL` and initialize what the job needs inside its script, for exam
 #!/bin/bash
 set -euo pipefail
 source /opt/neurodesktop/agent_bash_env.sh
-module load fsl/6.0.7.22
+module load fsl/6.0.7.24
 ```
 
 After a worker crash, save `/var/log/slurm/slurmd.log`, cancel the affected job
