@@ -506,6 +506,7 @@ class Container:
         process_env = {
             key: value for key, value in os.environ.items()
             if key not in {"MYSQL_HOME", "MARIADB_HOME"}
+            and not key.startswith(("SLURM_", "NEURODESKTOP_SLURM_", "APPTAINER", "SINGULARITY"))
         }
         process_env["HOME"] = str(self.home)
         process_env["PATH"] = f"{self.root}/bin:{os.environ['PATH']}"
@@ -907,9 +908,27 @@ def configure_cgroup(container, *, before="", **env):
     }.items():
         script = script.replace(path, local)
     env.setdefault("NEURODESKTOP_SLURM_USE_CGROUP", "1")
+    env.setdefault("NEURODESKTOP_SLURM_CGROUP_MOUNTPOINT", str(container.root / "cgroup"))
     status, output = container.finish(script, **env)
     assert status == 0, output
     return output
+
+
+def test_cgroup_setup_ignores_the_callers_environment(container, cgroup, monkeypatch):
+    other = container.root / "other-cgroup"
+    other.mkdir()
+    (other / "cgroup.controllers").touch()
+    monkeypatch.setenv("NEURODESKTOP_SLURM_CGROUP_MOUNTPOINT", str(other))
+    monkeypatch.setenv("NEURODESKTOP_SLURM_CGROUP_PLUGIN", "disabled")
+    monkeypatch.setenv("SLURM_JOB_ID", "1234")
+    monkeypatch.setenv("SLURM_CPUS_ON_NODE", "1")
+    monkeypatch.setenv("APPTAINER_CONTAINER", "image.sif")
+    monkeypatch.setenv("SINGULARITY_NAME", "image.sif")
+
+    output = configure_cgroup(container)
+    assert list(other.iterdir()) == [other / "cgroup.controllers"]
+    assert "proctrack/cgroup 2 2816" in output
+    assert (cgroup / "cgroup.subtree_control").read_text() == "+cpuset +cpu +memory\n"
 
 
 def test_prepare_private_cgroup_and_repeat_setup(container, cgroup):
