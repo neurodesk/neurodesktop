@@ -101,7 +101,7 @@ def test_slurm_image_validation_restarts_before_the_suites_and_cleans_up(validat
     assert result.returncode == 0, result.stderr
     run = calls[0]
     name = run[run.index("--name") + 1]
-    assert name.startswith("ndcg-slurm-test-")
+    assert name.startswith("neurodesktop-slurm-test-")
     assert run == ["run", "-d", "--init", "--user", "root", "--name", name,
                    "-e", "NEURODESKTOP_SLURM_ENABLE=1", "-e", "NEURODESKTOP_SLURM_MODE=local",
                    "--entrypoint", "/bin/bash", "candidate:slurm", "-c", "sleep infinity"]

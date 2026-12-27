@@ -22,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-slurm_container=$(docker run -d --init --user root --name "ndcg-slurm-test-$$" \
+slurm_container=$(docker run -d --init --user root --name "neurodesktop-slurm-test-$$" \
     -e NEURODESKTOP_SLURM_ENABLE=1 -e NEURODESKTOP_SLURM_MODE=local \
     --entrypoint /bin/bash "$image_ref" -c 'sleep infinity')
 containers+=("$slurm_container")
@@ -186,7 +186,7 @@ fi
 
 # Ask for a private writable tree with no manual preparation. A separate exec
 # after setup must reach the job and see the kernel's limit on its step.
-limits_container=$(docker run -d --init --user root --name "ndcg-slurm-limits-$$" --cgroupns=private \
+limits_container=$(docker run -d --init --user root --name "neurodesktop-slurm-limits-$$" --cgroupns=private \
     --security-opt writable-cgroups=true -e NEURODESKTOP_SLURM_USE_CGROUP=1 \
     --entrypoint sleep "$image_ref" infinity)
 containers+=("$limits_container")
