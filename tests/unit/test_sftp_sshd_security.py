@@ -397,12 +397,13 @@ def test_real_daemon_collision(tmp_path, explicit):
                 script = script.replace(
                     "find_free_tcp_port_for_sftp 2222", f"find_free_tcp_port_for_sftp {port}"
                 )
-            # A bound socket is invisible to ss -lnt until listen(). Start
-            # listening after ss reports the selected port as available.
+            # Other addresses can use the same port number. Hide it only
+            # from availability probes, then listen before sshd binds.
             wrapper = bin_dir / "ss"
             wrapper.write_text(f'''#!/bin/bash
-{real_ss} "$@"
-if [ "$1" = -lnt ] && [ "$NEURODESKTOP_SFTP_PORT" = "{port}" ]; then
+if [ "$1" != -lnt ]; then exec {real_ss} "$@"; fi
+{real_ss} "$@" 'sport != :{port}'
+if [ "$NEURODESKTOP_SFTP_PORT" = "{port}" ]; then
     python3 -c 'import socket; socket.socket(fileno={competitor.fileno()}).listen()'
 fi
 ''')
