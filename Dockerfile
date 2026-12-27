@@ -332,6 +332,9 @@ RUN apt-install-retry \
     unzip \
     && DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade --yes \
     && usermod -a -G ssl-cert xrdp \
+    # Keep xrdp's links. Root startup creates both keys in each container.
+    && rm -f /etc/xrdp/rsakeys.ini /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem \
+    && find /etc/ssl/certs -lname ssl-cert-snakeoil.pem -delete \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # The packaged daemon runs as xrdp; sesman must give that group access to Xorg.

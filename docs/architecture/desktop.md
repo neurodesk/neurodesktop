@@ -5,7 +5,7 @@ description: LXDE desktop over VNC/RDP through Guacamole, voxl desktop
   profiles, and office file associations
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-25"
+last-reviewed: "2026-12-27"
 ---
 
 # Desktop Environment
@@ -92,6 +92,12 @@ The RDP mapping reads that credential rather than a shared default. Startup
 reapplies the managed password, so manual OS password changes are not persistent.
 An unprivileged startup does not modify the host account and does not advertise
 an RDP connection without provisioned credentials.
+
+Before starting xrdp, root creates two keys for the container. Guacamole uses
+standard RDP security with `/etc/xrdp/rsakeys.ini`. TLS clients use the key
+and certificate linked from `/etc/xrdp/key.pem` and `/etc/xrdp/cert.pem`.
+Restarts reuse complete keys and replace incomplete ones. If setup fails,
+startup leaves RDP unavailable and continues with Jupyter and VNC.
 
 xrdp listens on `127.0.0.1`, at port 3389 unless the operator specifies another
 port. Its root service starts during initialization so the notebook user does
