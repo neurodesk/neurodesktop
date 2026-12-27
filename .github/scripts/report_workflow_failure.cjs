@@ -20,6 +20,7 @@ const WORKFLOWS = new Set([
   "PR image acceptance",
   "Codespell",
   "Test Objectstorage",
+  "Test FSL course download",
   "Test cvmfs",
   "JupyterHub API Testing (All instances)",
   "JupyterHub Notebook Testing (All instances)",

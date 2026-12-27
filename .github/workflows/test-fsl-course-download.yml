@@ -1,0 +1,24 @@
+name: Test FSL course download
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 7 * * 1' # Mondays at 07:30 UTC
+
+concurrency:
+  group: test-fsl-course-download
+  cancel-in-progress: false
+
+jobs:
+  test_fsl_course_download:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      with:
+        persist-credentials: false
+    - name: Download and verify the FSL course archive
+      run: bash scripts/check_fsl_course_download.sh

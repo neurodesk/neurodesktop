@@ -4,7 +4,7 @@ description: Two-tier test suite, per-area focused test commands, container
   build/run modes, and the negative-test convention
 parent: index.md
 status: current
-last-reviewed: "2026-12-27"
+last-reviewed: "2026-12-28"
 ---
 
 # Testing
@@ -411,6 +411,16 @@ brain/skull fixture under `tests/container/fixtures/fsl-bet/` is executed by
 `test_fsl_bet_image.py`; it requires known brain tissue to survive and excludes
 the surrounding shell, so a consistent but anatomically wrong mask fails.
 
+The weekly [`Test FSL course download`](../.github/workflows/test-fsl-course-download.yml)
+workflow covers the external archive separately. It runs
+`scripts/check_fsl_course_download.sh` on a GitHub-hosted runner every Monday at
+07:30 UTC. The script downloads `preCourse.tar.gz` once, reads the whole archive,
+and checks the structural image that the course notebook uses. It does not retry,
+because a dropped connection is what a course participant would see. It does not
+test the network path from a JupyterHub server. A failure opens an incident, but
+an unreachable host is
+[not a repository defect](architecture/agentic-workflows.md#incident-repair-scope).
+
 Desktop acceptance in
 [test_desktop_application_workflows.py](../tests/container/test_desktop_application_workflows.py)
 checks document
@@ -714,6 +724,7 @@ non-obvious tiers protect.
 | CVMFS mirror selection | `pytest tests/unit/test_cvmfs_selection.py tests/unit/test_cvmfs_server_inventory.py` | Run the selector with temporary config/cache paths, then verify a mounted read; see [CVMFS](architecture/cvmfs.md) |
 | CVMFS inventory health | `pytest tests/unit/test_cvmfs_mount_check.py tests/unit/test_cvmfs_inventory_check.py` | Live mirror workflow |
 | Object-storage inventory health | `pytest tests/unit/test_objectstorage_check.py` | Live `Test Objectstorage` workflow |
+| FSL course archive download | `pytest tests/unit/test_fsl_course_download.py tests/unit/test_report_workflow_failure.py` | Live `Test FSL course download` workflow |
 | Nightly JupyterHub probe (terminal creation, FSL commands) | `pytest tests/unit/test_jupyter_terminal_creation.py tests/unit/test_github_workflows.py` | Live `JupyterHub API Testing` workflow |
 | Lmod extension listing default | `pytest tests/unit/test_lmod_extensions.py` | `pytest /opt/tests/test_lmod_avail_extensions.py` |
 | Lmod cache warm-up | `pytest tests/unit/test_warm_module_cache.py` | `pytest /opt/tests/test_lmod_cache_warmup.py` |
