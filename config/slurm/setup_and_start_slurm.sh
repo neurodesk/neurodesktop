@@ -37,6 +37,7 @@ can_write_dir() {
 }
 
 private_cgroup_v2_root() {
+    local init_group self_group root_type
     [[ "$CGROUP_MOUNTPOINT" == /sys/fs/cgroup && -f /.dockerenv ]] || return 1
     [[ -z "${SLURM_JOB_ID:-}${SLURM_JOBID:-}" &&
        -z "${APPTAINER_NAME:-}${APPTAINER_CONTAINER:-}${APPTAINER_COMMAND:-}" &&
@@ -44,8 +45,10 @@ private_cgroup_v2_root() {
        ! -d /.apptainer.d && ! -d /.singularity.d ]] || return 1
 
     # A previous attempt may have moved either process before a write failed.
-    [[ "$(< /proc/1/cgroup)" =~ ^0::/(neurodesktop)?$ &&
-       "$(< /proc/self/cgroup)" =~ ^0::/(neurodesktop)?$ ]] || return 1
+    # Use read: with bash 5.2, a missing file in "$(< file)" ends the script.
+    read -r init_group < /proc/1/cgroup || return 1
+    read -r self_group < /proc/self/cgroup || return 1
+    [[ "$init_group" =~ ^0::/(neurodesktop)?$ && "$self_group" =~ ^0::/(neurodesktop)?$ ]] || return 1
 
     # The mount must start at this cgroup namespace's root, with no overmounts.
     # The global hierarchy root also shows "/" but never has cgroup.type.
@@ -53,7 +56,9 @@ private_cgroup_v2_root() {
         $5 == root { mounts++; valid = ($4 == "/" && $6 ~ /^rw,/ && $(NF-2) == "cgroup2") }
         index($5, root "/") == 1 { nested = 1 }
         END { exit !(mounts == 1 && valid && !nested) }
-    ' /proc/self/mountinfo && [[ "$(< "$CGROUP_MOUNTPOINT/cgroup.type")" == domain ]]
+    ' /proc/self/mountinfo || return 1
+    read -r root_type < "$CGROUP_MOUNTPOINT/cgroup.type" || return 1
+    [[ "$root_type" == domain ]]
 }
 
 has_slurm_controllers() {
