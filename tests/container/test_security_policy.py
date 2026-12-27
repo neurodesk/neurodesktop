@@ -1,11 +1,13 @@
 """Installed commands and Unix-socket isolation, including a second UID as root."""
 
+import grp
 import os
 from pathlib import Path
 import pwd
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -20,6 +22,31 @@ def notebook_command(*arguments):
     if os.geteuid() == 0:
         return ["runuser", "-u", os.environ.get("NB_USER", "jovyan"), "--", *arguments]
     return list(arguments)
+
+
+def test_xrdp_keys_belong_to_this_container():
+    if os.geteuid() != 0:
+        pytest.skip("The root image profile checks xrdp private keys")
+    # Docker creates this file once, even when the container later restarts.
+    created = Path("/.dockerenv").stat().st_mtime_ns
+    for name, owner, group, mode in (
+        ("rsakeys.ini", "xrdp", "root", 0o600),
+        ("key.pem", "root", "ssl-cert", 0o640),
+        ("cert.pem", "root", "root", 0o644),
+    ):
+        path = Path("/etc/xrdp") / name
+        info = path.stat()
+        assert info.st_mtime_ns >= created, path
+        assert info.st_size > 0 and stat.S_ISREG(info.st_mode), path
+        assert stat.S_IMODE(info.st_mode) == mode, path
+        assert info.st_uid == pwd.getpwnam(owner).pw_uid, path
+        assert info.st_gid == grp.getgrnam(group).gr_gid, path
+    subprocess.run([
+        "runuser", "-u", "xrdp", "--", "/usr/bin/python3", "-I", "-c",
+        "import ssl; open('/etc/xrdp/rsakeys.ini').close(); "
+        "ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain("
+        "'/etc/xrdp/cert.pem', '/etc/xrdp/key.pem', password=b'')",
+    ], check=True)
 
 
 def test_restricted_sudo_rejects_shells_and_apt_overrides():

@@ -9,6 +9,8 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -85,6 +87,59 @@ def configure_sudo(account, mode):
         raise
 
 
+def complete_rdp_key(path):
+    # xrdp-keygen writes four comma-separated byte arrays in order. A stopped
+    # generator can leave even the last line present but incomplete.
+    if not path.is_file():
+        return False
+    lines = path.read_bytes().splitlines()
+    if len(lines) != 5 or lines[0] != b"[keys]":
+        return False
+    fields = (b"pub_exp", b"pub_mod", b"pub_sig", b"pri_exp")
+    sizes = []
+    for line, name in zip(lines[1:], fields, strict=True):
+        if not line.startswith(name + b"="):
+            return False
+        values = line[len(name) + 1:].split(b",")
+        if not all(re.fullmatch(rb"0x[0-9a-fA-F]{2}", v) for v in values):
+            return False
+        sizes.append(len(values))
+    # xrdp-keygen uses matching modulus and private exponent sizes for 512 and 2048 bits.
+    return sizes in ([4, 64, 64, 64], [4, 256, 64, 256])
+
+
+def ensure_rdp_keys():
+    def generate(*args):
+        subprocess.run(args, env=ROOT_ENV, umask=0o077, timeout=10, check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    rsa = XRDP_CONFIG.with_name("rsakeys.ini")
+    if not complete_rdp_key(rsa):
+        generate("/usr/bin/xrdp-keygen", "xrdp", str(rsa))
+        if not complete_rdp_key(rsa):
+            raise ValueError("Incomplete xrdp key")
+
+    cert = XRDP_CONFIG.with_name("cert.pem")
+    key = XRDP_CONFIG.with_name("key.pem")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        context.load_cert_chain(cert, key, password=b"")
+    except (FileNotFoundError, ssl.SSLError):
+        generate("/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                 "-days", "3650", "-subj", "/CN=localhost", "-addext",
+                 "subjectAltName=DNS:localhost,IP:127.0.0.1", "-keyout", str(key), "-out", str(cert))
+        context.load_cert_chain(cert, key, password=b"")
+
+    # A previous start may have stopped between generation and permission setup.
+    for path, owner, group, mode in (
+        (rsa, "xrdp", "root", 0o600),
+        (key, "root", "ssl-cert", 0o640),
+        (cert, "root", "root", 0o644),
+    ):
+        shutil.chown(path, owner, group)
+        path.chmod(mode)
+
+
 def configure_rdp(account, port):
     if not port.isascii() or not port.isdecimal() or not 1024 <= int(port) <= 65535:
         raise ValueError("NEURODESKTOP_RDP_PORT must be a port between 1024 and 65535")
@@ -113,6 +168,7 @@ def configure_rdp(account, port):
     for name, value in state.items():
         write_private(runtime / name, value, account.pw_uid, account.pw_gid)
     try:
+        ensure_rdp_keys()
         config = XRDP_CONFIG.read_text()
         config, replacements = re.subn(
             r"(?m)^port=.*$", f"port=tcp://127.0.0.1:{port}", config, count=1,
@@ -143,7 +199,7 @@ def configure_rdp(account, port):
             timeout=30,
             check=True,
         )
-    except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+    except (OSError, LookupError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         print("[WARN] RDP service unavailable; Jupyter and the VNC desktop remain available.", file=sys.stderr)
         return
     write_private(runtime / "port", port, account.pw_uid, account.pw_gid)

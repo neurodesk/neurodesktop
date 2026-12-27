@@ -78,6 +78,13 @@ def test_myst_has_one_rebuilt_copy():
     assert 'cp -a "${MYST_LABEXT_DIR}" "${APP_MYST_DIR}"' not in layer
 
 
+def test_xrdp_keys_are_removed_in_their_install_layer():
+    layer = instruction_containing("xorgxrdp")
+    removal = "&& rm -f /etc/xrdp/rsakeys.ini /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem"
+    assert removal in layer
+    assert re.search(r"(?:^|\s)xrdp\s", layer.split(removal, 1)[0])
+
+
 def test_munge_key_is_removed_in_its_install_layer():
     """Remove the package-generated MUNGE key before its install layer commits."""
     layer = instruction_containing("slurm-client")

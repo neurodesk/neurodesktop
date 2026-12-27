@@ -5,7 +5,7 @@ description: Image build steps with non-obvious behavior — the Notebook
   stage, and user permissions
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-04"
+last-reviewed: "2026-12-27"
 ---
 
 # Build-Time Behaviors
@@ -268,6 +268,11 @@ before the runtime tree is copied. The package-generated `/etc/munge/munge.key`
 and `/etc/ssh/ssh_host_*` keys are deleted in the same `apt` install layer that
 installs `munge` and `openssh-server`, so each container creates its own keys at
 runtime.
+
+The layer that installs `xrdp` and `ssl-cert` removes `/etc/xrdp/rsakeys.ini`
+and the default TLS key and certificate. It keeps the links in `/etc/xrdp`.
+[Root startup](desktop.md#credentials-and-service-access) creates the files
+in each container.
 
 ## ipyniivue Frontend Packaging
 

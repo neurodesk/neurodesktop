@@ -16,9 +16,11 @@ import yaml
 
 from testlib import load_source_module, repo_path, resolve_source
 
+REAL_RUN = subprocess.run
+
 
 @pytest.fixture
-def security(tmp_path, monkeypatch):
+def startup_policy(tmp_path, monkeypatch):
     module = load_source_module("startup_security", "/opt/neurodesktop/startup_security.py",
                                 "config/jupyter/startup_security.py")
     for name in ("SUDOERS", "STATE", "RUNTIME"):
@@ -37,6 +39,13 @@ def security(tmp_path, monkeypatch):
     return module, calls
 
 
+@pytest.fixture
+def security(startup_policy, monkeypatch):
+    module, _ = startup_policy
+    monkeypatch.setattr(module, "ensure_rdp_keys", lambda: None)
+    return startup_policy
+
+
 def account():
     return SimpleNamespace(pw_name="jovyan", pw_uid=1000, pw_gid=100)
 
@@ -53,6 +62,115 @@ def init_secrets_script(tmp_path):
     path = tmp_path / "init_secrets.sh"
     path.write_text(script)
     return path
+
+
+def write_rdp_key(path, modulus_size, private_size):
+    fields = {"pub_exp": 4, "pub_mod": modulus_size, "pub_sig": 64, "pri_exp": private_size}
+    path.write_text("[keys]\n" + "".join(
+        name + "=" + ",".join(["0x00"] * size) + "\n" for name, size in fields.items()
+    ))
+
+
+@pytest.fixture
+def rdp_keys(startup_policy, monkeypatch, tmp_path):
+    module, calls = startup_policy
+    # Keep the package links and use real OpenSSL for TLS generation and loading.
+    for name in ("key.pem", "cert.pem"):
+        (tmp_path / name).symlink_to(tmp_path / f"target-{name}")
+    owners = {}
+    monkeypatch.setattr(module.shutil, "chown", lambda path, user, group: owners.update({path.name: (user, group)}))
+    fake_run = module.subprocess.run
+
+    def run(args, **kwargs):
+        if args[0] not in ("/usr/bin/xrdp-keygen", "/usr/bin/openssl"):
+            return fake_run(args, **kwargs)
+        calls.append((args, kwargs))
+        assert kwargs["env"] == module.ROOT_ENV
+        assert kwargs["umask"] == 0o077 and kwargs["timeout"] > 0
+        if args[0] == "/usr/bin/openssl":
+            return REAL_RUN(args, **kwargs)
+        assert args[1] == "xrdp"
+        write_rdp_key(Path(args[2]), 256, 256)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    return module, calls, owners
+
+
+def test_rdp_start_creates_then_reuses_keys(rdp_keys, tmp_path):
+    module, calls, owners = rdp_keys
+    module.configure_rdp(account(), "3389")
+    assert [args[0] for args, _ in calls] == [
+        "/usr/sbin/chpasswd", "/usr/bin/xrdp-keygen", "/usr/bin/openssl", "/usr/sbin/service",
+    ]
+    assert owners == {"rsakeys.ini": ("xrdp", "root"), "key.pem": ("root", "ssl-cert"),
+                      "cert.pem": ("root", "root")}
+    paths = [tmp_path / name for name in owners]
+    assert [stat.S_IMODE(p.stat().st_mode) for p in paths] == [0o600, 0o640, 0o644]
+    assert paths[1].is_symlink() and paths[2].is_symlink()
+    times = [p.stat().st_mtime_ns for p in paths]
+    calls.clear()
+    module.configure_rdp(account(), "3389")
+    assert [args[0] for args, _ in calls] == ["/usr/sbin/chpasswd", "/usr/sbin/service"]
+    assert [p.stat().st_mtime_ns for p in paths] == times
+
+
+@pytest.mark.parametrize("modulus_size, private_size, replace", [
+    (64, 64, False),
+    (64, 63, True),
+    (64, 256, True),
+    (256, 64, True),
+], ids=["complete-512", "truncated-512", "long-private", "short-private"])
+def test_rdp_start_checks_matching_key_sizes(rdp_keys, tmp_path, modulus_size, private_size, replace):
+    module, calls, _ = rdp_keys
+    path = tmp_path / "rsakeys.ini"
+    write_rdp_key(path, modulus_size, private_size)
+    module.ensure_rdp_keys()
+    assert any(args[0] == "/usr/bin/xrdp-keygen" for args, _ in calls) is replace
+    assert module.complete_rdp_key(path)
+
+
+@pytest.mark.parametrize("name", ["rsakeys.ini", "key.pem", "cert.pem"])
+@pytest.mark.parametrize("damage", ["missing", "empty", "partial"])
+def test_rdp_start_recovers_incomplete_keys(rdp_keys, tmp_path, name, damage):
+    module, calls, _ = rdp_keys
+    module.ensure_rdp_keys()
+    path = (tmp_path / name).resolve()
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"" if damage == "empty" else path.read_bytes()[:-10])
+    calls.clear()
+    module.configure_rdp(account(), "3389")
+    generator = "/usr/bin/xrdp-keygen" if name == "rsakeys.ini" else "/usr/bin/openssl"
+    assert [args[0] for args, _ in calls] == ["/usr/sbin/chpasswd", generator, "/usr/sbin/service"]
+    assert (module.RUNTIME / "1000/port").exists()
+
+
+@pytest.mark.parametrize("generator", ["/usr/bin/xrdp-keygen", "/usr/bin/openssl"])
+@pytest.mark.parametrize("failure", ["error", "no-output"])
+def test_failed_key_generation_does_not_start_or_publish_rdp(
+    rdp_keys, monkeypatch, capsys, tmp_path, generator, failure
+):
+    module, calls, _ = rdp_keys
+    module.configure_rdp(account(), "3389")
+    assert (module.RUNTIME / "1000/port").exists()
+    (tmp_path / ("rsakeys.ini" if generator.endswith("keygen") else "key.pem")).write_bytes(b"")
+    run = module.subprocess.run
+
+    def fail(args, **kwargs):
+        if args[0] == generator:
+            if failure == "error":
+                raise subprocess.CalledProcessError(1, args)
+            return subprocess.CompletedProcess(args, 0)
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(module.subprocess, "run", fail)
+    calls.clear()
+    module.configure_rdp(account(), "3389")
+    assert not (module.RUNTIME / "1000/port").exists()
+    assert not any(args[0] == "/usr/sbin/service" for args, _ in calls)
+    assert "VNC desktop remain available" in capsys.readouterr().err
 
 
 def test_rdp_password_is_random_persistent_and_not_in_process_arguments(security):
