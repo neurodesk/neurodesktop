@@ -64,6 +64,13 @@ def init_secrets_script(tmp_path):
     return path
 
 
+def write_rdp_key(path, modulus_size, private_size):
+    fields = {"pub_exp": 4, "pub_mod": modulus_size, "pub_sig": 64, "pri_exp": private_size}
+    path.write_text("[keys]\n" + "".join(
+        name + "=" + ",".join(["0x00"] * size) + "\n" for name, size in fields.items()
+    ))
+
+
 @pytest.fixture
 def rdp_keys(startup_policy, monkeypatch, tmp_path):
     module, calls = startup_policy
@@ -83,10 +90,7 @@ def rdp_keys(startup_policy, monkeypatch, tmp_path):
         if args[0] == "/usr/bin/openssl":
             return REAL_RUN(args, **kwargs)
         assert args[1] == "xrdp"
-        fields = {"pub_exp": 4, "pub_mod": 256, "pub_sig": 64, "pri_exp": 256}
-        Path(args[2]).write_text("[keys]\n" + "".join(
-            name + "=" + ",".join(["0x00"] * size) + "\n" for name, size in fields.items()
-        ))
+        write_rdp_key(Path(args[2]), 256, 256)
         return subprocess.CompletedProcess(args, 0)
 
     monkeypatch.setattr(module.subprocess, "run", run)
@@ -109,6 +113,21 @@ def test_rdp_start_creates_then_reuses_keys(rdp_keys, tmp_path):
     module.configure_rdp(account(), "3389")
     assert [args[0] for args, _ in calls] == ["/usr/sbin/chpasswd", "/usr/sbin/service"]
     assert [p.stat().st_mtime_ns for p in paths] == times
+
+
+@pytest.mark.parametrize("modulus_size, private_size, replace", [
+    (64, 64, False),
+    (64, 63, True),
+    (64, 256, True),
+    (256, 64, True),
+], ids=["complete-512", "truncated-512", "long-private", "short-private"])
+def test_rdp_start_checks_matching_key_sizes(rdp_keys, tmp_path, modulus_size, private_size, replace):
+    module, calls, _ = rdp_keys
+    path = tmp_path / "rsakeys.ini"
+    write_rdp_key(path, modulus_size, private_size)
+    module.ensure_rdp_keys()
+    assert any(args[0] == "/usr/bin/xrdp-keygen" for args, _ in calls) is replace
+    assert module.complete_rdp_key(path)
 
 
 @pytest.mark.parametrize("name", ["rsakeys.ini", "key.pem", "cert.pem"])

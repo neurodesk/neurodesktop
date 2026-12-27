@@ -95,14 +95,17 @@ def complete_rdp_key(path):
     lines = path.read_bytes().splitlines()
     if len(lines) != 5 or lines[0] != b"[keys]":
         return False
-    fields = ((b"pub_exp", 4), (b"pub_mod", 256), (b"pub_sig", 64), (b"pri_exp", 256))
-    for line, (name, size) in zip(lines[1:], fields, strict=True):
+    fields = (b"pub_exp", b"pub_mod", b"pub_sig", b"pri_exp")
+    sizes = []
+    for line, name in zip(lines[1:], fields, strict=True):
         if not line.startswith(name + b"="):
             return False
         values = line[len(name) + 1:].split(b",")
-        if len(values) != size or not all(re.fullmatch(rb"0x[0-9a-fA-F]{2}", v) for v in values):
+        if not all(re.fullmatch(rb"0x[0-9a-fA-F]{2}", v) for v in values):
             return False
-    return True
+        sizes.append(len(values))
+    # xrdp-keygen uses matching modulus and private exponent sizes for 512 and 2048 bits.
+    return sizes in ([4, 64, 64, 64], [4, 256, 64, 256])
 
 
 def ensure_rdp_keys():
