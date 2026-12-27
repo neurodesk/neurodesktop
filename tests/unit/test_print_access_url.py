@@ -14,7 +14,7 @@ import os
 import pytest
 import threading
 
-from testlib import resolve_source, run_cmd
+from testlib import reserved_tcp_ports, resolve_source, run_cmd
 
 PRINT_ACCESS_URL = resolve_source(
     "/opt/neurodesktop/print_access_url.sh", "config/jupyter/print_access_url.sh"
@@ -55,6 +55,7 @@ def _write_server_info(runtime_dir, port, token="", base_url="/", pid=101):
 def _run_watcher(runtime_dir, env=None, timeout=60):
     merged = {
         "JUPYTER_RUNTIME_DIR": str(runtime_dir),
+        "NEURODESKTOP_PRINT_ACCESS_URL": "",
         "NEURODESKTOP_ACCESS_URL_SETTLE": "0",
         "NEURODESKTOP_ACCESS_URL_MAX_WAIT": "20",
     }
@@ -140,12 +141,11 @@ def test_disabled_via_env_prints_nothing(tmp_path):
 
 def test_times_out_quietly_when_server_never_answers(tmp_path):
     runtime_dir = tmp_path / "runtime"
-    # Port 9 (discard) on localhost is closed; curl fails to connect.
-    _write_server_info(runtime_dir, 9)
-
-    code, output = _run_watcher(
-        runtime_dir, env={"NEURODESKTOP_ACCESS_URL_MAX_WAIT": "2"}
-    )
+    with reserved_tcp_ports(1) as (offline,):
+        _write_server_info(runtime_dir, offline.getsockname()[1])
+        code, output = _run_watcher(
+            runtime_dir, env={"NEURODESKTOP_ACCESS_URL_MAX_WAIT": "2"}
+        )
     assert code == 0, output
     assert "no access link printed" in output
     assert "Neurodesktop is ready" not in output

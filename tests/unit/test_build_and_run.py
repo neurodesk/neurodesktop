@@ -27,10 +27,10 @@ with Path(os.environ["DOCKER_TRACE"]).open("a") as stream:
     stream.write(json.dumps(args) + "\n")
 
 if args[0] == "exec" and "curl" in args:
-    sys.stdout.write(os.environ.get("HTTP_STATUS", "403"))
-    sys.exit(int(os.environ.get("CURL_STATUS", "0")))
+    sys.stdout.write(os.environ["HTTP_STATUS"])
+    sys.exit(int(os.environ["CURL_STATUS"]))
 if args[0] == "exec" and "pytest" in args:
-    sys.exit(int(os.environ.get("TEST_STATUS", "0")))
+    sys.exit(int(os.environ["TEST_STATUS"]))
 if args[0] == "logs":
     print("test container startup log")
 sys.exit(0)
@@ -47,6 +47,9 @@ sys.exit(0)
         "PATH": f"{commands}{os.pathsep}{os.environ['PATH']}",
         "DOCKER_TRACE": str(trace),
         "SLEEP_TRACE": str(sleep_trace),
+        "HTTP_STATUS": "403",
+        "CURL_STATUS": "0",
+        "TEST_STATUS": "0",
         **scenario,
     }
     result = subprocess.run(
@@ -55,7 +58,8 @@ sys.exit(0)
         env=env,
         capture_output=True,
         text=True,
-        timeout=10,
+        # Guard against hangs. The trace checks the retry count and sleep intervals.
+        timeout=60,
     )
     records = [json.loads(line) for line in trace.read_text().splitlines()]
     return result, records, sleep_trace

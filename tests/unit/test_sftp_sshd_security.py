@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from testlib import resolve_source
+from testlib import reserved_tcp_ports, resolve_source
 
 
 ENSURE_SFTP_SSHD = resolve_source(
@@ -163,7 +163,8 @@ def test_sftp_sshd_obeys_startup_policy_for_restored_config(
     assert (ssh_dir / "sshd_config").read_text() == saved_config
 
 
-def test_sftp_sshd_retries_when_selected_port_is_claimed_before_bind(tmp_path):
+@pytest.mark.parametrize("default_busy", [False, True])
+def test_sftp_sshd_retries_when_selected_port_is_claimed_before_bind(tmp_path, default_busy):
     """A shared-netns port race must not leave Guacamole without SFTP."""
     home = tmp_path / "home"
     ssh_dir = home / ".ssh"
@@ -215,9 +216,10 @@ def test_sftp_sshd_retries_when_selected_port_is_claimed_before_bind(tmp_path):
     (bin_dir / "sudo").chmod(0o755)
     (bin_dir / "ss").write_text(
         "#!/bin/bash\n"
+        "echo 'State Recv-Q Send-Q Local Address:Port Peer Address:Port'\n"
+        'if [ "$DEFAULT_BUSY" = 1 ]; then echo "LISTEN 0 128 127.0.0.1:2222 0.0.0.0:*"; fi\n'
         'if [ -s "$FAKE_STARTED_PORT" ]; then\n'
         '  port=$(cat "$FAKE_STARTED_PORT")\n'
-        "  printf 'State Recv-Q Send-Q Local Address:Port Peer Address:Port\\n'\n"
         f"  printf 'LISTEN 0 128 127.0.0.1:%s 0.0.0.0:* users:((\"sshd\",pid={os.getpid()},fd=3))\\n' \"$port\"\n"
         "fi\n"
     )
@@ -233,6 +235,7 @@ def test_sftp_sshd_retries_when_selected_port_is_claimed_before_bind(tmp_path):
         "HOME": str(home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "NEURODESKTOP_RUNTIME_DIR": str(runtime),
+        "DEFAULT_BUSY": "1" if default_busy else "0",
         "FAKE_STARTUP_ATTEMPTS": str(startup_attempts),
         "FAKE_STARTED_PORT": str(started_port),
         "FAKE_SSHD_ARGUMENTS": str(arguments),
@@ -246,8 +249,10 @@ def test_sftp_sshd_retries_when_selected_port_is_claimed_before_bind(tmp_path):
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert startup_attempts.read_text() == "2\n"
-    assert (runtime / "sftp_port").read_text() == "2223\n"
-    assert "-p\n2223\n" in arguments.read_text()
+    first_port = 2223 if default_busy else 2222
+    assert f"Bind to port {first_port} " in result.stdout
+    assert (runtime / "sftp_port").read_text() == f"{first_port + 1}\n"
+    assert f"-p\n{first_port + 1}\n" in arguments.read_text()
 
 
 @pytest.mark.parametrize("sudo_available", [False, True], ids=["unprivileged", "sudo"])
@@ -327,7 +332,8 @@ def test_sftp_publication_waits_for_daemon_listener(tmp_path, startup, sudo_avai
         executable.chmod(0o755)
     script = ENSURE_SFTP_SSHD.read_text().replace("/usr/sbin/sshd", str(bin_dir / "sshd"))
     result = subprocess.run(
-        ["bash"], input=script, capture_output=True, text=True, timeout=10,
+        # Negative cases run all 50 ownership probes even with sleep stubbed.
+        ["bash"], input=script, capture_output=True, text=True, timeout=60,
         env={
             **os.environ,
             "HOME": str(home),
@@ -374,37 +380,41 @@ def test_real_daemon_collision(tmp_path, explicit):
     bin_dir.mkdir()
     (bin_dir / "sudo").write_text("#!/bin/sh\nexit 1\n")
     (bin_dir / "sudo").chmod(0o755)
-    ready = tmp_path / "ready"
-    competitor = tmp_path / "competitor"
-    marker = tmp_path / "injected"
     real_ss = shutil.which("ss")
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1] if explicit else 2222
-    wrapper = bin_dir / "ss"
-    wrapper.write_text(f'''#!/bin/bash
-out=$({real_ss} "$@")
-printf '%s\\n' "$out"
-if [ "$1" = -lnt ] && [ ! -e {marker} ]; then
-  n=$(cat {tmp_path}/count 2>/dev/null || echo 0)
-  n=$((n+1)); echo "$n" > {tmp_path}/count
-  if [ "$n" = {1 if explicit else 2} ]; then
-    touch {marker}
-    python3 -c 'import socket,time,os; s=socket.socket(); s.bind(("127.0.0.1",{port})); s.listen(); open("{competitor}","w").write(str(os.getpid())); open("{ready}","w").close(); time.sleep(30)' >/dev/null 2>&1 &
-    for i in {{1..100}}; do [ -e {ready} ] && break; sleep .01; done
-  fi
-fi
-''')
-    wrapper.chmod(0o755)
     env = {**os.environ, "HOME": str(home), "PATH": f"{bin_dir}:{os.environ['PATH']}",
            "NEURODESKTOP_RUNTIME_DIR": str(runtime), "NEURODESKTOP_DISABLE_SSH": "false"}
     env.pop("SFTP_SSH_PORT", None)
-    if explicit:
-        env["SFTP_SSH_PORT"] = str(port)
+    env.pop("NEURODESKTOP_SFTP_PORT", None)
     try:
-        result = subprocess.run(["bash", str(ENSURE_SFTP_SSHD)], env=env,
-                                capture_output=True, text=True, timeout=15)
-        assert ready.exists(), result.stdout + result.stderr
+        with reserved_tcp_ports(1) as (competitor,):
+            port = competitor.getsockname()[1]
+            script = ENSURE_SFTP_SSHD.read_text()
+            if explicit:
+                env["SFTP_SSH_PORT"] = str(port)
+            else:
+                # The stubbed retry test covers the literal default of 2222.
+                # Start the real automatic search at the reserved port.
+                script = script.replace(
+                    "find_free_tcp_port_for_sftp 2222", f"find_free_tcp_port_for_sftp {port}"
+                )
+            # Other addresses can use the same port number. Hide it only
+            # from availability probes, then listen before sshd binds.
+            wrapper = bin_dir / "ss"
+            wrapper.write_text(f'''#!/bin/bash
+if [ "$1" != -lnt ]; then exec {real_ss} "$@"; fi
+{real_ss} "$@" 'sport != :{port}'
+if [ "$NEURODESKTOP_SFTP_PORT" = "{port}" ]; then
+    python3 -c 'import socket; socket.socket(fileno={competitor.fileno()}).listen()'
+fi
+''')
+            wrapper.chmod(0o755)
+            result = subprocess.run(
+                ["bash"], input=script, env=env, pass_fds=(competitor.fileno(),),
+                capture_output=True, text=True, timeout=15,
+            )
+            assert competitor.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), (
+                result.stdout + result.stderr
+            )
         assert "Address already in use" in result.stdout
         if explicit:
             assert result.returncode != 0
@@ -435,7 +445,7 @@ fi
             assert log.stat().st_ino == inode
             assert log.stat().st_size > 0
     finally:
-        for pid_file in [competitor, *ssh.glob("sshd_*.pid")]:
+        for pid_file in ssh.glob("sshd_*.pid"):
             if pid_file.exists():
                 try:
                     os.kill(int(pid_file.read_text()), 15)

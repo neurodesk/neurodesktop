@@ -244,6 +244,7 @@ fi
     )
 
     env = os.environ.copy()
+    env.pop("CONNECT_SHERLOCK_SKIP_UPDATE_REEXEC", None)
     env["CONNECT_SHERLOCK_TEST_CANDIDATE"] = str(candidate)
     command = f"""
 source {shlex.quote(str(SCRIPT))}
@@ -276,6 +277,7 @@ function connectSherlock() {
     )
 
     env = os.environ.copy()
+    env.pop("CONNECT_SHERLOCK_SKIP_UPDATE_REEXEC", None)
     env["CONNECT_SHERLOCK_TEST_CANDIDATE"] = str(candidate)
     command = f"""
 source {shlex.quote(str(SCRIPT))}

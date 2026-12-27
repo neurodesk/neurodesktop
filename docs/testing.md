@@ -367,6 +367,10 @@ The widget patch CLI uses frozen excerpts from the pinned upstream wheel under
 `tests/fixtures/widget-manager/`; changing its search constants cannot silently
 change those fixtures too.
 
+In checkout tests, reserve loopback ports or stub availability probes and clear
+inherited settings that override the defaults under test. Allow for busy hosts
+when setting hang guards and check required timing separately.
+
 CVMFS ranking fixtures download real payloads from local HTTP servers. A curl
 wrapper controls only reported transfer times for speed-dependent cases, keeping
 HTTP status, remote addresses, transfer failures, and body validation real. These
