@@ -496,6 +496,7 @@ def make_opencode_litellm_wrapper(tmp_path):
     fake_curl.write_text(
         """#!/bin/sh
 case "$*" in
+    *127.0.0.1:9/api/show*) exit 7 ;;
     */api/show*) exec /usr/bin/curl "$@" ;;
 esac
 outfile=""
@@ -654,6 +655,9 @@ esac
     }
     env.pop("NEURODESK_API_KEY", None)
     env.pop("OPENCODE_MODEL_PROFILE", None)
+    env.pop("OPENCODE_STARTUP_VERBOSE", None)
+    env.pop("XDG_STATE_HOME", None)
+    env.pop("NBI_SETUP_SCRIPT", None)
     env.pop("BR_MCP_TOKEN", None)
 
     return test_wrapper, home_dir, env
@@ -1407,6 +1411,14 @@ def test_opencode_wrapper_skips_nbi_sync_when_script_missing(tmp_path):
     assert returncode == 0, output
     assert "Notebook Intelligence" not in output
 
+
+def _codex_wrapper_env(home):
+    env = {**os.environ, "HOME": str(home)}
+    env.pop("CODEX_HOME", None)
+    env.pop("BR_MCP_TOKEN", None)
+    return env
+
+
 def test_codex_yolo_no_full_auto(tmp_path):
     """Verify Codex wrapper does not combine --yolo with --full-auto."""
     wrapper_path = codex_wrapper_path()
@@ -1433,8 +1445,7 @@ def test_codex_yolo_no_full_auto(tmp_path):
     home_dir = tmp_path / "home"
     home_dir.mkdir()
 
-    env = {**os.environ, "HOME": str(home_dir)}
-    env.pop("BR_MCP_TOKEN", None)
+    env = _codex_wrapper_env(home_dir)
 
     result = subprocess.run(
         [str(test_wrapper), "--yolo"],
@@ -1477,8 +1488,7 @@ def test_codex_default_no_approval_prompts_without_managed_sandbox(tmp_path):
     home_dir = tmp_path / "home"
     home_dir.mkdir()
 
-    env = {**os.environ, "HOME": str(home_dir)}
-    env.pop("BR_MCP_TOKEN", None)
+    env = _codex_wrapper_env(home_dir)
 
     result = subprocess.run(
         [str(test_wrapper), "--version"],
@@ -1525,8 +1535,7 @@ def test_codex_respects_explicit_approval_and_sandbox_flags(tmp_path):
     home_dir = tmp_path / "home"
     home_dir.mkdir()
 
-    env = {**os.environ, "HOME": str(home_dir)}
-    env.pop("BR_MCP_TOKEN", None)
+    env = _codex_wrapper_env(home_dir)
 
     result = subprocess.run(
         [str(test_wrapper), "--ask-for-approval", "on-request", "--sandbox=read-only"],
@@ -1707,10 +1716,14 @@ def test_codex_update_installs_into_home_prefix(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
 
+    env = _codex_wrapper_env(home)
+    for key in ("NPM_CONFIG_PREFIX", "npm_config_cache", "NPM_CONFIG_CACHE"):
+        env.pop(key, None)
+
     result = subprocess.run(
         [str(test_wrapper), "update"],
         cwd=tmp_path,
-        env={**os.environ, "HOME": str(home)},
+        env=env,
         capture_output=True,
         text=True,
         timeout=10,
@@ -2257,8 +2270,7 @@ def _make_codex_wrapper(tmp_path, bashrc_contents="", preexisting_toml=None):
             preexisting_toml, encoding="utf-8"
         )
 
-    env = {**os.environ, "HOME": str(home_dir)}
-    env.pop("BR_MCP_TOKEN", None)
+    env = _codex_wrapper_env(home_dir)
 
     return test_wrapper, home_dir, env
 

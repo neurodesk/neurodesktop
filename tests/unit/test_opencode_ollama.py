@@ -11,7 +11,7 @@ import shutil
 
 import pytest
 
-from testlib import load_source_module, repo_path
+from testlib import load_source_module, repo_path, reserved_tcp_ports
 
 ouc = load_source_module(
     "opencode_ollama_config",
@@ -199,7 +199,9 @@ print(json.dumps({{"argv":sys.argv[1:],"inline":os.environ.get("OPENCODE_CONFIG_
 
 
 def run_quiet(launcher, home, args=("serve",), **variables):
-    env = {**os.environ, "HOME": str(home), **variables}
+    env = {**os.environ, "HOME": str(home)}
+    env.pop("OPENCODE_CONFIG_CONTENT", None)
+    env.update(variables)
     result = subprocess.run(
         [str(launcher), *args],
         env=env,
@@ -284,9 +286,9 @@ def test_offline_preserves_saved_configs_and_inline_settings(quiet_launcher):
     config = home / "opencode.json"
     config.write_text('{"model":"ollama/saved"}')
     inline = '{"instructions":["rules.md"],"model":"ollama/chosen"}'
-    result = run_quiet(
-        launcher, home, OLLAMA_HOST="http://127.0.0.1:1", OPENCODE_CONFIG_CONTENT=inline
-    )
+    with reserved_tcp_ports(1) as (offline,):
+        host = f"http://127.0.0.1:{offline.getsockname()[1]}"
+        result = run_quiet(launcher, home, OLLAMA_HOST=host, OPENCODE_CONFIG_CONTENT=inline)
     assert result["inline"] == inline
     assert result["resolved"] is None, "no observation leaves the plugin inactive"
     assert config.read_text() == '{"model":"ollama/saved"}'
