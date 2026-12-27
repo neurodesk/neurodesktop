@@ -950,23 +950,62 @@ echo() {
     assert (cgroup / "system.slice/cgroup.subtree_control").read_text() == "cpuset cpu io memory\n"
 
 
+@pytest.mark.parametrize("value", ["auto", "0", "false"])
+def test_cgroup_opt_out(container, cgroup, value):
+    assert "proctrack/linuxproc" in configure_cgroup(container, NEURODESKTOP_SLURM_USE_CGROUP=value)
+    assert not any(path.is_dir() for path in cgroup.iterdir())
+    assert (cgroup / "cgroup.subtree_control").read_text() == "\n"
+
+
+@pytest.mark.parametrize("docker, value", [(False, "1"), (True, "true"), (True, "yes")])
+def test_prepared_cgroups_still_select_cgroup_mode(container, cgroup, docker, value):
+    if not docker:
+        (container.root / ".dockerenv").unlink()
+    (cgroup / "system.slice").mkdir()
+    for group in (cgroup, cgroup / "system.slice"):
+        (group / "cgroup.subtree_control").write_text("cpuset cpu io memory\n")
+    assert "proctrack/cgroup" in configure_cgroup(container, NEURODESKTOP_SLURM_USE_CGROUP=value)
+    assert (cgroup / "system.slice/node_slurmstepd.scope").is_dir()
+    assert not (cgroup / "neurodesktop").exists()
+    for group in (cgroup, cgroup / "system.slice"):
+        assert (group / "cgroup.subtree_control").read_text() == "cpuset cpu io memory\n"
+
+
+@pytest.mark.parametrize("blocked", [".nd-write-test-", "node_slurmstepd.scope"])
+def test_failed_scope_checks_prevent_preparation(container, cgroup, blocked):
+    output = configure_cgroup(container, BLOCKED=blocked, before="""
+mkdir() {
+    [[ "$*" != *"$BLOCKED"* ]] && command mkdir "$@"
+}
+""")
+    assert "proctrack/linuxproc" in output
+    assert not (cgroup / "neurodesktop").exists()
+    assert (cgroup / "cgroup.subtree_control").read_text() == "\n"
+
+
+def test_writable_v1_mount_keeps_cgroup_mode(container, cgroup):
+    (cgroup / "cgroup.controllers").unlink()
+    assert "proctrack/cgroup" in configure_cgroup(container)
+    assert not any(path.is_dir() for path in cgroup.iterdir())
+
+
 @pytest.mark.parametrize("env", [
-    {"NEURODESKTOP_SLURM_USE_CGROUP": "auto"}, {"NEURODESKTOP_SLURM_USE_CGROUP": "0"},
     {"NEURODESKTOP_SLURM_CGROUP_PLUGIN": "disabled"}, {"NEURODESKTOP_SLURM_CGROUP_PLUGIN": "cgroup/v1"},
     {"SLURM_JOB_ID": "10"}, {"SLURM_JOBID": "10"}, {"APPTAINER_CONTAINER": "image.sif"},
     {"SINGULARITY_NAME": "image.sif"},
 ])
-def test_cgroup_opt_out_or_external_runtime(container, cgroup, env):
-    assert "proctrack/linuxproc" in configure_cgroup(container, **env)
-    assert not any(path.is_dir() for path in cgroup.iterdir())
+def test_skip_preparation_without_bypassing_slurmd(container, cgroup, env):
+    assert "proctrack/cgroup" in configure_cgroup(container, **env)
+    assert not (cgroup / "neurodesktop").exists()
+    assert not (cgroup / "system.slice/cgroup.subtree_control").exists()
     assert (cgroup / "cgroup.subtree_control").read_text() == "\n"
 
 
 @pytest.mark.parametrize("case", [
     "global-root", "host-namespace", "outside", "bind", "overmount", "read-only",
-    "fake", "custom", "v1", "missing-cpu", "missing-memory", "no-container",
+    "fake", "custom", "missing-cpu", "missing-memory", "no-container",
 ])
-def test_unusable_cgroup_tree_is_untouched(container, cgroup, case):
+def test_unverified_tree_gets_scope_checks_but_no_controller_changes(container, cgroup, case):
     mount = container.root / "mountinfo"
     env = {}
     if case == "global-root":
@@ -987,14 +1026,15 @@ def test_unusable_cgroup_tree_is_untouched(container, cgroup, case):
         alias = container.root / "custom"
         alias.symlink_to(cgroup)
         env["NEURODESKTOP_SLURM_CGROUP_MOUNTPOINT"] = str(alias)
-    elif case == "v1":
-        (cgroup / "cgroup.controllers").unlink()
     elif case == "no-container":
         (container.root / ".dockerenv").unlink()
     else:
         (cgroup / "cgroup.controllers").write_text("cpuset memory\n" if case == "missing-cpu" else "cpuset cpu\n")
-    assert "proctrack/linuxproc" in configure_cgroup(container, **env)
-    assert not any(path.is_dir() for path in cgroup.iterdir())
+    # The fake mount is writable even when its mountinfo entry says read-only.
+    assert "proctrack/cgroup" in configure_cgroup(container, **env)
+    assert (cgroup / "system.slice/node_slurmstepd.scope").is_dir()
+    assert not (cgroup / "neurodesktop").exists()
+    assert not (cgroup / "system.slice/cgroup.subtree_control").exists()
     assert (cgroup / "cgroup.subtree_control").read_text() == "\n"
 
 
@@ -1004,17 +1044,37 @@ def test_controller_failure_is_bounded_and_keeps_processes_in_leaf(container, cg
 echo() {
     if [[ "$1" == '+cpuset +cpu +memory' ]]; then
         builtin echo attempt >> attempts
-        [[ "$FAIL_AT" == slice && ! -d cgroup/system.slice ]] || return 1
+        [[ "$FAIL_AT" == slice && $(wc -l < attempts) == 1 ]] || return 1
     fi
     builtin echo "$@"
 }
 """)
-    assert "proctrack/linuxproc 2 2816" in output
+    assert "proctrack/cgroup 2 2816" in output
     assert "cannot enable cgroup v2 controllers" in output
     assert len(container.lines("attempts")) == (3 if fail_at == "root" else 2)
     assert (cgroup / "neurodesktop/cgroup.procs").read_text() == "42\n"
     if fail_at == "slice":
         assert (cgroup / "cgroup.subtree_control").read_text() == "+cpuset +cpu +memory\n"
+
+
+@pytest.mark.parametrize("init", ["/", "/neurodesktop"])
+@pytest.mark.parametrize("setup", ["/", "/neurodesktop"])
+def test_retry_after_failed_root_controller_write(container, cgroup, init, setup):
+    output = configure_cgroup(container, before="""
+echo() {
+    [[ "$1" != '+cpuset +cpu +memory' ]] || return 1
+    builtin echo "$@"
+}
+""")
+    assert "cannot enable cgroup v2 controllers" in output
+    assert (cgroup / "neurodesktop/cgroup.procs").read_text() == "42\n"
+    (container.root / "init-group").write_text(f"0::{init}\n")
+    (container.root / "self-group").write_text(f"0::{setup}\n")
+    (cgroup / "cgroup.procs").write_text("57\n")
+    assert "proctrack/cgroup 2 2816" in configure_cgroup(container)
+    assert (cgroup / "neurodesktop/cgroup.procs").read_text() == "57\n"
+    for group in (cgroup, cgroup / "system.slice"):
+        assert (group / "cgroup.subtree_control").read_text() == "+cpuset +cpu +memory\n"
 
 
 def test_current_cgroup_failure_rewrites_slurm_conf_and_retries_slurmd(container):

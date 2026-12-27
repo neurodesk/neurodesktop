@@ -173,8 +173,14 @@ for container compatibility. This sets:
 - `JobAcctGatherType=jobacct_gather/none`
 - compatibility `cgroup.conf` (`CgroupPlugin=cgroup/v1`, `CgroupMountpoint=/tmp/cgroup`)
 
-To enforce job limits, use rootful Docker 28 or later on a cgroup v2 host.
-Include the following options in `docker run`.
+Set `NEURODESKTOP_SLURM_USE_CGROUP=1` or `true` to request job limits.
+Prepared cgroups also work outside Docker. Local setup checks that
+the mount is writable and, on v2, that it can create the worker scope.
+If those checks pass, Slurm tries cgroup mode even when
+automatic preparation is skipped or fails.
+
+For automatic preparation on a cgroup v2 host, use rootful Docker 28 or
+later with these `docker run` options.
 
 ```bash
 --user root --cgroupns=private --security-opt writable-cgroups=true \
@@ -184,8 +190,7 @@ Include the following options in `docker run`.
 Keep the default cgroup mount. Do not bind the host's cgroup tree.
 Setup checks that `/sys/fs/cgroup` is a writable namespace root below the
 host root. It skips preparation in Apptainer and host Slurm jobs, on v1,
-and with the disabled plugin. If the tree is unsafe or lacks a required
-controller, Slurm starts without job limits.
+and with the disabled plugin.
 
 The kernel requires an empty parent to delegate memory. Setup moves only
 processes at the container root into `neurodesktop`, including PID 1.
@@ -193,7 +198,8 @@ Docker can then run new commands in that group. Setup enables `cpuset`,
 `cpu` and `memory` at the root and in `system.slice`. It leaves existing
 job groups and the container's CPU and memory limits alone. If preparation
 fails, setup leaves completed moves and controller changes in place.
-Undoing them could disrupt new processes or running jobs.
+Undoing them could disrupt new processes or running jobs. Running setup
+again reuses the child group and retries any missing controllers.
 
 Slurm uses `IgnoreSystemd=yes`. Setup creates the worker scope under
 `system.slice` before starting `slurmd`.
