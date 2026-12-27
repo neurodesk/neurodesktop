@@ -4,7 +4,7 @@ description: CVMFS server selection and mount configuration, and the
   neurocommand CLI/module system for neuroimaging tools
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-26"
+last-reviewed: "2026-12-27"
 ---
 
 # CVMFS and Neurocommand
@@ -327,9 +327,9 @@ installed from
 [`config/jupyter/neurodesk_kernel.py`](../../config/jupyter/neurodesk_kernel.py):
 
 ```bash
-neurodesk kernel add fsl/6.0.7.16    # or a bare tool name for its default version
+neurodesk kernel add fsl/6.0.7.24    # or a bare tool name for its default version
 neurodesk kernel list
-neurodesk kernel remove fsl/6.0.7.16
+neurodesk kernel remove fsl/6.0.7.24
 ```
 
 `add` loads the module in a subshell to resolve its full name, so a bare tool
@@ -343,8 +343,8 @@ A candidate counts only if it is a container wrapper for the requested module.
 That means a script of at most 64 KiB, starting with `#!`, whose non-comment
 lines run `neurodesk_container`, `apptainer` or `singularity` `exec` on an image
 named after the module. The image name must be exactly the module name with `/`
-replaced by `_`, then `_` and an eight-digit build date: `fsl/6.0.7.16` runs
-`fsl_6.0.7.16_20250131.simg`, and `fsl_arm64/6.0.7.23` runs
+replaced by `_`, then `_` and an eight-digit build date: `fsl/6.0.7.24` runs
+`fsl_6.0.7.24_20261202.simg`, and `fsl_arm64/6.0.7.23` runs
 `fsl_arm64_6.0.7.23_20261013.simg`. A prefix match is not enough:
 `amico/2.1.0` must not accept `amico_2.1.0_arm64_20250512.simg`, which belongs
 to the separate module `amico_2.1.0/arm64`. All published CVMFS modulefiles
@@ -391,9 +391,14 @@ rename, under a lock in the kernels directory that serializes concurrent
 invocations. The unit tests use a fake Lmod. `tests/container/test_container_kernels.py`
 covers, in the installed image:
 
-- a real FSL kernel, including interrupt and graceful shutdown;
-- a Tcl-only modulefile;
-- the ipykernel refusal, with evidence that the container's Python ran.
+- an FSL 6.0.7.24 kernel, including interrupt and graceful shutdown
+- the Tcl-only FSL 6.0.6.4 module with its explicit `--python fslpython` wrapper
+- refusal to register DataLad 1.8.0, with evidence that its Python ran and
+  could not import ipykernel
+
+When updating these pins, check the [published module inventory](https://github.com/NeuroDesk/neurocommand/blob/main/cvmfs/log.txt)
+and run all three cases in the image. A container directory can remain on
+CVMFS after its modulefile leaves the catalog.
 
 ## Build-time CVMFS setup
 

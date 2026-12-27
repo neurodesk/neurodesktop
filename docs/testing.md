@@ -400,7 +400,9 @@ archives from `fsl.fmrib.ox.ac.uk`. It saves and retrieves the executed notebook
 through Contents and validates code-cell outputs; invoking
 `scripts/check_fsl_notebook.py` without `--notebook` still runs the FSL course
 archive check with finite, compatible brain and binary-mask verification against
-the input. A printed success message cannot hide a failed subprocess. Retrieved counts
+the input. Both notebooks check that Lmod loaded `fsl/6.0.7.24` in the first
+cell. A missing module therefore fails before the notebook tries to run `bet`.
+A printed success message cannot hide a failed subprocess. Retrieved counts
 and outputs must match the results captured during execution. When a cell fails
 or times out, the client prints a sanitized, single-line error summary capped
 at 300 characters (with `USER_TOKEN` redacted) and writes the partially

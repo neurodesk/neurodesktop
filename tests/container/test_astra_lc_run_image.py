@@ -83,7 +83,7 @@ def project(tmp_path, recipe, *, modules=False, fmt="txt"):
         path = root / "pyproject.toml"
         path.write_text(
             path.read_text()
-            + '\n[tool.neurodesk.lightcone]\nexecution = "modules"\nmodules = ["fsl/6.0.7.22"]\n'
+            + '\n[tool.neurodesk.lightcone]\nexecution = "modules"\nmodules = ["fsl/6.0.7.24"]\n'
         )
     (root / "astra.yaml").write_text(
         'spec_version: "0.1.0"\nlabel: "Image execution"\noutputs:\n'
