@@ -151,7 +151,7 @@ sidecars and does not establish Lightcone execution evidence.
 - `NEURODESKTOP_SLURM_USE_CGROUP=0` to force non-cgroup mode
 - `NEURODESKTOP_SLURM_USE_CGROUP=1` to opt in to cgroup mode when compatible cgroups are available
 - `NEURODESKTOP_SLURM_CGROUP_PLUGIN=autodetect` to override the cgroup plugin (`cgroup/v1`, `cgroup/v2`, etc.)
-- `NEURODESKTOP_SLURM_CGROUP_MOUNTPOINT=/sys/fs/cgroup` to override the cgroup mountpoint path
+- `NEURODESKTOP_SLURM_CGROUP_MOUNTPOINT=/sys/fs/cgroup` selects the mountpoint. Setup only prepares the default path.
 - `NEURODESKTOP_SLURM_LEGACY_CGROUP_PLUGIN=cgroup/v1` to override legacy compatibility fallback plugin
 - `NEURODESKTOP_SLURM_LEGACY_CGROUP_MOUNTPOINT=/tmp/cgroup` to override legacy compatibility fallback mountpoint
 - `NEURODESKTOP_SLURM_ENABLE_TASK_AFFINITY=1` to opt in to `task/affinity` (default is disabled for container compatibility)
@@ -173,10 +173,30 @@ for container compatibility. This sets:
 - `JobAcctGatherType=jobacct_gather/none`
 - compatibility `cgroup.conf` (`CgroupPlugin=cgroup/v1`, `CgroupMountpoint=/tmp/cgroup`)
 
-When cgroup mode is enabled (`NEURODESKTOP_SLURM_USE_CGROUP=1`) and compatible cgroups are available,
-the script writes `cgroup.conf` with `CgroupPlugin=autodetect`, mountpoint `/sys/fs/cgroup`,
-and `IgnoreSystemd=yes`, then prepares `/sys/fs/cgroup/system.slice/<hostname>_slurmstepd.scope`
-before starting `slurmd`.
+To enforce job limits, use rootful Docker 28 or later on a cgroup v2 host.
+Include the following options in `docker run`.
+
+```bash
+--user root --cgroupns=private --security-opt writable-cgroups=true \
+  -e NEURODESKTOP_SLURM_USE_CGROUP=1
+```
+
+Keep the default cgroup mount. Do not bind the host's cgroup tree.
+Setup checks that `/sys/fs/cgroup` is a writable namespace root below the
+host root. It skips preparation in Apptainer and host Slurm jobs, on v1,
+and with the disabled plugin. If the tree is unsafe or lacks a required
+controller, Slurm starts without job limits.
+
+The kernel requires an empty parent to delegate memory. Setup moves only
+processes at the container root into `neurodesktop`, including PID 1.
+Docker can then run new commands in that group. Setup enables `cpuset`,
+`cpu` and `memory` at the root and in `system.slice`. It leaves existing
+job groups and the container's CPU and memory limits alone. If preparation
+fails, setup leaves completed moves and controller changes in place.
+Undoing them could disrupt new processes or running jobs.
+
+Slurm uses `IgnoreSystemd=yes`. Setup creates the worker scope under
+`system.slice` before starting `slurmd`.
 Because `slurmd` daemonizes and returns 0 before finishing initialization, startup waits about
 10 seconds until `slurmd` answers `scontrol show slurmd` or exits (ignoring unreaped zombies).
 If `slurmd` returns a failure or exits during that window and the log bytes from that attempt show

@@ -4,7 +4,7 @@ description: Reference for runtime environment variables and Dockerfile build
   arguments supported by Neurodesktop
 parent: index.md
 status: current
-last-reviewed: "2026-12-13"
+last-reviewed: "2026-12-27"
 ---
 
 # Environment Variables
@@ -198,6 +198,12 @@ for RDP initialization and VS Code isolation.
   readable config or existing socket takes precedence; otherwise
   `host_slurm_environment.sh` exports the bound host paths it finds. Local
   mode sets `SLURM_CONF=/etc/slurm/slurm.conf`
+- `NEURODESKTOP_SLURM_USE_CGROUP`: set `1` to enforce local job limits. Use
+  rootful Docker 28 or later on cgroup v2 with `--user root --cgroupns=private
+  --security-opt writable-cgroups=true`. Keep the default mount and plugin.
+  The default (`auto`), `0`, and `NEURODESKTOP_SLURM_CGROUP_PLUGIN=disabled`
+  leave controllers alone. If setup cannot prepare the private tree, Slurm
+  runs without job limits. See [Cgroup mode](../config/slurm/README.md#cgroup-mode).
 - Further Slurm tuning variables (`NEURODESKTOP_SLURM_ENABLE`,
   `NEURODESKTOP_SLURM_PARTITION`, `NEURODESKTOP_SLURM_MEMORY_RESERVE_MB`,
   the cgroup plugin/mountpoint overrides, and

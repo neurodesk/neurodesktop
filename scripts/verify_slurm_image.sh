@@ -173,3 +173,25 @@ docker exec "$slurm_container" bash -c '
         exit 1
     fi'
 record_job
+
+# Docker rejects writable-cgroups on Fusion's rootless daemon.
+if [[ ${RUNNER_ARCH:-} == ARM64 && ${DOCKER_HOST:-} == unix:///run/arc-docker/docker.sock ]]; then
+    echo '::warning::Skipping Slurm limit enforcement on the rootless Fusion runner.'
+    exit 0
+fi
+
+# Ask for a private writable tree with no manual preparation. A separate exec
+# after setup must reach the job and see the kernel's limit on its step.
+(
+    name="ndcg-slurm-$$"
+    trap 'docker stop "$name" && docker rm "$name"' EXIT
+    docker run -d --init --user root --name "$name" --cgroupns=private \
+        --security-opt writable-cgroups=true -e NEURODESKTOP_SLURM_USE_CGROUP=1 \
+        --entrypoint sleep "$image_ref" infinity
+    docker exec "$name" /opt/neurodesktop/setup_and_start_slurm.sh
+    docker exec --user jovyan "$name" timeout 120 srun -n1 --mem=100 bash -ec '
+        group=$(cut -d: -f3 /proc/self/cgroup)
+        limit=$(cat "/sys/fs/cgroup$group/../memory.max")
+        echo "Slurm step memory limit: $limit bytes"
+        test "$limit" = 104857600'
+)

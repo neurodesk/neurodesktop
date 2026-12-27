@@ -874,6 +874,149 @@ def test_controller_still_refuses_to_start_on_a_foreign_registration(container):
     assert saved_state(container, "job_state") == {"job_state": "saved job_state"}
 
 
+@pytest.fixture
+def cgroup(container):
+    root = container.root / "cgroup"
+    root.mkdir()
+    (root / "cgroup.controllers").write_text("cpuset cpu io memory pids\n")
+    (root / "cgroup.subtree_control").write_text("\n")
+    (root / "cgroup.type").write_text("domain\n")
+    (root / "cgroup.procs").write_text("1\n12\n0\n42\n")
+    (root / "cpu.max").write_text("200000 100000\n")
+    (root / "memory.max").write_text("3221225472\n")
+    (container.root / ".dockerenv").touch()
+    (container.root / "mountinfo").write_text(f"32 31 0:30 / {root} rw,nosuid - cgroup2 cgroup rw\n")
+    for name in ("init-group", "self-group"):
+        (container.root / name).write_text("0::/\n")
+    return root
+
+
+def configure_cgroup(container, *, before="", **env):
+    script = (
+        container.section("is_false() {", 'if is_false "${NEURODESKTOP_SLURM_ENABLE')
+        + container.section("extract_first_uint() {", "detect_node_addr() {")
+        + 'nproc() { echo 8; }\nNODE_HOSTNAME=node\nNODE_HOSTNAME_FULL=node\n'
+        + before + "\n"
+        + container.section('NODE_CPUS="$(detect_cpu_limit)"', "SLURMD_FALLBACK_ATTEMPTED=0")
+        + 'echo "$PROCTRACK_TYPE $NODE_CPUS $NODE_MEMORY_MB"\n'
+    )
+    for path, local in {
+        "/sys/fs/cgroup": str(container.root / "cgroup"), "/proc/self/mountinfo": "mountinfo",
+        "/proc/1/cgroup": "init-group", "/proc/self/cgroup": "self-group", "/.dockerenv": ".dockerenv",
+        "/.singularity.d": ".singularity.d", "/.apptainer.d": ".apptainer.d",
+    }.items():
+        script = script.replace(path, local)
+    env.setdefault("NEURODESKTOP_SLURM_USE_CGROUP", "1")
+    status, output = container.finish(script, **env)
+    assert status == 0, output
+    return output
+
+
+def test_prepare_private_cgroup_and_repeat_setup(container, cgroup):
+    # PID 12 disappears, PID 43 arrives before the first controller write.
+    output = configure_cgroup(container, before=r"""
+printf() {
+    if [[ "$1" == '%s\n' ]]; then
+        echo "$2" >> moves
+        [[ "$2" != 12 ]] || return 1
+    fi
+    builtin printf "$@"
+}
+echo() {
+    if [[ "$1" == '+cpuset +cpu +memory' && ! -e forked ]]; then
+        touch forked
+        builtin echo 43 > cgroup/cgroup.procs
+        return 1
+    fi
+    builtin echo "$@"
+}
+""")
+    assert "proctrack/cgroup 2 2816" in output
+    assert container.lines("moves") == ["1", "12", "42", "43"]
+    assert (cgroup / "neurodesktop/cgroup.procs").read_text() == "43\n"
+    for group in (cgroup, cgroup / "system.slice"):
+        control = group / "cgroup.subtree_control"
+        assert control.read_text() == "+cpuset +cpu +memory\n"
+        control.write_text("cpuset cpu io memory\n")  # Kernel readback has no '+'.
+    (cgroup / "cgroup.procs").write_text("")
+    (container.root / "init-group").write_text("0::/neurodesktop\n")
+    (container.root / "self-group").write_text("0::/neurodesktop\n")
+    job = cgroup / "system.slice/job/cgroup.procs"
+    job.parent.mkdir()
+    job.write_text("123\n")
+    assert "proctrack/cgroup 2 2816" in configure_cgroup(container)
+    assert job.read_text() == "123\n"
+    assert (cgroup / "cgroup.subtree_control").read_text() == "cpuset cpu io memory\n"
+    assert (cgroup / "system.slice/cgroup.subtree_control").read_text() == "cpuset cpu io memory\n"
+
+
+@pytest.mark.parametrize("env", [
+    {"NEURODESKTOP_SLURM_USE_CGROUP": "auto"}, {"NEURODESKTOP_SLURM_USE_CGROUP": "0"},
+    {"NEURODESKTOP_SLURM_CGROUP_PLUGIN": "disabled"}, {"NEURODESKTOP_SLURM_CGROUP_PLUGIN": "cgroup/v1"},
+    {"SLURM_JOB_ID": "10"}, {"SLURM_JOBID": "10"}, {"APPTAINER_CONTAINER": "image.sif"},
+    {"SINGULARITY_NAME": "image.sif"},
+])
+def test_cgroup_opt_out_or_external_runtime(container, cgroup, env):
+    assert "proctrack/linuxproc" in configure_cgroup(container, **env)
+    assert not any(path.is_dir() for path in cgroup.iterdir())
+    assert (cgroup / "cgroup.subtree_control").read_text() == "\n"
+
+
+@pytest.mark.parametrize("case", [
+    "global-root", "host-namespace", "outside", "bind", "overmount", "read-only",
+    "fake", "custom", "v1", "missing-cpu", "missing-memory", "no-container",
+])
+def test_unusable_cgroup_tree_is_untouched(container, cgroup, case):
+    mount = container.root / "mountinfo"
+    env = {}
+    if case == "global-root":
+        (cgroup / "cgroup.type").unlink()
+    elif case == "host-namespace":
+        (container.root / "init-group").write_text("0::/system.slice/docker-abc.scope\n")
+    elif case == "outside":
+        (container.root / "self-group").write_text("0::/../other\n")
+    elif case == "bind":
+        mount.write_text(mount.read_text().replace(" / ", " /system.slice/other "))
+    elif case == "overmount":
+        mount.write_text(mount.read_text() + f"33 32 0:30 /.. {cgroup}/system.slice rw - cgroup2 cgroup rw\n")
+    elif case == "read-only":
+        mount.write_text(mount.read_text().replace("rw,", "ro,"))
+    elif case == "fake":
+        mount.write_text(mount.read_text().replace("cgroup2", "tmpfs"))
+    elif case == "custom":
+        alias = container.root / "custom"
+        alias.symlink_to(cgroup)
+        env["NEURODESKTOP_SLURM_CGROUP_MOUNTPOINT"] = str(alias)
+    elif case == "v1":
+        (cgroup / "cgroup.controllers").unlink()
+    elif case == "no-container":
+        (container.root / ".dockerenv").unlink()
+    else:
+        (cgroup / "cgroup.controllers").write_text("cpuset memory\n" if case == "missing-cpu" else "cpuset cpu\n")
+    assert "proctrack/linuxproc" in configure_cgroup(container, **env)
+    assert not any(path.is_dir() for path in cgroup.iterdir())
+    assert (cgroup / "cgroup.subtree_control").read_text() == "\n"
+
+
+@pytest.mark.parametrize("fail_at", ["root", "slice"])
+def test_controller_failure_is_bounded_and_keeps_processes_in_leaf(container, cgroup, fail_at):
+    output = configure_cgroup(container, FAIL_AT=fail_at, before="""
+echo() {
+    if [[ "$1" == '+cpuset +cpu +memory' ]]; then
+        builtin echo attempt >> attempts
+        [[ "$FAIL_AT" == slice && ! -d cgroup/system.slice ]] || return 1
+    fi
+    builtin echo "$@"
+}
+""")
+    assert "proctrack/linuxproc 2 2816" in output
+    assert "cannot enable cgroup v2 controllers" in output
+    assert len(container.lines("attempts")) == (3 if fail_at == "root" else 2)
+    assert (cgroup / "neurodesktop/cgroup.procs").read_text() == "42\n"
+    if fail_at == "slice":
+        assert (cgroup / "cgroup.subtree_control").read_text() == "+cpuset +cpu +memory\n"
+
+
 def test_current_cgroup_failure_rewrites_slurm_conf_and_retries_slurmd(container):
     log_path = container.root / "var/log/slurm/slurmd.log"
     older_log = "[2026-01-01] slurmd version 25.11.2 started\n"

@@ -25,7 +25,11 @@ with open(trace, "a") as stream:
 calls = [json.loads(line) for line in open(trace)]
 command = " ".join(args)
 output = ""
-if args[0] in ("run", "kill", "start", "stop"):
+if any(arg.startswith("ndcg-slurm-") for arg in args):
+    stage = "limits-" + args[0]
+    if args[0] == "exec":
+        stage = "limits-job" if "srun" in args else "limits-setup"
+elif args[0] in ("run", "kill", "start", "stop"):
     stage = args[0]
 elif args[0] == "rm":
     stage = "cleanup"
@@ -77,11 +81,11 @@ def validate(tmp_path):
     docker.write_text(f"#!{sys.executable}\n{DOCKER}")
     docker.chmod(0o755)
 
-    def run(failure=""):
+    def run(failure="", **env):
         result = subprocess.run(
             ["bash", str(repo_path("scripts/verify_slurm_image.sh")), "candidate:slurm"],
             env={**os.environ, "PATH": f"{commands}:{os.environ['PATH']}",
-                 "DOCKER_TRACE": str(trace), "FAIL_STAGE": failure},
+                 "DOCKER_TRACE": str(trace), "FAIL_STAGE": failure, "DOCKER_HOST": "", **env},
             capture_output=True, text=True, timeout=20,
         )
         calls = [json.loads(line) for line in trace.read_text().splitlines()]
@@ -107,8 +111,15 @@ def test_slurm_image_validation_restarts_before_the_suites_and_cleans_up(validat
         "queue", "job",
         "tests", "tests",
         "stop", "start", "cgroup-fallback-setup", "cgroup-fallback-config", "job",
-        "cleanup",
+        "limits-run", "limits-setup", "limits-job", "limits-stop", "limits-rm", "cleanup",
     ]
+    limits_run, setup, job, stop, remove = calls[-6:-1]
+    limits_name = limits_run[limits_run.index("--name") + 1]
+    assert "--cgroupns=private" in limits_run and "writable-cgroups=true" in limits_run
+    assert "NEURODESKTOP_SLURM_USE_CGROUP=1" in limits_run
+    assert setup == ["exec", limits_name, "/opt/neurodesktop/setup_and_start_slurm.sh"]
+    assert "--mem=100" in job and "104857600" in job[-1]
+    assert stop == ["stop", limits_name] and remove == ["rm", limits_name]
     assert ["exec", "--user", "jovyan", name, "pytest", "/opt/tests/test_slurm.py", "-v"] in calls
     assert ["exec", name, "pytest", "/opt/tests/test_slurm_multiuser.py", "-v"] in calls
     assert [
@@ -144,6 +155,20 @@ def test_slurm_image_validation_stops_at_the_first_failure(validate, failure, st
     assert result.returncode == status, result.stderr
     assert calls[-1][:2] == ["rm", "-f"]
     assert [stage for stage in stages if stage != "cleanup" or failure == "cleanup"][-1] == last
+
+
+@pytest.mark.parametrize("failure", ["limits-run", "limits-setup", "limits-job"])
+def test_slurm_limits_failure_propagates_and_cleans_up(validate, failure):
+    result, _, stages = validate(failure)
+    assert result.returncode == 37
+    assert stages[-4:] == [failure, "limits-stop", "limits-rm", "cleanup"]
+
+
+def test_rootless_fusion_warns_when_it_cannot_test_limits(validate):
+    result, _, stages = validate(RUNNER_ARCH="ARM64", DOCKER_HOST="unix:///run/arc-docker/docker.sock")
+    assert result.returncode == 0
+    assert stages[-3:] == ["cgroup-fallback-config", "job", "cleanup"]
+    assert "::warning::Skipping Slurm limit enforcement" in result.stdout
 
 
 def test_pr_candidates_run_default_permission_slurm_check():
