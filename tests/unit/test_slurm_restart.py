@@ -1523,6 +1523,32 @@ def test_second_setup_run_after_fallback_survives_with_healthy_controller_state(
     assert container.lines("pkill-calls") == expected_pkill
 
 
+def test_second_setup_stops_slurmd_replacement_during_reconfigure(container):
+    status, output = container.run_slurm_daemon_startup(
+        [{"daemon": True, "delay": 0, "listen": True}],
+        before=seed_prior_daemons("running") + """
+            # Publish the replacement just after pkill signals the old worker.
+            sleep 60 &
+            replacement_pid=$!
+            pkill() {
+                command pkill "$@" || return 1
+                echo "$replacement_pid" > slurmd-pids
+                unset -f pkill
+            }
+            sleep() {
+                if [ "$1" = 0.1 ]; then
+                    SECONDS=$((SECONDS + 1))
+                else
+                    command sleep "$@"
+                fi
+            }
+        """,
+        after="unset -f sleep",
+    )
+    assert status == 0, output
+    assert container.lines("pkill-calls") == ["-TERM -x slurmd", "-TERM -x slurmd"]
+
+
 def test_second_setup_run_in_non_cgroup_mode_reloads_with_hup(container):
     status, output = container.run_slurm_daemon_startup(
         [],
