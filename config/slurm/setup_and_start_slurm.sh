@@ -975,18 +975,22 @@ ensure_cgroup_v2_scope_dirs() {
     return 0
 }
 
-slurmd_is_running() {
+slurmd_pid() {
     local pid stat_line=""
     while IFS= read -r pid; do
         [[ "${pid}" =~ ^[0-9]+$ ]] || continue
         if { IFS= read -r stat_line < "/proc/${pid}/stat"; } 2>/dev/null; then
             case "${stat_line##*) }" in
                 "${stat_line}"|""|Z*|X*) ;;
-                *) return 0 ;;
+                *) echo "${pid}"; return 0 ;;
             esac
         fi
     done < <(pgrep -x slurmd 2>/dev/null || true)
     return 1
+}
+
+slurmd_is_running() {
+    slurmd_pid >/dev/null
 }
 
 slurmd_answers() {
@@ -994,16 +998,21 @@ slurmd_answers() {
 }
 
 stop_slurmd() {
-    local sig deadline
+    local sig deadline signalled_pid current_pid
     for sig in TERM KILL; do
-        if ! slurmd_is_running; then
+        if ! signalled_pid="$(slurmd_pid)"; then
             break
         fi
         if ! pkill "-${sig}" -x slurmd >/dev/null 2>&1; then
             break
         fi
         deadline=$((SECONDS + 10))
-        while slurmd_is_running && [ "${SECONDS}" -lt "${deadline}" ]; do
+        while current_pid="$(slurmd_pid)" && [ "${SECONDS}" -lt "${deadline}" ]; do
+            # A reconfigure can hand off to a new slurmd after TERM reached the old one.
+            if [[ "${USE_CGROUP_MODE}" == 1 && "${sig}" == TERM && "${current_pid}" != "${signalled_pid}" ]]; then
+                pkill -TERM -x slurmd >/dev/null 2>&1 || break 2
+                signalled_pid="${current_pid}"
+            fi
             sleep 0.1
         done
     done
