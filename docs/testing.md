@@ -4,7 +4,7 @@ description: Two-tier test suite, per-area focused test commands, container
   build/run modes, and the negative-test convention
 parent: index.md
 status: current
-last-reviewed: "2026-12-26"
+last-reviewed: "2026-12-27"
 ---
 
 # Testing
@@ -1402,6 +1402,14 @@ user and `test_slurm_multiuser.py` as root, and then restarts once more with
 `NEURODESKTOP_SLURM_USE_CGROUP=1` against a writable non-cgroup directory to
 confirm that real `slurmd` falls back to `proctrack/linuxproc` after daemonizing
 and completes a recorded job.
+
+A second container tests job limits on rootful Docker 28 or later with cgroup v2.
+It uses `--cgroupns=private --security-opt writable-cgroups=true` and
+`NEURODESKTOP_SLURM_USE_CGROUP=1`. No controllers are prepared by hand.
+After setup, `docker exec` runs a 100 MiB job as the notebook user. The
+job must read `104857600` from its parent cgroup's `memory.max`. The Fusion ARM64
+runner reports a warning and skips this check because rootless Docker
+rejects writable cgroups. The other Slurm checks still run there.
 
 The first restart follows `docker kill` before the first `slurmctld` checkpoint, so
 the MariaDB socket is stale and the controller state is incomplete. The second

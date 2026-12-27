@@ -7,21 +7,25 @@ if [ "$#" -ne 1 ] || [[ "$1" == -* ]] || [ -z "$1" ]; then
 fi
 
 image_ref=$1
-slurm_container="neurodesktop-slurm-test-$$"
+# Register only IDs returned by successful runs. A name may already be in use.
+containers=()
 cleanup() {
-    local status=$?
+    local status=$? container
     trap - EXIT
-    if ! docker rm -f "$slurm_container" >/dev/null 2>&1; then
-        echo 'Could not remove the Slurm test container.' >&2
-        if [ "$status" -eq 0 ]; then status=1; fi
-    fi
+    for container in "${containers[@]}"; do
+        if ! docker stop "$container" >/dev/null || ! docker rm "$container" >/dev/null; then
+            echo "Could not remove Slurm test container $container." >&2
+            if [ "$status" -eq 0 ]; then status=1; fi
+        fi
+    done
     exit "$status"
 }
 trap cleanup EXIT
 
-docker run -d --init --user root --name "$slurm_container" \
+slurm_container=$(docker run -d --init --user root --name "neurodesktop-slurm-test-$$" \
     -e NEURODESKTOP_SLURM_ENABLE=1 -e NEURODESKTOP_SLURM_MODE=local \
-    --entrypoint /bin/bash "$image_ref" -c 'sleep infinity'
+    --entrypoint /bin/bash "$image_ref" -c 'sleep infinity')
+containers+=("$slurm_container")
 
 # Each container must create its own MUNGE key on first startup rather than
 # inheriting one from the image.
@@ -173,3 +177,22 @@ docker exec "$slurm_container" bash -c '
         exit 1
     fi'
 record_job
+
+# Docker rejects writable-cgroups on Fusion's rootless daemon.
+if [[ ${RUNNER_ARCH:-} == ARM64 && ${DOCKER_HOST:-} == unix:///run/arc-docker/docker.sock ]]; then
+    echo '::warning::Skipping Slurm limit enforcement on the rootless Fusion runner.'
+    exit 0
+fi
+
+# Ask for a private writable tree with no manual preparation. A separate exec
+# after setup must reach the job and see the kernel's limit on its step.
+limits_container=$(docker run -d --init --user root --name "neurodesktop-slurm-limits-$$" --cgroupns=private \
+    --security-opt writable-cgroups=true -e NEURODESKTOP_SLURM_USE_CGROUP=1 \
+    --entrypoint sleep "$image_ref" infinity)
+containers+=("$limits_container")
+docker exec "$limits_container" /opt/neurodesktop/setup_and_start_slurm.sh
+docker exec --user jovyan "$limits_container" timeout 120 srun -n1 --mem=100 bash -ec '
+    group=$(cut -d: -f3 /proc/self/cgroup)
+    limit=$(cat "/sys/fs/cgroup$group/../memory.max")
+    echo "Slurm step memory limit: $limit bytes"
+    test "$limit" = 104857600'

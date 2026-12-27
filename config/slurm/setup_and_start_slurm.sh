@@ -36,6 +36,73 @@ can_write_dir() {
     return 1
 }
 
+private_cgroup_v2_root() {
+    local init_group self_group root_type
+    [[ "$CGROUP_MOUNTPOINT" == /sys/fs/cgroup && -f /.dockerenv ]] || return 1
+    [[ -z "${SLURM_JOB_ID:-}${SLURM_JOBID:-}" &&
+       -z "${APPTAINER_NAME:-}${APPTAINER_CONTAINER:-}${APPTAINER_COMMAND:-}" &&
+       -z "${SINGULARITY_NAME:-}${SINGULARITY_CONTAINER:-}${SINGULARITY_COMMAND:-}" &&
+       ! -d /.apptainer.d && ! -d /.singularity.d ]] || return 1
+
+    # A previous attempt may have moved either process before a write failed.
+    # Use read: with bash 5.2, a missing file in "$(< file)" ends the script.
+    read -r init_group < /proc/1/cgroup || return 1
+    read -r self_group < /proc/self/cgroup || return 1
+    [[ "$init_group" =~ ^0::/(neurodesktop)?$ && "$self_group" =~ ^0::/(neurodesktop)?$ ]] || return 1
+
+    # The mount must start at this cgroup namespace's root, with no overmounts.
+    # The global hierarchy root also shows "/" but never has cgroup.type.
+    awk -v root="$CGROUP_MOUNTPOINT" '
+        $5 == root { mounts++; valid = ($4 == "/" && $6 ~ /^rw,/ && $(NF-2) == "cgroup2") }
+        index($5, root "/") == 1 { nested = 1 }
+        END { exit !(mounts == 1 && valid && !nested) }
+    ' /proc/self/mountinfo || return 1
+    read -r root_type < "$CGROUP_MOUNTPOINT/cgroup.type" || return 1
+    [[ "$root_type" == domain ]]
+}
+
+has_slurm_controllers() {
+    local controllers
+    read -r controllers < "$1" || return 1
+    [[ " $controllers " == *" cpuset "* && " $controllers " == *" cpu "* && " $controllers " == *" memory "* ]]
+}
+
+enable_cgroup_v2_root() {
+    local root="$CGROUP_MOUNTPOINT" pid attempt
+    local -a pids
+    # A domain cannot both contain processes and delegate memory. Move only
+    # direct members, including PID 1 so runc can join its group on exec.
+    mkdir -p "$root/neurodesktop" || return 1
+    for ((attempt = 0; attempt < 3; attempt++)); do
+        mapfile -t pids < "$root/cgroup.procs" || return 1
+        for pid in "${pids[@]}"; do
+            [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+            printf '%s\n' "$pid" > "$root/neurodesktop/cgroup.procs" || true
+        done
+        # Processes can fork or exit mid-pass. The atomic write decides.
+        echo '+cpuset +cpu +memory' > "$root/cgroup.subtree_control" && return 0
+    done
+    return 1
+}
+
+prepare_cgroup_v2() {
+    local root="$CGROUP_MOUNTPOINT"
+    if [[ "$CGROUP_PLUGIN" == disabled || "$CGROUP_PLUGIN" == cgroup/v1 ]]; then
+        echo "[INFO] Skipping cgroup v2 preparation for plugin $CGROUP_PLUGIN."
+    elif ! private_cgroup_v2_root; then
+        echo "[INFO] Skipping cgroup v2 preparation because no private writable Docker root was verified."
+    elif ! has_slurm_controllers "$root/cgroup.controllers"; then
+        echo "[INFO] Skipping cgroup v2 preparation because cpuset, cpu and memory are not all available."
+    elif ! has_slurm_controllers "$root/cgroup.subtree_control" && ! enable_cgroup_v2_root; then
+        echo "[WARN] Slurm setup cannot enable cgroup v2 controllers at the container root."
+    elif ! has_slurm_controllers "$root/system.slice/cgroup.subtree_control" &&
+         ! echo '+cpuset +cpu +memory' > "$root/system.slice/cgroup.subtree_control"; then
+        echo "[WARN] Slurm setup cannot enable cgroup v2 controllers in system.slice."
+    else
+        echo "[INFO] Slurm cgroup v2 controllers ready at the container root and in system.slice."
+    fi
+}
+
 if is_false "${NEURODESKTOP_SLURM_ENABLE:-1}"; then
     echo "[INFO] Slurm startup disabled via NEURODESKTOP_SLURM_ENABLE."
     exit 0
@@ -641,6 +708,8 @@ else
             CGROUP_DISABLE_REASON="cgroup v2 slurmstepd scope directory is not creatable"
         else
             USE_CGROUP_MODE=1
+            # Preparation is optional. Let slurmd try the selected mode and handle fallback as usual.
+            prepare_cgroup_v2 2>/dev/null || true
         fi
     elif can_write_dir "${CGROUP_MOUNTPOINT}"; then
         USE_CGROUP_MODE=1
