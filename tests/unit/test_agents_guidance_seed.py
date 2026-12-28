@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import shutil
 import subprocess
 from types import SimpleNamespace
 
@@ -44,11 +45,71 @@ def image(tmp_path):
     return paths, install
 
 
-def seed(paths, workspace, name="AGENTS.md"):
+def seed(paths, workspace, name="AGENTS.md", env=None):
     return subprocess.run(
-        [str(paths[HELPER]), f"./{name}"], cwd=workspace,
+        [str(paths[HELPER]), f"./{name}"], cwd=workspace, env=env,
         capture_output=True, text=True, timeout=10,
     )
+
+
+def interfering(tmp_path, tool, action):
+    """PATH in which *tool* works, then runs *action* once, like a racing user."""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir(exist_ok=True)
+    real = shutil.which(tool)
+    (stubs / tool).write_text(
+        f'#!/bin/sh\n"{real}" "$@"\nstatus=$?\n'
+        f'if [ ! -e "$MARK" ]; then\n    : > "$MARK"\n    {action}\nfi\nexit $status\n'
+    )
+    (stubs / tool).chmod(0o755)
+    return f"{stubs}:{os.environ['PATH']}"
+
+
+def racing_env(tmp_path, tool, action, target):
+    return {**os.environ, "PATH": interfering(tmp_path, tool, action),
+            "TARGET": str(target), "MARK": str(tmp_path / "interfered")}
+
+
+@pytest.mark.parametrize("tool,initial,action,expected", [
+    # Saved between the first check and the rename: restored as edited.
+    ("sha256sum", OLD_SEED, 'echo mine >> "$TARGET"', OLD_SEED + "mine\n"),
+    # Created after the destination was found absent: theirs is kept.
+    ("cp", None, 'echo user > "$TARGET"', "user\n"),
+    # Recreated after a verified seed was moved aside: theirs is kept.
+    ("mv", OLD_SEED, 'echo new > "$TARGET"', "new\n"),
+])
+def test_helper_never_overwrites_a_concurrent_change(image, tmp_path, tool, initial, action, expected):
+    paths, _ = image
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    target = workspace / "AGENTS.md"
+    if initial is not None:
+        target.write_text(initial)
+
+    result = seed(paths, workspace, env=racing_env(tmp_path, tool, action, target))
+
+    assert (result.returncode, result.stderr) == (0, "")
+    assert (tmp_path / "interfered").exists()
+    assert target.read_text() == expected
+    assert sorted(p.name for p in workspace.iterdir()) == ["AGENTS.md"]
+
+
+def test_helper_restores_a_symlink_swapped_in_after_the_check(image, tmp_path):
+    paths, _ = image
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    target = workspace / "AGENTS.md"
+    target.write_text(OLD_SEED)
+    shared = tmp_path / "shared.md"
+    shared.write_text(OLD_SEED)
+    action = f'rm "$TARGET" && ln -s "{shared}" "$TARGET"'
+
+    result = seed(paths, workspace, env=racing_env(tmp_path, "sha256sum", action, target))
+
+    assert result.returncode == 0
+    assert target.is_symlink() and os.readlink(target) == str(shared)
+    assert shared.read_text() == OLD_SEED
+    assert sorted(p.name for p in workspace.iterdir()) == ["AGENTS.md"]
 
 
 @pytest.mark.parametrize("existing,expected", [
@@ -132,16 +193,38 @@ def test_t3_codex_probe_refreshes_an_outdated_seed(image, tmp_path):
     assert (home / "AGENTS.md").read_text() == CURRENT
 
 
-@pytest.mark.parametrize("wrapper,destination", [
-    ("config/agents/codex", "./AGENTS.md"),
-    ("config/agents/opencode", "./AGENTS.md"),
-    ("config/agents/claude", "./CLAUDE.md"),
-    ("config/agents/t3-provider-bin/codex", "./AGENTS.md"),
+@pytest.mark.parametrize("wrapper,selector,destination", [
+    ("config/agents/codex", "/opt/neurodesktop/codex-exec", "AGENTS.md"),
+    ("config/agents/claude", "/opt/neurodesktop/claude-exec", "CLAUDE.md"),
 ])
-def test_every_seeding_wrapper_uses_the_refreshing_helper(wrapper, destination):
-    text = repo_path(wrapper).read_text()
-    assert f"{HELPER} {destination}" in text
-    assert "cp /opt/AGENTS.md" not in text
+def test_interactive_wrappers_refresh_an_outdated_seed(image, tmp_path, wrapper, selector, destination):
+    """The OpenCode wrapper's run is covered in test_coding_agents.py."""
+    paths, install = image
+    agent = tmp_path / "agent"
+    agent.write_text("#!/bin/sh\nexit 0\n")
+    agent.chmod(0o755)
+    paths[selector] = agent
+    launcher = install(wrapper, tmp_path / "wrapper")
+    home, workspace = tmp_path / "home", tmp_path / "project"
+    home.mkdir()
+    workspace.mkdir()
+    (workspace / destination).write_text(OLD_SEED)
+    env = {**os.environ, "HOME": str(home)}
+    for name in ("BR_MCP_TOKEN", "CODEX_HOME"):
+        env.pop(name, None)
+
+    result = subprocess.run(
+        [str(launcher), "--version"], cwd=workspace, env=env,
+        capture_output=True, text=True, timeout=30,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (workspace / destination).read_text() == CURRENT
+
+
+def test_no_launcher_copies_guidance_without_the_helper():
+    for wrapper in ("codex", "opencode", "claude", "t3-provider-bin/codex"):
+        assert "cp /opt/AGENTS.md" not in repo_path(f"config/agents/{wrapper}").read_text()
 
 
 def test_helper_and_digests_ship_in_image():
@@ -176,6 +259,8 @@ def test_every_earlier_guidance_revision_is_listed():
 
     shallow = git("rev-parse", "--is-shallow-repository")
     if shallow.returncode != 0 or shallow.stdout.strip() != b"false":
+        if os.environ.get("GITHUB_ACTIONS"):
+            pytest.fail("CI must check out full history (fetch-depth: 0) for this guard")
         pytest.skip("requires a complete git history")
     log = git("log", "--follow", "--name-only", "--format=%H", "--", "config/agents/AGENTS.md")
     assert log.returncode == 0, log.stderr
@@ -216,3 +301,72 @@ def test_jupyter_ai_chat_refreshes_only_an_unedited_earlier_seed(tmp_path, monke
     assert (edited / "AGENTS.md").read_text() == OLD_SEED + "Mine.\n"
     assert sorted(p.name for p in stale.iterdir()) == ["AGENTS.md"]
     assert warnings == []
+
+
+def _workspace_module(monkeypatch, tmp_path):
+    source_file = repo_path("config/jupyter/jupyter_ai_workspace.py")
+    workspace = load_source_module("jupyter_ai_workspace", source_file, source_file)
+    source = tmp_path / "AGENTS-source.md"
+    source.write_text(CURRENT)
+    previous = tmp_path / "previous.sha256"
+    previous.write_text(f"{digest(OLD_SEED)}\n")
+    monkeypatch.setattr(workspace, "AGENTS_SOURCE", source)
+    monkeypatch.setattr(workspace, "PREVIOUS_SEEDS", previous)
+    return workspace
+
+
+def _save_chat(workspace, directory):
+    warnings = []
+    workspace.seed_agents_on_chat_save(
+        os_path=str(directory / "new.chat"),
+        model={"type": "file", "path": "new.chat"},
+        contents_manager=SimpleNamespace(
+            log=SimpleNamespace(warning=lambda *a, **k: warnings.append(a))
+        ),
+    )
+    return warnings
+
+
+@pytest.mark.parametrize("call,replacement", [
+    # Saved between the first check and the rename: restored as edited.
+    (1, OLD_SEED + "mine\n"),
+    # Recreated after a verified seed was moved aside: theirs is kept.
+    (2, "new\n"),
+])
+def test_jupyter_ai_refresh_never_overwrites_a_concurrent_change(tmp_path, monkeypatch, call, replacement):
+    workspace = _workspace_module(monkeypatch, tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "AGENTS.md"
+    target.write_text(OLD_SEED)
+    real, calls = workspace._is_previous_seed, []
+
+    def racing(path):
+        result = real(path)
+        calls.append(path)
+        if len(calls) == call:
+            target.write_text(replacement)
+        return result
+
+    monkeypatch.setattr(workspace, "_is_previous_seed", racing)
+
+    assert _save_chat(workspace, project) == []
+    assert len(calls) == 2
+    assert target.read_text() == replacement
+    assert sorted(p.name for p in project.iterdir()) == ["AGENTS.md"]
+
+
+def test_jupyter_ai_refresh_works_without_hard_links(tmp_path, monkeypatch):
+    workspace = _workspace_module(monkeypatch, tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "AGENTS.md").write_text(OLD_SEED)
+
+    def no_links(*_args, **_kwargs):
+        raise PermissionError("hard links unsupported")
+
+    monkeypatch.setattr(workspace.os, "link", no_links)
+
+    assert _save_chat(workspace, project) == []
+    assert (project / "AGENTS.md").read_text() == CURRENT
+    assert sorted(p.name for p in project.iterdir()) == ["AGENTS.md"]

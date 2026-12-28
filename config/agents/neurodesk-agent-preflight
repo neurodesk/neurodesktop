@@ -12,14 +12,16 @@ fi
 
 guidance=/opt/AGENTS.md
 previous=/opt/neurodesktop/agents_previous_seeds.sha256
+seed=/opt/neurodesktop/seed_agents_guidance.sh
 printf 'Installed guidance: %s\n' "$guidance"
 sed -n '/^Environment guidance revision:/p' "$guidance"
 for workspace_guidance in AGENTS.md CLAUDE.md; do
     if [ -f "$workspace_guidance" ] && ! cmp -s "$guidance" "$workspace_guidance"; then
         digest=$(sha256sum < "$workspace_guidance" 2>/dev/null) || digest=
-        if grep -qxF "${digest%% *}" "$previous" 2>/dev/null; then
-            printf '%s is an unedited copy of earlier installed guidance; follow %s instead (refresh it with: cp %s %s).\n' \
-                "$workspace_guidance" "$guidance" "$guidance" "$workspace_guidance"
+        # A symlink points at shared guidance; never suggest rewriting its target.
+        if [ ! -L "$workspace_guidance" ] && grep -qxF "${digest%% *}" "$previous" 2>/dev/null; then
+            printf '%s is an unedited copy of earlier installed guidance; follow %s instead (refresh it with: %s %s).\n' \
+                "$workspace_guidance" "$guidance" "$seed" "$workspace_guidance"
         else
             printf '%s differs from installed guidance; preserve project edits and consult %s for current environment instructions.\n' "$workspace_guidance" "$guidance"
         fi

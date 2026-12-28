@@ -25,7 +25,10 @@ copies the guidance when the file is absent and replaces an existing file only
 when its SHA-256 matches an earlier shipped revision listed in
 [`agents_previous_seeds.sha256`](../../config/agents/agents_previous_seeds.sha256),
 so unedited seeds follow image upgrades while project edits, symlinks, and
-unrelated files stay untouched. Changing `config/agents/AGENTS.md` must add the
+unrelated files stay untouched. A refresh renames the old file aside, checks
+what it actually moved, and publishes the new copy with an exclusive link, so a
+file saved or created meanwhile is restored or kept rather than overwritten.
+Changing `config/agents/AGENTS.md` must add the
 outgoing revision's digest; a unit test checks the list against git history.
 The contract keeps
 substantive data retrieval and neuroimaging computation in retained Slurm

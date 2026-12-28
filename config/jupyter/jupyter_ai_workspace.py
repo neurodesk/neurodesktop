@@ -47,24 +47,50 @@ def _is_previous_seed(path: Path) -> bool:
         return False
 
 
+def _publish(source: Path, destination: Path) -> bool:
+    """Move *source* to *destination* only if *destination* does not exist."""
+    try:
+        os.link(source, destination)
+    except FileExistsError:
+        return False
+    except OSError:
+        # No hard links on this filesystem: fall back to a checked rename.
+        if os.path.lexists(destination):
+            return False
+        os.rename(source, destination)
+        return True
+    source.unlink()
+    return True
+
+
 def _refresh_previous_seed(destination: Path, guidance: bytes) -> None:
-    """Atomically replace an unedited earlier seed with current guidance."""
+    """Replace an unedited earlier seed without risking a concurrent edit.
+
+    The destination is renamed aside and verified *after* the move, and the
+    new copy is published exclusively, so a file saved or created between the
+    first look and the replacement is restored or kept, never overwritten.
+    """
     if not _is_previous_seed(destination):
         return
-    file_descriptor, temporary = tempfile.mkstemp(
+    file_descriptor, name = tempfile.mkstemp(
         prefix=f".{AGENTS_FILENAME}.", dir=destination.parent
     )
+    temporary = Path(name)
+    aside = destination.with_name(f"{temporary.name}.previous")
     try:
         with os.fdopen(file_descriptor, "wb") as temporary_file:
             temporary_file.write(guidance)
         os.chmod(temporary, 0o644)
-        os.replace(temporary, destination)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
+        os.rename(destination, aside)
+        if not _is_previous_seed(aside):
+            # Changed after the first look: put the user's file back. If
+            # something new took its place, keep both rather than lose either.
+            _publish(aside, destination)
+            return
+        aside.unlink()
+        _publish(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def seed_agents_on_chat_save(

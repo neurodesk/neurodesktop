@@ -252,8 +252,22 @@ def test_preflight_names_an_unedited_earlier_seed(image, tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert "AGENTS.md is an unedited copy of earlier installed guidance" in result.stdout
+    assert "refresh it with: /opt/neurodesktop/seed_agents_guidance.sh AGENTS.md" in result.stdout
+    assert "cp " not in result.stdout
     assert "CLAUDE.md differs from installed guidance; preserve project edits" in result.stdout
     assert (tmp_path / "AGENTS.md").read_text() == stale
+
+    # A symlink to shared guidance is a deliberate choice, never a refresh target.
+    shared = tmp_path / "shared.md"
+    shared.write_text(stale)
+    (tmp_path / "AGENTS.md").unlink()
+    (tmp_path / "AGENTS.md").symlink_to(shared)
+
+    result = run(str(preflight), tmp_path, PATH=f'{tmp_path}:{os.environ["PATH"]}')
+
+    assert result.returncode == 0, result.stderr
+    assert "unedited copy" not in result.stdout
+    assert "AGENTS.md differs from installed guidance; preserve project edits" in result.stdout
 
 
 def test_shared_shell_assets_ship_in_image():
