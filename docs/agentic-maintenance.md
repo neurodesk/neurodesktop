@@ -3,7 +3,7 @@ title: Agentic maintenance workflows
 description: Run subscription-authenticated Codex on the existing self-hosted runner and review its proposed fixes
 parent: index.md
 status: current
-last-reviewed: "2026-12-26"
+last-reviewed: "2026-12-28"
 ---
 
 # Agentic maintenance workflows
@@ -100,7 +100,9 @@ python3 .github/scripts/check_agentic_sandbox.py
 Use `--sudo` only when your local Docker installation requires `sudo -n`.
 The probe uses dummy credentials and makes no model call. It verifies stdin,
 checkout writes, denied credential/process/output reads, protected writes,
-and denied tool network access. It also checks that temporary bind mounts
+in-sandbox loopback TCP and Unix sockets, blocked external TCP/UDP/DNS,
+isolation from outer-container loopback listeners, and deny-all proxy
+enforcement. It also checks that temporary bind mounts
 are visible to Docker. Each attempt allows 120 seconds and retries once on a
 timeout (never on a non-zero exit or modified dummy auth file), reporting
 container state and bounded output tails when a timeout occurs. Every worker
@@ -261,9 +263,12 @@ network access. Hosted publication consumes `task.json`, `result.json`, `change.
 `validation.txt`. Raw Codex stdout and account state are not uploaded. Container
 isolation separates the host from the agent, while the named Codex `worker`
 permissions profile blocks model tools from reading `/codex`, `/proc`, and
-`/output`. Tools can edit the checkout, but cannot write its Git metadata or
-use the network. Codex hooks and multi-agent execution are disabled. The
-pre-run sandbox probe checks these restrictions against the actual image.
+`/output`. Tools can edit the checkout and run local loopback TCP or Unix
+socket test fixtures inside Bubblewrap's isolated network namespace, but cannot
+write Git metadata, reach outer-container listeners, or access any external
+network directly or through Codex's deny-all managed proxy. Codex hooks and
+multi-agent execution are disabled. The pre-run sandbox probe checks these
+restrictions against the actual image.
 
 The outer authentication container permits unconfined seccomp and AppArmor
 profiles so Codex can create the nested Bubblewrap sandbox. It still drops

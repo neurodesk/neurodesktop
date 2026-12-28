@@ -725,12 +725,24 @@ def docker_args(name, workspace, control, output, *, auth=None, baseline=None):
 
 
 def permission_args():
+    # Use Codex's managed network proxy with an empty domain allowlist so
+    # Bubblewrap isolates the network namespace (--unshare-net) while still
+    # permitting in-sandbox loopback TCP and Unix sockets for local test
+    # fixtures. Without features.network_proxy=true, network.enabled=true
+    # would expose direct networking; check_agentic_sandbox.py verifies both
+    # direct and proxy egress remain denied before every model run.
     settings = [
         'default_permissions="worker"', 'approval_policy="never"',
         'permissions.worker.filesystem={":root"="read", "/workspace"="write", '
         '"/workspace/.git"="read", "/tmp"="write", "/codex"="deny", '
         '"/proc"="deny", "/output"="deny"}',
-        'permissions.worker.network.enabled=false',
+        'features.network_proxy=true',
+        'permissions.worker.network.enabled=true',
+        'permissions.worker.network.allow_local_binding=true',
+        'permissions.worker.network.enable_socks5=false',
+        'permissions.worker.network.allow_upstream_proxy=false',
+        'permissions.worker.network.dangerously_allow_all_unix_sockets=true',
+        'permissions.worker.network.domains={}',
         'features.hooks=false', 'features.multi_agent=false',
         'projects={"/workspace"={trust_level="untrusted"}}',
     ]

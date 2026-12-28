@@ -247,6 +247,26 @@ def test_validation_cannot_write_proposal_or_read_subscription(worker, tmp_path)
     assert not outputs or all(arg.endswith(",readonly") for arg in outputs)
 
 
+def test_worker_permissions_allow_local_sockets_only_under_deny_all_proxy(worker):
+    args = worker.permission_args()
+    settings = [args[index + 1] for index in range(0, len(args), 2) if args[index] == "-c"]
+    assert len(args) == len(settings) * 2
+    assert 'default_permissions="worker"' in settings
+    assert 'approval_policy="never"' in settings
+    assert 'features.network_proxy=true' in settings
+    assert 'permissions.worker.network.enabled=true' in settings
+    assert 'permissions.worker.network.allow_local_binding=true' in settings
+    assert 'permissions.worker.network.enable_socks5=false' in settings
+    assert 'permissions.worker.network.allow_upstream_proxy=false' in settings
+    assert 'permissions.worker.network.dangerously_allow_all_unix_sockets=true' in settings
+    assert 'permissions.worker.network.domains={}' in settings
+    assert 'features.hooks=false' in settings
+    assert 'features.multi_agent=false' in settings
+    filesystem = next(item for item in settings if item.startswith("permissions.worker.filesystem="))
+    for rule in ('"/codex"="deny"', '"/proc"="deny"', '"/output"="deny"', '"/workspace/.git"="read"'):
+        assert rule in filesystem
+
+
 def valid_result(**changes):
     result = {"outcome": "change", "title": "Repair behavior", "body": "A tested fix.", "pending_validation": []}
     result.update(changes)

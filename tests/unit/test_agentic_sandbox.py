@@ -229,3 +229,130 @@ def test_sandbox_probe_timeout_budget_stays_within_worker_setup_budget(sandbox):
     assert sandbox.PROBE_TIMEOUT >= 120
     assert sandbox.PROBE_MAX_ATTEMPTS == 2
     assert sandbox.PROBE_TIMEOUT * sandbox.PROBE_MAX_ATTEMPTS <= 600
+
+
+def test_sandbox_probe_command_wraps_codex_with_outer_loopback_sentinel(
+    sandbox, probe_dirs, monkeypatch
+):
+    workspace, control, output, auth, auth_bytes = probe_dirs
+    captured = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "run"]:
+            captured.append(cmd)
+            (workspace / "probe.txt").write_text("allowed")
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"sandbox": "passed", "stdin": "passed"}), stderr=""
+            )
+        if cmd[:3] == ["docker", "rm", "-f"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+
+    sandbox.run_probe(workspace, control, output, auth, auth_bytes, prefix=[])
+
+    cmd = captured[0]
+    outer_index = cmd.index(sandbox.OUTER_RUNNER)
+    codex_index = cmd.index("codex")
+    probe_index = cmd.index(sandbox.PROBE)
+    assert outer_index < codex_index < probe_index
+    assert "features.network_proxy=true" in cmd
+    assert "permissions.worker.network.domains={}" in cmd
+
+
+def test_sandbox_probe_script_rejects_permissive_proxy(sandbox, tmp_path):
+    """Execute PROBE's proxy assertion logic against a local HTTP server that returns 200."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import sys
+    import threading
+
+    class PermissiveProxy(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            self.send_response(200)
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"outer-container-sentinel")
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), PermissiveProxy)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Extract and execute only the proxy-verification half of PROBE against the
+        # permissive local server so we prove the probe fails closed on a 200 response.
+        marker = "# Managed proxy must be active"
+        proxy_check = (
+            "from urllib.parse import urlparse\n"
+            "import json, os, socket, sys\n"
+            "outside_port = int(sys.argv[1])\n"
+            + sandbox.PROBE[sandbox.PROBE.index(marker):]
+        )
+        env = {
+            "HTTP_PROXY": f"http://127.0.0.1:{server.server_port}",
+            "ALL_PROXY": f"http://127.0.0.1:{server.server_port}",
+        }
+        result = subprocess.run(
+            [sys.executable, "-c", proxy_check, str(server.server_port)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode != 0
+        assert "Proxy allowed" in result.stderr or "Proxy leaked" in result.stderr
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_sandbox_probe_script_rejects_socks_proxy_env(sandbox):
+    import sys
+
+    marker = "# Managed proxy must be active"
+    proxy_check = (
+        "from urllib.parse import urlparse\n"
+        "import json, os, socket, sys\n"
+        "outside_port = int(sys.argv[1])\n"
+        + sandbox.PROBE[sandbox.PROBE.index(marker):]
+    )
+    env = {
+        "HTTP_PROXY": "http://127.0.0.1:1",
+        "ALL_PROXY": "socks5h://127.0.0.1:2",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", proxy_check, "1"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+    assert "SOCKS proxy must stay disabled" in result.stderr
+
+
+def test_sandbox_probe_outer_runner_exposes_ephemeral_port_and_cleans_up(sandbox):
+    import sys
+
+    child = (
+        "import sys, urllib.request; "
+        "port = int(sys.argv[1]); "
+        "body = urllib.request.urlopen(f'http://127.0.0.1:{port}/', timeout=2).read(); "
+        "assert body == b'outer-container-sentinel'; "
+        "assert sys.stdin.read() == 'hello'; "
+        "print(port)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", sandbox.OUTER_RUNNER, sys.executable, "-c", child],
+        input="hello",
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert int(result.stdout.strip()) > 0

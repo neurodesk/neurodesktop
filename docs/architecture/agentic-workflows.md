@@ -3,7 +3,7 @@ title: Agentic CI workflows
 description: Failure reporting, issue repair, scheduled maintenance, and subscription-authenticated Codex execution through conventional Actions
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-26"
+last-reviewed: "2026-12-28"
 ---
 
 # Agentic CI workflows
@@ -220,9 +220,21 @@ state in place. Jobs have finite execution bounds.
 The agent container receives a checkout, task context, and Codex authentication.
 It receives no GitHub publication token or Docker socket. The named Codex
 `worker` permissions profile denies model-tool access to `/codex`, `/proc`,
-and `/output`, denies tool networking, and makes Git metadata read-only.
+and `/output`, makes Git metadata read-only, and isolates model-tool
+networking through Codex's managed network proxy (`features.network_proxy=true`,
+`domains={}`, SOCKS5 and upstream proxy disabled) with `allow_local_binding=true`
+and `dangerously_allow_all_unix_sockets=true`. Because Bubblewrap isolates the
+network namespace (`--unshare-net`) and the outer container exposes no Unix
+sockets, model tools can run local loopback TCP and `/tmp` Unix-socket test
+fixtures (such as local HTTP servers, sshd, code-server, and Xvfb) while
+direct external TCP/UDP/DNS, outer-container loopback, and all proxy egress
+remain denied. Codex's Linux seccomp policy still blocks `AF_NETLINK`, so
+`libzmq` TCP kernel tests such as `tests/unit/test_fsl_notebook_acceptance.py`
+run in the separate offline validator rather than inside the Codex sandbox.
 Hooks are disabled. Before each model run, a credential-free Docker probe
-checks those restrictions using the actual image, allowing 120 seconds per
+checks those restrictions using the actual image, including in-sandbox loopback
+and Unix sockets, blocked external TCP/UDP/DNS, blocked outer-container loopback,
+and deny-all proxy enforcement, allowing 120 seconds per
 attempt with one retry on timeout (never on non-zero exit or credential
 modification) and recording container state and bounded output tails on
 timeout. The controller reconstructs
