@@ -48,17 +48,16 @@ def _is_previous_seed(path: Path) -> bool:
 
 
 def _publish(source: Path, destination: Path) -> bool:
-    """Move *source* to *destination* only if *destination* does not exist."""
+    """Move *source* to *destination* only if nothing exists there.
+
+    A hard link never replaces an existing entry; there is deliberately no
+    rename fallback, because a checked rename can still overwrite a file
+    created between the check and the rename.
+    """
     try:
         os.link(source, destination)
-    except FileExistsError:
-        return False
     except OSError:
-        # No hard links on this filesystem: fall back to a checked rename.
-        if os.path.lexists(destination):
-            return False
-        os.rename(source, destination)
-        return True
+        return False
     source.unlink()
     return True
 
@@ -66,31 +65,47 @@ def _publish(source: Path, destination: Path) -> bool:
 def _refresh_previous_seed(destination: Path, guidance: bytes) -> None:
     """Replace an unedited earlier seed without risking a concurrent edit.
 
-    The destination is renamed aside and verified *after* the move, and the
-    new copy is published exclusively, so a file saved or created between the
-    first look and the replacement is restored or kept, never overwritten.
+    Matches ``seed_agents_guidance.sh``: nothing happens without hard links;
+    the destination is renamed aside and verified *after* the move; the new
+    copy is published exclusively; and the aside copy is deleted only after
+    publication while it is still unedited. Otherwise it is restored or left
+    beside the destination as ``AGENTS.md.previous.*`` for recovery.
     """
     if not _is_previous_seed(destination):
         return
-    file_descriptor, name = tempfile.mkstemp(
-        prefix=f".{AGENTS_FILENAME}.", dir=destination.parent
-    )
+    prefix = f".{AGENTS_FILENAME}."
+    file_descriptor, name = tempfile.mkstemp(prefix=prefix, dir=destination.parent)
     temporary = Path(name)
-    aside = destination.with_name(f"{temporary.name}.previous")
+    probe = temporary.with_name(f"{temporary.name}.link")
+    aside = destination.with_name(
+        f"{AGENTS_FILENAME}.previous.{temporary.name[len(prefix):]}"
+    )
     try:
         with os.fdopen(file_descriptor, "wb") as temporary_file:
             temporary_file.write(guidance)
         os.chmod(temporary, 0o644)
+        try:
+            os.link(temporary, probe)
+        except OSError:
+            return  # No hard links: nothing can be published exclusively.
+        probe.unlink()
         os.rename(destination, aside)
         if not _is_previous_seed(aside):
             # Changed after the first look: put the user's file back. If
-            # something new took its place, keep both rather than lose either.
+            # something new took its place, the aside copy stays for recovery.
             _publish(aside, destination)
             return
-        aside.unlink()
-        _publish(temporary, destination)
+        if _publish(temporary, destination) or os.path.lexists(destination):
+            # Published, or someone else's file now stands there. Drop the
+            # old seed only while it is still unedited.
+            if _is_previous_seed(aside):
+                aside.unlink()
+        else:
+            # Publication failed with nothing in place: restore the old seed.
+            _publish(aside, destination)
     finally:
         temporary.unlink(missing_ok=True)
+        probe.unlink(missing_ok=True)
 
 
 def seed_agents_on_chat_save(

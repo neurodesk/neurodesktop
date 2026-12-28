@@ -52,33 +52,53 @@ def seed(paths, workspace, name="AGENTS.md", env=None):
     )
 
 
-def interfering(tmp_path, tool, action):
-    """PATH in which *tool* works, then runs *action* once, like a racing user."""
+def racing_env(tmp_path, tool, nth, when, target, action=":"):
+    """Environment whose *tool* runs *action* around its *nth* call, like a racing user.
+
+    *when* is "before" or "after" the real command, or "fail" to make that call
+    fail without running it. Calls are counted in a file, and the stub records
+    that the interference happened so a test can prove the window was reached.
+    """
     stubs = tmp_path / "stubs"
     stubs.mkdir(exist_ok=True)
     real = shutil.which(tool)
+    run_real = f'"{real}" "$@"\nstatus=$?\n'
+    script = {
+        "before": f"{action}\n{run_real}",
+        "after": f"{run_real}{action}\n",
+        "fail": "status=1\n",
+    }[when]
     (stubs / tool).write_text(
-        f'#!/bin/sh\n"{real}" "$@"\nstatus=$?\n'
-        f'if [ ! -e "$MARK" ]; then\n    : > "$MARK"\n    {action}\nfi\nexit $status\n'
+        '#!/bin/sh\n'
+        'calls=$(($(cat "$COUNT" 2>/dev/null || echo 0) + 1))\n'
+        'echo "$calls" > "$COUNT"\n'
+        f'if [ "$calls" -ne {nth} ]; then exec "{real}" "$@"; fi\n'
+        ': > "$MARK"\n'
+        f'{script}exit $status\n'
     )
     (stubs / tool).chmod(0o755)
-    return f"{stubs}:{os.environ['PATH']}"
+    return {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "TARGET": str(target),
+            "MARK": str(tmp_path / "interfered"), "COUNT": str(tmp_path / f"{tool}.calls")}
 
 
-def racing_env(tmp_path, tool, action, target):
-    return {**os.environ, "PATH": interfering(tmp_path, tool, action),
-            "TARGET": str(target), "MARK": str(tmp_path / "interfered")}
+def entries(directory):
+    return sorted(p.name for p in directory.iterdir())
 
 
-@pytest.mark.parametrize("tool,initial,action,expected", [
+# ln calls: 1 probes hard-link support, 2 publishes, 3 restores the old seed.
+# sha256sum calls: 1 checks the destination, 2 the moved file, 3 it again
+# after publication.
+@pytest.mark.parametrize("tool,nth,when,initial,action,expected", [
     # Saved between the first check and the rename: restored as edited.
-    ("sha256sum", OLD_SEED, 'echo mine >> "$TARGET"', OLD_SEED + "mine\n"),
+    ("sha256sum", 1, "after", OLD_SEED, 'echo mine >> "$TARGET"', OLD_SEED + "mine\n"),
     # Created after the destination was found absent: theirs is kept.
-    ("cp", None, 'echo user > "$TARGET"', "user\n"),
+    ("ln", 2, "before", None, 'echo user > "$TARGET"', "user\n"),
     # Recreated after a verified seed was moved aside: theirs is kept.
-    ("mv", OLD_SEED, 'echo new > "$TARGET"', "new\n"),
+    ("ln", 2, "before", OLD_SEED, '[ ! -e "$TARGET" ] && echo new > "$TARGET"', "new\n"),
+    # Publication failed with nothing in place: the old seed is restored.
+    ("ln", 2, "fail", OLD_SEED, ":", OLD_SEED),
 ])
-def test_helper_never_overwrites_a_concurrent_change(image, tmp_path, tool, initial, action, expected):
+def test_helper_never_overwrites_a_concurrent_change(image, tmp_path, tool, nth, when, initial, action, expected):
     paths, _ = image
     workspace = tmp_path / "project"
     workspace.mkdir()
@@ -86,12 +106,62 @@ def test_helper_never_overwrites_a_concurrent_change(image, tmp_path, tool, init
     if initial is not None:
         target.write_text(initial)
 
-    result = seed(paths, workspace, env=racing_env(tmp_path, tool, action, target))
+    result = seed(paths, workspace, env=racing_env(tmp_path, tool, nth, when, target, action))
 
     assert (result.returncode, result.stderr) == (0, "")
     assert (tmp_path / "interfered").exists()
     assert target.read_text() == expected
-    assert sorted(p.name for p in workspace.iterdir()) == ["AGENTS.md"]
+    assert entries(workspace) == ["AGENTS.md"]
+
+
+def test_helper_keeps_a_late_write_to_the_old_file_recoverable(image, tmp_path):
+    """An editor's open descriptor may write after the last check; keep that copy."""
+    paths, _ = image
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    target = workspace / "AGENTS.md"
+    target.write_text(OLD_SEED)
+    action = 'for f in "$TARGET".previous.*; do echo late >> "$f"; done'
+
+    result = seed(paths, workspace, env=racing_env(tmp_path, "ln", 2, "after", target, action))
+
+    assert result.returncode == 0
+    assert target.read_text() == CURRENT
+    recovery = [p for p in workspace.iterdir() if p.name.startswith("AGENTS.md.previous.")]
+    assert [p.read_text() for p in recovery] == [OLD_SEED + "late\n"]
+    assert len(entries(workspace)) == 2
+
+
+def test_helper_never_publishes_into_a_directory_that_appears(image, tmp_path):
+    paths, _ = image
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    target = workspace / "AGENTS.md"
+    target.write_text(OLD_SEED)
+
+    result = seed(paths, workspace, env=racing_env(tmp_path, "ln", 2, "before", target, 'mkdir "$TARGET"'))
+
+    assert result.returncode == 0
+    assert target.is_dir() and list(target.iterdir()) == []
+    assert entries(workspace) == ["AGENTS.md"]
+
+
+@pytest.mark.parametrize("initial", [None, OLD_SEED])
+def test_helper_does_nothing_without_hard_links(image, tmp_path, initial):
+    """Without an exclusive publish, no seed or refresh is safe."""
+    paths, _ = image
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    target = workspace / "AGENTS.md"
+    if initial is not None:
+        target.write_text(initial)
+
+    result = seed(paths, workspace, env=racing_env(tmp_path, "ln", 1, "fail", target))
+
+    assert (result.returncode, result.stderr) == (0, "")
+    assert entries(workspace) == ([] if initial is None else ["AGENTS.md"])
+    if initial is not None:
+        assert target.read_text() == OLD_SEED
 
 
 def test_helper_restores_a_symlink_swapped_in_after_the_check(image, tmp_path):
@@ -104,12 +174,12 @@ def test_helper_restores_a_symlink_swapped_in_after_the_check(image, tmp_path):
     shared.write_text(OLD_SEED)
     action = f'rm "$TARGET" && ln -s "{shared}" "$TARGET"'
 
-    result = seed(paths, workspace, env=racing_env(tmp_path, "sha256sum", action, target))
+    result = seed(paths, workspace, env=racing_env(tmp_path, "sha256sum", 1, "after", target, action))
 
     assert result.returncode == 0
     assert target.is_symlink() and os.readlink(target) == str(shared)
     assert shared.read_text() == OLD_SEED
-    assert sorted(p.name for p in workspace.iterdir()) == ["AGENTS.md"]
+    assert entries(workspace) == ["AGENTS.md"]
 
 
 @pytest.mark.parametrize("existing,expected", [
@@ -327,13 +397,30 @@ def _save_chat(workspace, directory):
     return warnings
 
 
-@pytest.mark.parametrize("call,replacement", [
-    # Saved between the first check and the rename: restored as edited.
-    (1, OLD_SEED + "mine\n"),
-    # Recreated after a verified seed was moved aside: theirs is kept.
-    (2, "new\n"),
-])
-def test_jupyter_ai_refresh_never_overwrites_a_concurrent_change(tmp_path, monkeypatch, call, replacement):
+def _racing_links(monkeypatch, workspace, nth, when, action=lambda: None):
+    """Patch os.link so its *nth* call runs *action* before/after, or fails.
+
+    os.link calls: 1 probes hard-link support, 2 publishes, 3 restores.
+    """
+    real, calls = os.link, []
+
+    def link(source, destination, *args, **kwargs):
+        calls.append(destination)
+        if len(calls) != nth:
+            return real(source, destination, *args, **kwargs)
+        if when == "fail":
+            raise PermissionError("injected link failure")
+        if when == "before":
+            action()
+        real(source, destination, *args, **kwargs)
+        if when == "after":
+            action()
+
+    monkeypatch.setattr(workspace.os, "link", link)
+    return calls
+
+
+def test_jupyter_ai_refresh_restores_an_edit_made_before_the_move(tmp_path, monkeypatch):
     workspace = _workspace_module(monkeypatch, tmp_path)
     project = tmp_path / "project"
     project.mkdir()
@@ -344,29 +431,71 @@ def test_jupyter_ai_refresh_never_overwrites_a_concurrent_change(tmp_path, monke
     def racing(path):
         result = real(path)
         calls.append(path)
-        if len(calls) == call:
-            target.write_text(replacement)
+        if len(calls) == 1:
+            target.write_text(OLD_SEED + "mine\n")
         return result
 
     monkeypatch.setattr(workspace, "_is_previous_seed", racing)
 
     assert _save_chat(workspace, project) == []
     assert len(calls) == 2
-    assert target.read_text() == replacement
-    assert sorted(p.name for p in project.iterdir()) == ["AGENTS.md"]
+    assert target.read_text() == OLD_SEED + "mine\n"
+    assert entries(project) == ["AGENTS.md"]
 
 
-def test_jupyter_ai_refresh_works_without_hard_links(tmp_path, monkeypatch):
+@pytest.mark.parametrize("when,expected", [
+    # Recreated after a verified seed was moved aside: theirs is kept.
+    ("before", "new\n"),
+    # Publication failed with nothing in place: the old seed is restored.
+    ("fail", OLD_SEED),
+])
+def test_jupyter_ai_refresh_never_overwrites_or_drops_at_publication(tmp_path, monkeypatch, when, expected):
+    workspace = _workspace_module(monkeypatch, tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "AGENTS.md"
+    target.write_text(OLD_SEED)
+
+    def recreate():
+        assert not os.path.lexists(target)
+        target.write_text("new\n")
+
+    calls = _racing_links(monkeypatch, workspace, 2, when, recreate)
+
+    assert _save_chat(workspace, project) == []
+    assert len(calls) >= 2
+    assert target.read_text() == expected
+    assert entries(project) == ["AGENTS.md"]
+
+
+def test_jupyter_ai_refresh_keeps_a_late_write_recoverable(tmp_path, monkeypatch):
+    workspace = _workspace_module(monkeypatch, tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "AGENTS.md"
+    target.write_text(OLD_SEED)
+
+    def late_write():
+        for aside in project.glob("AGENTS.md.previous.*"):
+            with aside.open("a") as handle:
+                handle.write("late\n")
+
+    _racing_links(monkeypatch, workspace, 2, "after", late_write)
+
+    assert _save_chat(workspace, project) == []
+    assert target.read_text() == CURRENT
+    recovery = list(project.glob("AGENTS.md.previous.*"))
+    assert [p.read_text() for p in recovery] == [OLD_SEED + "late\n"]
+    assert len(entries(project)) == 2
+
+
+def test_jupyter_ai_refresh_does_nothing_without_hard_links(tmp_path, monkeypatch):
     workspace = _workspace_module(monkeypatch, tmp_path)
     project = tmp_path / "project"
     project.mkdir()
     (project / "AGENTS.md").write_text(OLD_SEED)
-
-    def no_links(*_args, **_kwargs):
-        raise PermissionError("hard links unsupported")
-
-    monkeypatch.setattr(workspace.os, "link", no_links)
+    _racing_links(monkeypatch, workspace, 1, "fail")
 
     assert _save_chat(workspace, project) == []
-    assert (project / "AGENTS.md").read_text() == CURRENT
-    assert sorted(p.name for p in project.iterdir()) == ["AGENTS.md"]
+    assert (project / "AGENTS.md").read_text() == OLD_SEED
+    assert entries(project) == ["AGENTS.md"]

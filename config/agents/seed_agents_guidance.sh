@@ -9,10 +9,14 @@
 # fail-open: an unwritable workspace or a missing image file must never stop
 # the agent that calls this from starting.
 #
-# Nothing is ever replaced on the strength of an earlier look: a refresh first
-# renames the destination aside, verifies what it actually moved, and only
-# then publishes the new copy with an exclusive link, so a file the user saved
-# or created meanwhile is restored or kept instead of being overwritten.
+# Publication is always an exclusive hard link (`ln -PT`), which never
+# replaces anything; where hard links are unsupported nothing is seeded or
+# refreshed. A refresh renames the old file aside and verifies what it
+# actually moved, so a file saved, created or swapped in meanwhile is restored
+# or kept. The aside copy is deleted only once the new guidance is published
+# and the copy is still unedited; otherwise it stays beside the destination as
+# DESTINATION.previous.XXXXXX, so a late write through an editor's open file
+# remains recoverable.
 
 guidance=/opt/AGENTS.md
 previous=/opt/neurodesktop/agents_previous_seeds.sha256
@@ -25,14 +29,10 @@ is_previous_seed() {
     grep -qxF "${digest%% *}" "$previous" 2>/dev/null
 }
 
-# Move $1 to $2 only if $2 does not exist. A hard link is the exclusive,
-# atomic publish; a filesystem without links falls back to a checked rename.
+# Move $1 to $2 only if nothing exists at $2; -T never descends into a
+# directory found there.
 publish() {
-    if ln -P "$1" "$2" 2>/dev/null; then
-        rm -f "$1"
-        return 0
-    fi
-    [ -e "$2" ] || [ -L "$2" ] || mv "$1" "$2" 2>/dev/null
+    ln -PT "$1" "$2" 2>/dev/null && rm -f "$1"
 }
 
 [ -r "$guidance" ] || exit 0
@@ -44,31 +44,44 @@ else
 fi
 
 temporary=$(mktemp "${destination}.XXXXXX" 2>/dev/null) || exit 0
-if ! cp "$guidance" "$temporary" 2>/dev/null || ! chmod 0644 "$temporary" 2>/dev/null; then
+if ! cp "$guidance" "$temporary" 2>/dev/null || ! chmod 0644 "$temporary" 2>/dev/null ||
+    ! ln -PT "$temporary" "$temporary.link" 2>/dev/null; then
+    # Unwritable, or no hard links: nothing can be published exclusively.
+    rm -f "$temporary" "$temporary.link"
+    exit 0
+fi
+rm -f "$temporary.link"
+
+if [ -z "$refresh" ]; then
+    publish "$temporary" "$destination" || rm -f "$temporary"
+    exit 0
+fi
+
+aside=$(mktemp "${destination}.previous.XXXXXX" 2>/dev/null) || {
+    rm -f "$temporary"
+    exit 0
+}
+if ! mv -f "$destination" "$aside" 2>/dev/null; then
+    rm -f "$temporary" "$aside"
+    exit 0
+fi
+if ! is_previous_seed "$aside"; then
+    # Changed after the first look: put the user's file back. If something
+    # new took its place, the aside copy stays for recovery.
+    publish "$aside" "$destination" || true
     rm -f "$temporary"
     exit 0
 fi
 
-if [ -n "$refresh" ]; then
-    aside=$(mktemp "${destination}.previous.XXXXXX" 2>/dev/null) || {
-        rm -f "$temporary"
-        exit 0
-    }
-    if ! mv -f "$destination" "$aside" 2>/dev/null; then
-        rm -f "$temporary" "$aside"
-        exit 0
+if publish "$temporary" "$destination" || [ -e "$destination" ] || [ -L "$destination" ]; then
+    # Published, or someone else's file now stands there. Drop the old seed
+    # only while it is still unedited.
+    if is_previous_seed "$aside"; then
+        rm -f "$aside"
     fi
-    if ! is_previous_seed "$aside"; then
-        # Changed after the first look: put the user's file back untouched.
-        # If something new took its place, keep both rather than lose either.
-        publish "$aside" "$destination" || true
-        rm -f "$temporary"
-        exit 0
-    fi
-    rm -f "$aside"
+else
+    # Publication failed with nothing in place: put the old seed back.
+    publish "$aside" "$destination" || true
 fi
-
-# Someone may have created the destination meanwhile; theirs wins.
-publish "$temporary" "$destination" || true
-rm -f "$temporary" 2>/dev/null
+rm -f "$temporary"
 exit 0

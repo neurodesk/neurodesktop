@@ -25,9 +25,12 @@ copies the guidance when the file is absent and replaces an existing file only
 when its SHA-256 matches an earlier shipped revision listed in
 [`agents_previous_seeds.sha256`](../../config/agents/agents_previous_seeds.sha256),
 so unedited seeds follow image upgrades while project edits, symlinks, and
-unrelated files stay untouched. A refresh renames the old file aside, checks
-what it actually moved, and publishes the new copy with an exclusive link, so a
-file saved or created meanwhile is restored or kept rather than overwritten.
+unrelated files stay untouched. Every publish is an exclusive hard link, so
+nothing is seeded or refreshed on a filesystem without hard links. A refresh
+renames the old file aside, checks what it actually moved, and deletes it only
+after publishing while it is still unedited; a file saved, created or swapped
+in meanwhile is restored or kept, and a late write through an editor's open
+file survives as `AGENTS.md.previous.*` beside the destination.
 Changing `config/agents/AGENTS.md` must add the
 outgoing revision's digest; a unit test checks the list against git history.
 The contract keeps
