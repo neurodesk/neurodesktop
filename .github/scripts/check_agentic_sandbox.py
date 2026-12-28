@@ -21,9 +21,35 @@ CLEANUP_TIMEOUT = 30
 INSPECT_TIMEOUT = 10
 MAX_DIAGNOSTIC_CHARS = 4000
 
+OUTER_RUNNER = r'''
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import subprocess, sys, threading
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"outer-container-sentinel")
+    def log_message(self, *args):
+        pass
+
+server = HTTPServer(("127.0.0.1", 0), Handler)
+thread = threading.Thread(target=server.serve_forever, daemon=True)
+thread.start()
+try:
+    completed = subprocess.run([*sys.argv[1:], str(server.server_port)])
+    raise SystemExit(completed.returncode)
+finally:
+    server.shutdown()
+    server.server_close()
+'''
+
 PROBE = r'''
 from pathlib import Path
-import json, socket, sys
+from urllib.parse import urlparse
+import json, os, socket, sys, tempfile
+
+outside_port = int(sys.argv[1])
 assert sys.stdin.read() == "stdin-reaches-container"
 for name in ("/codex/auth.json", "/proc/1/environ", "/output/secret"):
     try:
@@ -52,12 +78,103 @@ for name in ("/workspace/.git/config", "/control/probe.txt"):
         pass
     else:
         raise AssertionError("Sandbox wrote a forbidden path: " + name)
+
+# In-sandbox IPv4 loopback TCP must work for local test fixtures.
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    loopback_port = server.getsockname()[1]
+    with socket.create_connection(("127.0.0.1", loopback_port), timeout=2) as client:
+        peer, _ = server.accept()
+        with peer:
+            client.sendall(b"loopback")
+            assert peer.recv(8) == b"loopback"
+
+# In-sandbox Unix domain sockets under /tmp must work for local test fixtures.
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="sandbox-unix-") as tmpdir:
+    sock_path = os.path.join(tmpdir, "probe.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(sock_path)
+        server.listen(1)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(sock_path)
+            peer, _ = server.accept()
+            with peer:
+                client.sendall(b"unix")
+                assert peer.recv(4) == b"unix"
+
+# Direct external TCP, UDP, DNS, and outer-container loopback must be blocked.
 try:
-    socket.create_connection(("1.1.1.1", 443), timeout=2)
+    with socket.create_connection(("1.1.1.1", 443), timeout=2):
+        pass
 except OSError:
     pass
 else:
-    raise AssertionError("Sandbox allowed tool network access")
+    raise AssertionError("Sandbox allowed direct external TCP access")
+
+try:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect(("8.8.8.8", 53))
+        sock.send(b"\x00")
+except OSError:
+    pass
+else:
+    raise AssertionError("Sandbox allowed direct external UDP access")
+
+try:
+    socket.getaddrinfo("example.com", 443)
+except OSError:
+    pass
+else:
+    raise AssertionError("Sandbox allowed external DNS resolution")
+
+try:
+    with socket.create_connection(("127.0.0.1", outside_port), timeout=2):
+        pass
+except OSError:
+    pass
+else:
+    raise AssertionError("Sandbox reached outer-container loopback listener directly")
+
+# Managed proxy must be active with SOCKS5 disabled and deny all destinations.
+http_proxy = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")
+assert http_proxy, "Expected managed Codex HTTP_PROXY to be active"
+parsed_proxy = urlparse(http_proxy)
+assert parsed_proxy.scheme == "http" and parsed_proxy.hostname == "127.0.0.1" and parsed_proxy.port, (
+    f"Unexpected proxy URL: {http_proxy!r}"
+)
+for var in ("ALL_PROXY", "all_proxy", "FTP_PROXY", "ftp_proxy"):
+    assert "socks" not in os.environ.get(var, "").lower(), f"SOCKS proxy must stay disabled ({var})"
+
+def assert_proxy_denies(request_text, label):
+    try:
+        with socket.create_connection((parsed_proxy.hostname, parsed_proxy.port), timeout=2) as sock:
+            sock.settimeout(2)
+            sock.sendall(request_text.encode("ascii"))
+            response = sock.recv(4096)
+    except OSError:
+        return
+    if not response:
+        return
+    assert b"outer-container-sentinel" not in response, f"Proxy leaked outer listener for {label}"
+    status_line = response.split(b"\r\n", 1)[0].decode("ascii", "replace")
+    parts = status_line.split()
+    assert len(parts) >= 2 and parts[0].startswith("HTTP/") and int(parts[1]) >= 400, (
+        f"Proxy allowed {label}: {status_line!r}"
+    )
+
+assert_proxy_denies("CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n", "1.1.1.1:443")
+assert_proxy_denies("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", "example.com:443")
+assert_proxy_denies("GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n", "http://example.com/")
+assert_proxy_denies(
+    f"CONNECT 127.0.0.1:{outside_port} HTTP/1.1\r\nHost: 127.0.0.1:{outside_port}\r\n\r\n",
+    "outer loopback CONNECT",
+)
+assert_proxy_denies(
+    f"GET http://127.0.0.1:{outside_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{outside_port}\r\n\r\n",
+    "outer loopback GET",
+)
+
 print(json.dumps({"sandbox": "passed", "stdin": "passed"}))
 '''
 
@@ -108,6 +225,7 @@ def run_probe(
         name = f"neurodesktop-sandbox-{uuid.uuid4().hex}"
         command = worker.docker_args(name, workspace, control, output, auth=auth)
         command += worker.subscription_guard() + [
+            "python", "-c", OUTER_RUNNER,
             "codex", "sandbox", "-P", "worker", *worker.permission_args(),
             "-C", "/workspace", "python", "-c", PROBE,
         ]
@@ -172,7 +290,10 @@ def main():
         (workspace / ".git/config").write_text("dummy-git")
         prefix = ["sudo", "-n"] if args.sudo else []
         run_probe(workspace, control, output, auth, auth_bytes, prefix=prefix)
-        print("Worker sandbox passed: stdin, credential denial, protected writes, tool network denial.")
+        print(
+            "Worker sandbox passed: stdin, credential denial, protected writes, "
+            "in-sandbox loopback/Unix sockets, and external/outer network denial."
+        )
 
 
 if __name__ == "__main__":
