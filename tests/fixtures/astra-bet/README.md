@@ -43,7 +43,7 @@ renders without shipping neuroimaging data or an FSL environment:
   you execute anything; `astra validate` checks the specification, not the
   existence of the commands it names.
 - for plain `sbatch` runs with `neurodesk-astra-provenance check`, declare the
-  actual software pin in `tags:` (e.g. `tags: ["neurodesk:fsl/6.0.7.22"]`)
+  actual software pin in `tags:` (e.g. `tags: ["neurodesk:fsl/6.0.7.24"]`)
   after inspecting the tool you run. For Lightcone module execution, commit the
   exact pins in `[tool.neurodesk.lightcone]`; see
   [the native execution guide](../../../docs/architecture/astra.md).

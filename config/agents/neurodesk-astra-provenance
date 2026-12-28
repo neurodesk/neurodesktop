@@ -486,7 +486,7 @@ def check(args):
         if not declared:
             problems.append(
                 f"{output_id}: the specification names no software. Declare "
-                "a software tag in tags: (e.g. neurodesk:fsl/6.0.7.22) on the "
+                "a software tag in tags: (e.g. neurodesk:fsl/6.0.7.24) on the "
                 "output or analysis, or [tool.neurodesk.lightcone].modules in pyproject.toml."
             )
             continue
