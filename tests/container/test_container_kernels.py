@@ -7,8 +7,9 @@ import time
 
 import pytest
 
-MODULE = "fsl/6.0.7.22"
-KERNEL = "neurodesk-fsl-6.0.7.22"
+FSL_VERSION = "6.0.7.24"
+MODULE = f"fsl/{FSL_VERSION}"
+KERNEL = f"neurodesk-fsl-{FSL_VERSION}"
 
 
 @pytest.fixture
@@ -35,7 +36,7 @@ def test_container_kernel_runs_interrupts_and_is_removed(kernel_data_dir):
     assert added.returncode == 0, added.stdout + added.stderr
     spec = json.loads((kernel_data_dir / "kernels" / KERNEL / "kernel.json").read_text())
     assert spec["argv"][0] == "/opt/neurodesktop/kernel_wrapper.sh"
-    assert spec["argv"][1].startswith("/cvmfs/neurodesk.ardc.edu.au/containers/fsl_6.0.7.22_")
+    assert spec["argv"][1].startswith(f"/cvmfs/neurodesk.ardc.edu.au/containers/fsl_{FSL_VERSION}_")
 
     manager, client = jupyter_client.manager.start_new_kernel(
         kernel_name=KERNEL, startup_timeout=300)
@@ -47,8 +48,8 @@ def test_container_kernel_runs_interrupts_and_is_removed(kernel_data_dir):
             timeout=120)
         assert reply["content"]["status"] == "ok"
         executable, fsldir = "".join(output).split()
-        assert executable.startswith("/opt/fsl-6.0.7.22/"), executable
-        assert fsldir == "/opt/fsl-6.0.7.22"
+        assert executable.startswith(f"/opt/fsl-{FSL_VERSION}/"), executable
+        assert fsldir == f"/opt/fsl-{FSL_VERSION}"
 
         # Jupyter interrupts the kernel's process group; the signal has to
         # cross the wrapper and Apptainer to reach the container's Python.
@@ -80,24 +81,25 @@ def test_container_kernel_runs_interrupts_and_is_removed(kernel_data_dir):
 
 
 def test_container_python_without_ipykernel_is_refused(kernel_data_dir):
-    refused = neurodesk_kernel("add", "datalad/1.7.2")
+    refused = neurodesk_kernel("add", "datalad/1.8.0")
     assert refused.returncode == 1
     assert "ipykernel is not installed in the container" in refused.stderr
     # The container's Python must have started: a runtime failure is not this.
     assert re.search(
-        r"/cvmfs/neurodesk\.ardc\.edu\.au/containers/datalad_1\.7\.2_\d+/python3: "
+        r"/cvmfs/neurodesk\.ardc\.edu\.au/containers/datalad_1\.8\.0_\d+/python3: "
         r"Python 3\.\d+ runs, but importing ipykernel failed: No module named",
         refused.stderr), refused.stderr
     assert not (kernel_data_dir / "kernels").exists()
 
 
 def test_tcl_only_modulefile_registers(kernel_data_dir):
-    # fsl/6.0.7.16 ships only a Tcl modulefile, which Lmod renders differently.
+    # fsl/6.0.6.4 ships only a Tcl modulefile, which Lmod renders differently.
     modulefiles = "/cvmfs/neurodesk.ardc.edu.au/neurodesk-modules/arterial_spin_labelling/fsl"
-    assert os.path.isfile(f"{modulefiles}/6.0.7.16")
-    assert not os.path.exists(f"{modulefiles}/6.0.7.16.lua")
-    added = neurodesk_kernel("add", "fsl/6.0.7.16")
+    assert os.path.isfile(f"{modulefiles}/6.0.6.4")
+    assert not os.path.exists(f"{modulefiles}/6.0.6.4.lua")
+    # This build exposes its Python interpreter through fslpython.
+    added = neurodesk_kernel("add", "fsl/6.0.6.4", "--python", "fslpython")
     assert added.returncode == 0, added.stdout + added.stderr
     spec = json.loads(
-        (kernel_data_dir / "kernels" / "neurodesk-fsl-6.0.7.16" / "kernel.json").read_text())
-    assert spec["argv"][1] == "/cvmfs/neurodesk.ardc.edu.au/containers/fsl_6.0.7.16_20250131/python3"
+        (kernel_data_dir / "kernels" / "neurodesk-fsl-6.0.6.4" / "kernel.json").read_text())
+    assert spec["argv"][1] == "/cvmfs/neurodesk.ardc.edu.au/containers/fsl_6.0.6.4_20230618/fslpython"

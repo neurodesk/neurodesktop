@@ -317,7 +317,8 @@ def run(url, token, notebook, output_name, timeout, evidence):
 
 def science_notebook():
     sources = [
-        'import module\nawait module.load("fsl/6.0.7.16")',
+        'import module, os\nfsl = "fsl/6.0.7.24"\nawait module.load(fsl)\n'
+        'assert fsl in os.environ.get("LOADEDMODULES", "").split(":"), f"Could not load {fsl}"',
         'import tempfile, pathlib, urllib.request, shutil, subprocess\n'
         'work = pathlib.Path(tempfile.mkdtemp(prefix="neurodesktop-bet-"))\n'
         'archive = work / "preCourse.tar.gz"\n'
