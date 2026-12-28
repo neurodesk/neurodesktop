@@ -24,7 +24,8 @@ USER_TOKEN=... python scripts/check_fsl_notebook.py \
 
 The scheduled **JupyterHub Notebook Testing (All instances)** workflow runs this
 self-contained phantom so hub health checks do not depend on downloading external
-course archives from `fsl.fmrib.ox.ac.uk`. Invoking `scripts/check_fsl_notebook.py`
+course archives from `fsl.fmrib.ox.ac.uk`. The weekly **Test FSL course download**
+workflow checks that archive separately. Invoking `scripts/check_fsl_notebook.py`
 without `--notebook` still runs the official FSL course structural MRI check
 instead. Its general numerical checks require finite, aligned NIfTI images,
 a binary nondegenerate mask, and brain values equal to input times mask.
