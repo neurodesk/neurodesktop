@@ -99,7 +99,7 @@ def profile(root: Path, *, committed: bool = False) -> ModuleProfile | None:
         or len(set(modules)) != len(modules)
     ):
         raise ProjectError(
-            "modules must be unique exact tool/version pins, e.g. fsl/6.0.7.22"
+            "modules must be unique exact tool/version pins, e.g. fsl/6.0.7.24"
         )
     if "image" in tool.get("lightcone", {}):
         raise ProjectError(
