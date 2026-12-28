@@ -82,6 +82,24 @@ def run_notebook(server, tmp_path, source):
     return run_cells(server, tmp_path, [source])
 
 
+@pytest.mark.parametrize('notebook', ['phantom', 'course'])
+def test_missing_fsl_fails_in_the_module_cell(server, tmp_path, notebook):
+    if notebook == 'phantom':
+        path = repo_path('tests/container/fixtures/fsl-bet/anatomical-phantom.ipynb')
+        case = json.loads(path.read_text())
+    else:
+        case = _load_cli_module().science_notebook()
+    # The notebook loader can report an unknown version without raising.
+    setup = """import os, sys, types
+async def load(name):
+    os.environ['LOADEDMODULES'] = name + '0'
+    return 'unknown module'
+sys.modules['module'] = types.SimpleNamespace(load=load)"""
+    result = run_cells(server, tmp_path, [setup, case['cells'][0]['source']])
+    assert result.returncode == 1
+    assert 'cell 2 failed: AssertionError: Could not load fsl/' in result.stderr
+
+
 def test_failed_command_cannot_pass_by_printing_success(server, tmp_path):
     result = run_notebook(server, tmp_path,
         "import subprocess\nprint('All steps completed structural_brain')\n"

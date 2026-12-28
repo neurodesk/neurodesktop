@@ -4,7 +4,7 @@ description: The astra/lc command-line tools, Lightcone agent skills and hooks
   for the bundled coding agents, and the read-only provenance viewer
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-19"
+last-reviewed: "2026-12-27"
 ---
 
 # ASTRA integration
@@ -69,7 +69,7 @@ the two paths:
   digest, hostname, and Slurm job ID. `check` resolves the ASTRA 0.1 analysis
   (via `astra.api.resolve()`, falling back to YAML walking for legacy 0.0.x or
   non-git specs) and compares each executable output's software declaration in
-  `tags:` (for example `tags: ["neurodesk:fsl/6.0.7.22"]`), legacy `container:`,
+  `tags:` (for example `tags: ["neurodesk:fsl/6.0.7.24"]`), legacy `container:`,
   or `[tool.neurodesk.lightcone].modules` against the sidecars. Version tokens
   are compared whole, so `2.5.1` does not satisfy `12.5.10`.
 - **Lightcone runs:** do not run `neurodesk-astra-provenance publish` inside a
@@ -108,7 +108,7 @@ evidence.
 ```toml
 [tool.neurodesk.lightcone]
 execution = "modules"
-modules = ["fsl/6.0.7.22"]
+modules = ["fsl/6.0.7.24"]
 ```
 
 ```bash
