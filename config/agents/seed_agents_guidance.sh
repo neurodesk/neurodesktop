@@ -15,8 +15,9 @@
 # actually moved, so a file saved, created or swapped in meanwhile is restored
 # or kept. The aside copy is deleted only once the new guidance is published
 # and the copy is still unedited; otherwise it stays beside the destination as
-# DESTINATION.previous.XXXXXX, so a late write through an editor's open file
-# remains recoverable.
+# DESTINATION.previous.XXXXXX. This recovers edits made through an editor's
+# open file up to that final check; a write landing between that check and the
+# unlink can still be lost, since closing that window needs cooperative locking.
 
 guidance=/opt/AGENTS.md
 previous=/opt/neurodesktop/agents_previous_seeds.sha256
@@ -47,7 +48,8 @@ temporary=$(mktemp "${destination}.XXXXXX" 2>/dev/null) || exit 0
 if ! cp "$guidance" "$temporary" 2>/dev/null || ! chmod 0644 "$temporary" 2>/dev/null ||
     ! ln -PT "$temporary" "$temporary.link" 2>/dev/null; then
     # Unwritable, or no hard links: nothing can be published exclusively.
-    rm -f "$temporary" "$temporary.link"
+    # A pre-existing .link path is not ours, so leave it alone.
+    rm -f "$temporary"
     exit 0
 fi
 rm -f "$temporary.link"

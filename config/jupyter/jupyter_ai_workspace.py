@@ -87,7 +87,9 @@ def _refresh_previous_seed(destination: Path, guidance: bytes) -> None:
         try:
             os.link(temporary, probe)
         except OSError:
-            return  # No hard links: nothing can be published exclusively.
+            # No hard links: nothing can be published exclusively. A
+            # pre-existing probe path is not ours, so leave it alone.
+            return
         probe.unlink()
         os.rename(destination, aside)
         if not _is_previous_seed(aside):
@@ -105,7 +107,6 @@ def _refresh_previous_seed(destination: Path, guidance: bytes) -> None:
             _publish(aside, destination)
     finally:
         temporary.unlink(missing_ok=True)
-        probe.unlink(missing_ok=True)
 
 
 def seed_agents_on_chat_save(

@@ -25,12 +25,16 @@ copies the guidance when the file is absent and replaces an existing file only
 when its SHA-256 matches an earlier shipped revision listed in
 [`agents_previous_seeds.sha256`](../../config/agents/agents_previous_seeds.sha256),
 so unedited seeds follow image upgrades while project edits, symlinks, and
-unrelated files stay untouched. Every publish is an exclusive hard link, so
-nothing is seeded or refreshed on a filesystem without hard links. A refresh
-renames the old file aside, checks what it actually moved, and deletes it only
-after publishing while it is still unedited; a file saved, created or swapped
-in meanwhile is restored or kept, and a late write through an editor's open
-file survives as `AGENTS.md.previous.*` beside the destination.
+unrelated files stay untouched. The shell helper publishes only by exclusive
+hard link, so it neither seeds nor refreshes on a filesystem without hard links.
+The Jupyter AI hook creates an absent file with an exclusive `O_EXCL` write and
+uses the same hard-link rule only for refreshes. A refresh renames the old file
+aside, checks what it actually moved, and deletes it only after publishing
+while it is still unedited, so a file saved, created or swapped in meanwhile is
+restored or kept. An edit written through an editor's open file before that
+final check survives as `AGENTS.md.previous.*` beside the destination; a write
+landing between the final check and the deletion can still be lost, because
+closing that window would need cooperative locking.
 Changing `config/agents/AGENTS.md` must add the
 outgoing revision's digest; a unit test checks the list against git history.
 The contract keeps

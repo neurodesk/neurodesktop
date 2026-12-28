@@ -499,3 +499,20 @@ def test_jupyter_ai_refresh_does_nothing_without_hard_links(tmp_path, monkeypatc
     assert _save_chat(workspace, project) == []
     assert (project / "AGENTS.md").read_text() == OLD_SEED
     assert entries(project) == ["AGENTS.md"]
+
+
+def test_helper_leaves_a_foreign_probe_path_alone(image, tmp_path):
+    """A failed link probe must not delete a file it did not create."""
+    paths, _ = image
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    target = workspace / "AGENTS.md"
+    target.write_text(OLD_SEED)
+    action = 'for f in "$TARGET".*; do echo foreign > "$f.link"; done'
+
+    result = seed(paths, workspace, env=racing_env(tmp_path, "ln", 1, "before", target, action))
+
+    assert result.returncode == 0
+    foreign = [p for p in workspace.iterdir() if p.name.endswith(".link")]
+    assert [p.read_text() for p in foreign] == ["foreign\n"]
+    assert target.read_text() == OLD_SEED
