@@ -38,10 +38,9 @@ load_br_mcp_token_from_bashrc() {
     fi
 }
 
-# Copy AGENTS.md from /opt to current directory as AGENTS.md (Codex uses AGENTS.md)
-if [ ! -f ./AGENTS.md ]; then
-    cp /opt/AGENTS.md ./AGENTS.md
-fi
+# Seed /opt/AGENTS.md as ./AGENTS.md (Codex reads AGENTS.md), refreshing an
+# unedited copy of an earlier image revision.
+/opt/neurodesktop/seed_agents_guidance.sh ./AGENTS.md
 
 # Ensure ~/.codex/config.toml exists, seeding it from the baked-in default if
 # the user hasn't created one yet. Codex CLI only reads TOML from CODEX_HOME —

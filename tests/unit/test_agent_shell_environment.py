@@ -26,6 +26,7 @@ def image(tmp_path):
             "/usr/bin/codex",
             "/usr/bin/opencode",
             "/opt/jovyan_defaults/.local/bin/claude",
+            "/opt/neurodesktop/agents_previous_seeds.sha256",
         ])
     }
 
@@ -229,6 +230,30 @@ def test_preflight_reports_live_capacity_and_preserves_project_guidance(image, t
     assert "AGENTS.md differs" in result.stdout
     assert "local* 4 15002" in result.stdout
     assert project.read_text() == "Keep my analysis instructions.\n"
+
+
+def test_preflight_names_an_unedited_earlier_seed(image, tmp_path):
+    """An outdated seed is not a project edit; say which guidance to follow."""
+    import hashlib
+
+    paths, install = image
+    preflight = install("config/agents/neurodesk-agent-preflight", tmp_path / "preflight")
+    for tool, script in [("timeout", 'shift\nexec "$@"'), ("sinfo", "echo local")]:
+        (tmp_path / tool).write_text(f"#!/bin/sh\n{script}\n")
+        (tmp_path / tool).chmod(0o755)
+    stale = "Environment guidance revision: earlier\n"
+    paths["/opt/neurodesktop/agents_previous_seeds.sha256"].write_text(
+        hashlib.sha256(stale.encode()).hexdigest() + "\n"
+    )
+    (tmp_path / "AGENTS.md").write_text(stale)
+    (tmp_path / "CLAUDE.md").write_text(stale + "Project rule.\n")
+
+    result = run(str(preflight), tmp_path, PATH=f'{tmp_path}:{os.environ["PATH"]}')
+
+    assert result.returncode == 0, result.stderr
+    assert "AGENTS.md is an unedited copy of earlier installed guidance" in result.stdout
+    assert "CLAUDE.md differs from installed guidance; preserve project edits" in result.stdout
+    assert (tmp_path / "AGENTS.md").read_text() == stale
 
 
 def test_shared_shell_assets_ship_in_image():

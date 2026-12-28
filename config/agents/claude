@@ -1,6 +1,6 @@
 #!/bin/bash
 # Claude Code wrapper script
-# Copies ~/AGENTS.md and settings.local.json to current directory, then starts Claude Code
+# Seeds /opt/AGENTS.md as CLAUDE.md and settings.local.json in the current directory, then starts Claude Code
 
 CLAUDE_DEFAULT_MCP_CONFIG="/opt/jovyan_defaults/.claude/mcp_config.json"
 
@@ -43,10 +43,9 @@ load_br_mcp_token_from_bashrc() {
 # leaving the explicit `claude update` command available for persistent homes.
 export DISABLE_AUTOUPDATER=1
 
-# Copy AGENTS.md from home directory to current directory as CLAUDE.md
-if [ ! -f ./CLAUDE.md ]; then
-    cp /opt/AGENTS.md ./CLAUDE.md
-fi
+# Seed /opt/AGENTS.md as ./CLAUDE.md, refreshing an unedited copy of an earlier
+# image revision.
+/opt/neurodesktop/seed_agents_guidance.sh ./CLAUDE.md
 
 # Copy settings.local.json from home directory to current directory's .claude folder
 if [ ! -f ./.claude/settings.local.json ]; then

@@ -446,7 +446,9 @@ T3 discovers provider commands through
 [`config/agents/t3-provider-bin`](../../config/agents/t3-provider-bin/). These
 quiet launchers call the selected Codex, Claude, and OpenCode binaries
 without the interactive Neurodesktop wrapper output. The Codex launcher still
-copies `/opt/AGENTS.md` into a project when `AGENTS.md` is absent. The OpenCode
+seeds `/opt/AGENTS.md` into its working directory through the shared
+[guidance seed](coding-agents.md#analysis-workspace-contract), which also
+refreshes an unedited earlier seed such as the one T3's probe leaves in `$HOME`. The OpenCode
 launcher exports `NEURODESK_API_KEY` from `~/.bashrc` when the environment
 lacks it. The interactive wrapper stores that key there, T3 execs the launcher
 without a login shell, and the image's default OpenCode provider authenticates

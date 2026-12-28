@@ -8,13 +8,17 @@ contents hook provides the equivalent editable ``AGENTS.md`` seed.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import stat
+import tempfile
 from pathlib import Path
 from typing import Any
 
 
 AGENTS_SOURCE = Path("/opt/AGENTS.md")
 AGENTS_FILENAME = "AGENTS.md"
+PREVIOUS_SEEDS = Path("/opt/neurodesktop/agents_previous_seeds.sha256")
 
 
 def _warn(contents_manager: Any, error: OSError) -> None:
@@ -28,13 +32,50 @@ def _warn(contents_manager: Any, error: OSError) -> None:
         )
 
 
+def _is_previous_seed(path: Path) -> bool:
+    """Whether *path* is an unedited copy of an earlier image revision."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return False
+        digests = {
+            line.strip()
+            for line in PREVIOUS_SEEDS.read_text(encoding="ascii").splitlines()
+            if line.strip() and not line.startswith("#")
+        }
+        return hashlib.sha256(path.read_bytes()).hexdigest() in digests
+    except (OSError, ValueError):
+        return False
+
+
+def _refresh_previous_seed(destination: Path, guidance: bytes) -> None:
+    """Atomically replace an unedited earlier seed with current guidance."""
+    if not _is_previous_seed(destination):
+        return
+    file_descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{AGENTS_FILENAME}.", dir=destination.parent
+    )
+    try:
+        with os.fdopen(file_descriptor, "wb") as temporary_file:
+            temporary_file.write(guidance)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, destination)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
 def seed_agents_on_chat_save(
     *, os_path: str, model: dict[str, Any], contents_manager: Any
 ) -> None:
     """Copy the Neurodesktop guidance beside a newly saved ``.chat`` file.
 
     The destination is created exclusively so simultaneous chat creations
-    cannot overwrite each other or a project-authored ``AGENTS.md``. Seeding
+    cannot overwrite each other or a project-authored ``AGENTS.md``. An
+    existing file is replaced only when it is byte-identical to an earlier
+    image revision, so outdated unedited seeds pick up current guidance. Seeding
     is deliberately fail-open: the chat remains usable if the image seed is
     unexpectedly unavailable or its workspace is not writable.
     """
@@ -61,6 +102,10 @@ def seed_agents_on_chat_save(
             file_descriptor = None
             destination_file.write(guidance)
     except FileExistsError:
+        try:
+            _refresh_previous_seed(destination, guidance)
+        except OSError as error:
+            _warn(contents_manager, error)
         return
     except OSError as error:
         if file_descriptor is not None:
