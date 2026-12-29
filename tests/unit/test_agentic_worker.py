@@ -768,6 +768,228 @@ def test_candidate_rejects_output_inside_checkout(worker, candidate):
     assert not state["calls"]
 
 
+@pytest.mark.parametrize(("returncode", "stderr", "expected"), [
+    (
+        1,
+        "OpenAI Codex v0.168.0\nERROR: Quota exceeded. Check your plan and billing details.\n",
+        "OpenAI API quota exceeded",
+    ),
+    (
+        1,
+        (
+            "OpenAI Codex v0.168.0\n"
+            "ERROR: unexpected status 401 Unauthorized: You have insufficient permissions "
+            "for this operation. Missing scopes: api.responses.write., url: https://api.openai.com/v1/responses\n"
+        ),
+        "lacks required OpenAI API scopes or project permissions",
+    ),
+    (
+        1,
+        (
+            "OpenAI Codex v0.168.0\n"
+            "ERROR: unexpected status 401 Unauthorized: Incorrect API key provided: sk-test***xxxx, "
+            "url: https://api.openai.com/v1/responses, auth error: 401, auth error code: invalid_api_key\n"
+        ),
+        "HTTP 401 Unauthorized",
+    ),
+    (
+        1,
+        "OpenAI Codex v0.168.0\nERROR: The model `gpt-5.6-sol` does not exist or you do not have access to it.\n",
+        "model does not exist or is not accessible",
+    ),
+    (
+        1,
+        "OpenAI Codex v0.168.0\nERROR: Project does not have access to model `gpt-5.6-sol`\n",
+        "model does not exist or is not accessible",
+    ),
+    (
+        1,
+        (
+            "OpenAI Codex v0.168.0\n"
+            "ERROR: unexpected status 403 Forbidden: Your organization must be verified to use "
+            "the model `gpt-5.6-sol`., url: https://api.openai.com/v1/responses\n"
+        ),
+        "organization must be verified",
+    ),
+    (
+        1,
+        "OpenAI Codex v0.168.0\nERROR: unexpected status 403 Forbidden: Access denied, url: https://api.openai.com/v1/responses\n",
+        "HTTP 403 Forbidden",
+    ),
+    (
+        1,
+        "OpenAI Codex v0.168.0\nERROR: exceeded retry limit, last status: 429 Too Many Requests\n",
+        "rate limit exceeded (HTTP 429)",
+    ),
+    (
+        1,
+        (
+            "OpenAI Codex v0.168.0\n"
+            'ERROR: {"error": {"message": "Your input exceeds the context window of this model.", '
+            '"type": "invalid_request_error", "code": "context_length_exceeded"}}\n'
+        ),
+        "exceeded the model context window",
+    ),
+    (
+        1,
+        (
+            "OpenAI Codex v0.168.0\n"
+            'ERROR: {"error": {"message": "Unknown parameter: \'reasoning.context\'.", '
+            '"type": "invalid_request_error", "code": "unknown_parameter"}}\n'
+        ),
+        "HTTP 400 invalid_request_error",
+    ),
+    (
+        1,
+        (
+            "OpenAI Codex v0.168.0\n"
+            "ERROR: unexpected status 503 Service Unavailable: The server is currently overloaded., "
+            "url: https://api.openai.com/v1/responses\n"
+        ),
+        "HTTP 5xx server error",
+    ),
+    (
+        1,
+        "OpenAI Codex v0.168.0\nERROR: stream disconnected before completion: connection refused\n",
+        "network connection",
+    ),
+    (
+        1,
+        "ValueError: Checkout dependency path must be untracked and ignored\n",
+        "workspace dependency preparation rejected",
+    ),
+    (
+        1,
+        "Error loading config.toml: unknown configuration field `bad` in -c/--config override\n",
+        "rejected its CLI flags or configuration",
+    ),
+    (
+        1,
+        "Failed to read output schema file /control/result.schema.json: No such file or directory\n",
+        "could not read /control/result.schema.json",
+    ),
+    (
+        1,
+        "API key login is required, but ChatGPT is currently being used. Logging out.\n",
+        "rejected the ephemeral API-key authentication file",
+    ),
+    (124, "OpenAI Codex v0.168.0\n", "internal execution timeout (5350s)"),
+    (125, "docker: Error response from daemon: private-daemon-detail\n", "Docker failed to start the Codex container (exit 125)"),
+    (137, "OpenAI Codex v0.168.0\n", "SIGKILL or out of memory"),
+    (139, "OpenAI Codex v0.168.0\nERROR: Quota exceeded.\n", "SIGSEGV"),
+    (143, "OpenAI Codex v0.168.0\n", "SIGTERM"),
+    (
+        -9,
+        "OpenAI Codex v0.168.0\n[command stdout output exceeded 8388608 bytes; process killed]\n",
+        "exceeded the captured output limit",
+    ),
+    (1, "OpenAI Codex v0.168.0\nunexpected internal crash\n", "Codex exited 1 for an unrecognized reason"),
+])
+def test_candidate_reports_allowlisted_codex_failure_without_leaking_output(
+    worker, candidate, monkeypatch, capfd, returncode, stderr, expected,
+):
+    state, repo, control, output, api_key = candidate
+    sentinel = "private-codex-stderr-detail"
+    removed = []
+    auth_dirs = []
+    original_command = worker.command
+    original_run = worker.subprocess.run
+
+    def command(args, **kwargs):
+        if args[0] != "docker":
+            return original_command(args, **kwargs)
+        mount = next(arg for arg in args if arg.endswith(",dst=/codex"))
+        auth_dir = Path(mount.split(",src=", 1)[1].split(",dst=", 1)[0])
+        auth_dirs.append(auth_dir)
+        emitted = f"private-url=https://secret.example/{sentinel} {api_key}\n{stderr}"
+        if returncode < 0:
+            raise worker.CommandFailure(
+                args, subprocess.CompletedProcess(args, returncode, f"stdout-{sentinel}-{api_key}\n", emitted)
+            )
+        script = (
+            "import sys; "
+            "sys.stdout.write(sys.argv[1]); "
+            "sys.stderr.write(sys.argv[2]); "
+            "sys.exit(int(sys.argv[3]))"
+        )
+        return original_command(
+            [sys.executable, "-c", script, f"stdout-{sentinel}-{api_key}\n", emitted, str(returncode)],
+            data=kwargs.get("data"),
+        )
+
+    def run(args, **kwargs):
+        if args[:3] == ["docker", "rm", "-f"]:
+            removed.append(args[3])
+            return subprocess.CompletedProcess(args, 0)
+        return original_run(args, **kwargs)
+
+    monkeypatch.setattr(worker, "command", command)
+    monkeypatch.setattr(worker.subprocess, "run", run)
+    with pytest.raises(RuntimeError) as failure:
+        worker.run_candidate(
+            {"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]},
+            repo, control, output, api_key, "gpt-5.6-sol",
+        )
+    message = str(failure.value)
+    assert "gpt-5.6-sol" in message
+    assert expected in message
+    assert removed and auth_dirs and not auth_dirs[0].exists()
+    log = "".join([*traceback.format_exception(failure.value), *capfd.readouterr()])
+    assert api_key not in log
+    assert sentinel not in log
+    assert "https://secret.example" not in log
+    assert "sk-test***xxxx" not in log
+
+
+def test_candidate_failure_uses_final_error_line_and_ignores_earlier_noise(worker, candidate, monkeypatch):
+    state, repo, control, output, api_key = candidate
+    original_command = worker.command
+
+    def command(args, **kwargs):
+        if args[0] != "docker":
+            return original_command(args, **kwargs)
+        stderr = (
+            "2026-12-29T07:23:42Z ERROR codex_models_manager::manager: 401 Unauthorized invalid_api_key\n"
+            "OpenAI Codex v0.168.0\n"
+            "ValueError: Checkout dependency path must be untracked and ignored\n"
+            "ERROR: Reconnecting... 1/5\n"
+            "ERROR: The model `gpt-5.6-sol` does not exist or you do not have access to it.\n"
+        )
+        raise worker.CommandFailure(args, subprocess.CompletedProcess(args, 1, "ERROR: Quota exceeded.\n", stderr))
+
+    monkeypatch.setattr(worker, "command", command)
+    with pytest.raises(RuntimeError, match="model does not exist or is not accessible"):
+        worker.run_candidate(
+            {"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]},
+            repo, control, output, api_key, "gpt-5.6-sol",
+        )
+
+
+def test_candidate_outer_timeout_reports_clean_message_without_output(worker, candidate, monkeypatch, capfd):
+    state, repo, control, output, api_key = candidate
+    sentinel = "private-timeout-output"
+    original_command = worker.command
+
+    def command(args, **kwargs):
+        if args[0] != "docker":
+            return original_command(args, **kwargs)
+        raise subprocess.TimeoutExpired(
+            args, worker.CODEX_TIMEOUT, output=f"{sentinel} {api_key}", stderr=f"{sentinel} {api_key}"
+        )
+
+    monkeypatch.setattr(worker, "command", command)
+    with pytest.raises(RuntimeError) as failure:
+        worker.run_candidate(
+            {"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]},
+            repo, control, output, api_key, "gpt-5.6-sol",
+        )
+    message = str(failure.value)
+    assert "timed out" in message and "gpt-5.6-sol" in message
+    log = "".join([*traceback.format_exception(failure.value), *capfd.readouterr()])
+    assert api_key not in log
+    assert sentinel not in log
+
+
 @pytest.mark.parametrize("existing", [
     pull(body="<!-- neurodesktop-agentic:issue:42 -->", user={"login": "attacker"}),
     pull(body="<!-- neurodesktop-agentic:issue:42 -->", head={"ref": "agentic/issue-42-100", "repo": {"full_name": "attacker/fork"}}),

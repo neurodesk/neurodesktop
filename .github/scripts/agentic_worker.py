@@ -36,6 +36,31 @@ PUSH_REFUSALS = (
     ("could not read Username", "the remote asked for other credentials; the token is probably invalid, expired, or revoked"),
     ("returned error: 403", "the remote returned HTTP 403; the token probably lacks write access"),
 )
+# Codex output can echo prompt content or masked credentials, so a failed
+# candidate run reports only allowlisted reasons and never raw subprocess text.
+CODEX_EXIT_REASONS = {
+    124: "Codex reached its internal execution timeout (5350s)",
+    125: "Docker failed to start the Codex container (exit 125)",
+    126: "Codex container entrypoint could not be executed (exit 126)",
+    127: "Codex container command was not found (exit 127)",
+    137: "Codex container was killed (exit 137; SIGKILL or out of memory)",
+    -signal.SIGKILL: "Codex container was killed (SIGKILL or out of memory)",
+    139: "Codex container crashed (exit 139; SIGSEGV)",
+    -signal.SIGSEGV: "Codex container crashed (SIGSEGV)",
+    143: "Codex container was terminated (exit 143; SIGTERM)",
+    -signal.SIGTERM: "Codex container was terminated (SIGTERM)",
+}
+CODEX_STARTUP_REASONS = (
+    ("Unsafe checkout dependency path:", "workspace dependency preparation rejected a symlinked checkout path before Codex started"),
+    ("Unexpected checkout dependency path:", "workspace dependency preparation found an unexpected node_modules path before Codex started"),
+    ("Checkout dependency path must be untracked and ignored", "workspace dependency preparation rejected a tracked or unignored node_modules path before Codex started"),
+    ("Failed to read output schema file", "Codex could not read /control/result.schema.json"),
+    ("Error loading config", "Codex rejected its CLI flags or configuration"),
+    ("Error parsing config", "Codex rejected its CLI flags or configuration"),
+    ("unknown configuration field", "Codex rejected an unknown configuration field"),
+    ("unexpected argument", "Codex rejected its CLI flags or configuration"),
+    ("API key login is required", "Codex rejected the ephemeral API-key authentication file"),
+)
 FAILURE_RUN_FIELDS = (
     "id", "name", "path", "html_url", "run_attempt", "event", "status",
     "conclusion", "head_branch", "head_sha", "created_at", "updated_at",
@@ -49,7 +74,94 @@ FAILURE_JOB_FIELDS = (
 class CommandFailure(RuntimeError):
     def __init__(self, argv, result):
         super().__init__(f"{argv[0]} {argv[1]} exited {result.returncode}")
+        self.returncode = result.returncode
+        self.stdout = result.stdout
+        self.stderr = result.stderr
         self.output = result.stdout + result.stderr
+
+
+def _decode_stream(value):
+    if value is None:
+        return ""
+    return value.decode(errors="replace") if isinstance(value, bytes) else str(value)
+
+
+def codex_failure_reason(failure):
+    returncode = getattr(failure, "returncode", None)
+    stderr = _decode_stream(getattr(failure, "stderr", ""))
+    output = stderr or _decode_stream(getattr(failure, "output", ""))
+    if re.search(r"\[command .+ output exceeded \d+ bytes; process killed\]\s*$", output):
+        return "Codex exceeded the captured output limit and was killed"
+    if returncode in CODEX_EXIT_REASONS:
+        return CODEX_EXIT_REASONS[returncode]
+    if "OpenAI Codex v" not in output:
+        for needle, reason in CODEX_STARTUP_REASONS:
+            if needle in output:
+                return reason
+    error_lines = [
+        line.strip()
+        for line in output.splitlines()
+        if line.startswith("ERROR:") and not line.startswith("ERROR: Reconnecting")
+    ]
+    if error_lines:
+        last_error = error_lines[-1].lower()
+        if any(token in last_error for token in (
+            "quota exceeded", "insufficient_quota", "exceeded your current quota",
+        )):
+            return "OpenAI API quota exceeded; check billing, credits, and spend limits for OPENAI_API_KEY"
+        if any(token in last_error for token in (
+            "missing scopes", "insufficient permissions",
+        )):
+            return "OPENAI_API_KEY lacks required OpenAI API scopes or project permissions"
+        if any(token in last_error for token in (
+            "invalid_api_key", "incorrect api key", "401 unauthorized",
+        )):
+            return "OpenAI API rejected OPENAI_API_KEY with HTTP 401 Unauthorized"
+        if any(token in last_error for token in (
+            "model_not_found",
+            "does not exist or you do not have access",
+            "does not have access to model",
+            "unexpected status 404",
+        )):
+            return (
+                "OpenAI API reported that the model does not exist or is not accessible to "
+                "OPENAI_API_KEY; check AGENTIC_CODEX_MODEL and project model access"
+            )
+        if "organization must be verified" in last_error:
+            return "OpenAI API returned HTTP 403 because the organization must be verified to use this model"
+        if "403 forbidden" in last_error or "unexpected status 403" in last_error:
+            return (
+                "OpenAI API returned HTTP 403 Forbidden; check OPENAI_API_KEY project permissions, "
+                "model access, and organization settings"
+            )
+        if any(token in last_error for token in (
+            "429 too many requests", "rate_limit_exceeded", "rate limit reached",
+        )):
+            return "OpenAI API rate limit exceeded (HTTP 429)"
+        if "context_length_exceeded" in last_error or "exceeds the context window" in last_error:
+            return "OpenAI API rejected the request because input exceeded the model context window"
+        if any(token in last_error for token in (
+            "unknown_parameter", "unsupported_parameter", "unsupported_value",
+            "invalid_request_error", "unexpected status 400",
+        )):
+            return (
+                "OpenAI API rejected the request with HTTP 400 invalid_request_error; "
+                "check pinned Codex CLI and model compatibility"
+            )
+        if (
+            re.search(r"\b(?:unexpected status|last status:)\s*5\d\d\b", last_error)
+            or "server_error" in last_error
+            or "overloaded" in last_error
+        ):
+            return "OpenAI API returned an upstream HTTP 5xx server error"
+        if any(token in last_error for token in (
+            "stream disconnected", "failed to lookup address", "dns error",
+            "connection refused", "error sending request", "timed out",
+        )):
+            return "Codex could not complete the OpenAI API network connection"
+    if returncode is not None:
+        return f"Codex exited {returncode} for an unrecognized reason"
+    return "Codex failed for an unrecognized reason"
 
 
 def command(argv, *, cwd=None, data=None, timeout=120, env=None, binary=False):
@@ -958,6 +1070,14 @@ def run_candidate(task, workspace, control, output, api_key, model):
             ] + permission_args() + ["-"]
             try:
                 command(args, data=prompt, timeout=CODEX_TIMEOUT)
+            except CommandFailure as failure:
+                raise RuntimeError(
+                    f"Codex candidate run failed (model {model}): {codex_failure_reason(failure)}"
+                ) from failure
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(
+                    f"Codex candidate run timed out after {CODEX_TIMEOUT}s (model {model})"
+                ) from None
             finally:
                 subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
             result = validate_result(json.loads((output / "result.json").read_text()))

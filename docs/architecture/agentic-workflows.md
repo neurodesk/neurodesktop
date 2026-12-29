@@ -395,6 +395,11 @@ validation starts. Codex's own process still reads `/codex/auth.json` to
 authenticate API requests. The probe and scan reduce specific exposures; they
 do not prove arbitrary code or transformed output cannot disclose credentials.
 
-The Codex container also enforces an internal 5,350-second timeout. The Actions
-cleanup step removes any remaining task container when the job can still finish
-its steps.
+The Codex container also enforces an internal 5,350-second timeout. When the
+Codex container fails or times out, the controller classifies the exit status
+and final stderr error line against a fixed allowlist (workspace preparation,
+Codex CLI/auth startup, OpenAI API auth/scopes/quota/model/rate-limit/4xx/5xx,
+network errors, output limits, and fatal container signals) and raises that
+allowlisted reason without emitting raw subprocess output or credentials. The
+Actions cleanup step removes any remaining task container when the job can
+still finish its steps.
