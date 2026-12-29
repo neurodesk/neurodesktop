@@ -52,23 +52,11 @@ jobs:
       - name: Build worker image
         id: build_worker
         run: >-
-          docker build --tag neurodesktop-agentic:codex-0.168.0
+          docker build --tag neurodesktop-agentic:opencode-2.2.5
           --build-arg WORKER_UID="$(id -u)" --build-arg WORKER_GID="$(id -g)"
           "$RUNNER_TEMP/agentic-control/config/agentic"
-      - name: Permit nested Codex Bubblewrap sandbox on the disposable runner
-        if: runner.environment == 'github-hosted'
-        run: |
-          sysctl -n kernel.apparmor_restrict_unprivileged_userns > "$RUNNER_TEMP/neurodesktop-userns-policy"
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Check real mounts and sandbox with dummy credentials
+      - name: Check real mounts and host LLM proxy sandbox with dummy credentials
         run: python3 .github/scripts/check_agentic_sandbox.py
-      - name: Restore host user namespace policy
-        if: always() && runner.environment == 'github-hosted'
-        run: |
-          if [ -s "$RUNNER_TEMP/neurodesktop-userns-policy" ]; then
-            read -r userns_policy < "$RUNNER_TEMP/neurodesktop-userns-policy"
-            sudo sysctl -w "kernel.apparmor_restrict_unprivileged_userns=$userns_policy"
-          fi
       - name: Validate an unchanged checkout without credentials or network
         run: >-
           python3 .github/scripts/agentic_worker.py canary
@@ -88,8 +76,10 @@ jobs:
           path: ${{ runner.temp }}/agentic-canary/canary-validation.txt
           if-no-files-found: ignore
           retention-days: 7
-      - name: Check OpenAI API key setup without displaying credentials or calling a model
+      - name: Check provider API key and host proxy setup without displaying credentials or calling an external API
         if: ${{ !cancelled() && steps.build_worker.outcome == 'success' }}
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AGENTIC_MODEL: ${{ vars.AGENTIC_MODEL || 'openai/gpt-5.6-sol' }}
         run: python3 .github/scripts/check_agentic_readiness.py

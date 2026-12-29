@@ -1,6 +1,6 @@
 ---
 title: Agentic maintenance workflows
-description: Run API-key authenticated Codex on GitHub-hosted runners and review its proposed fixes
+description: Run OpenCode on GitHub-hosted runners behind a host credential-injecting API proxy and review its proposed fixes
 parent: index.md
 status: current
 last-reviewed: "2026-12-29"
@@ -8,8 +8,9 @@ last-reviewed: "2026-12-29"
 
 # Agentic maintenance workflows
 
-Neurodesktop uses GitHub-hosted `ubuntu-latest` Actions runners to run Codex
-with a repository `OPENAI_API_KEY` secret. New issues lead to investigation and
+Neurodesktop uses GitHub-hosted `ubuntu-latest` Actions runners to run OpenCode
+behind a host-side credential-injecting reverse proxy authenticated with either
+`OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. New issues lead to investigation and
 a proposed fix in a draft pull request. Scheduled jobs cover five maintenance
 categories each week. Separate hosted jobs prepare tasks, generate and validate
 candidates, and publish changes.
@@ -26,19 +27,24 @@ secret and repository variables before enabling unattended execution.
 
 | Setting | Kind | Default | Purpose |
 | --- | --- | --- | --- |
-| `OPENAI_API_KEY` | Secret | required | OpenAI API key used only in the isolated candidate execution step |
+| `OPENAI_API_KEY` | Secret | optional | OpenAI API key used on the host proxy when `AGENTIC_MODEL` starts with `openai/` |
+| `ANTHROPIC_API_KEY` | Secret | optional | Anthropic API key used on the host proxy when `AGENTIC_MODEL` starts with `anthropic/` |
 | `AGENTIC_ENABLED` | Variable | unset | Set to `true` after readiness checks to enable issue, maintenance, and review execution |
-| `AGENTIC_CODEX_MODEL` | Variable | `gpt-5.6-sol` | Explicit OpenAI model for the agent |
+| `AGENTIC_MODEL` | Variable | `openai/gpt-5.6-sol` | Provider-qualified model for OpenCode (`openai/...` or `anthropic/...`, with optional `#variant`) |
 
 No self-hosted runner or persistent authentication directory is required.
-During each candidate run, the controller reads `OPENAI_API_KEY` on the hosted
-runner, removes it from the host process environment, writes an ephemeral
-mode-`0600` `auth.json` (`auth_mode: "apikey"`) inside a private mode-`0700`
-temporary directory under `RUNNER_TEMP`, mounts it at `/codex`, and removes it
-before independent offline validation starts. Set a hard monthly spend limit on
-the API key in the OpenAI dashboard.
+During each candidate run, the controller reads the selected provider API key
+on the hosted runner, removes all provider key variables from the host process
+environment, starts a private mode-`0600` host Unix-socket reverse proxy
+(`HostLLMProxy`), and launches OpenCode in a `--network=none` container with
+default seccomp and AppArmor profiles. The real API key never enters the
+container. The host proxy forwards only allowlisted HTTPS inference endpoints
+(`/v1/responses` or `/v1/chat/completions` on `api.openai.com`, or
+`/v1/messages` on `api.anthropic.com`), strips container-supplied auth headers,
+injects the host-only key, and shuts down before offline validation starts. Set
+a hard monthly spend limit on the API key in the provider dashboard.
 
-Each worker run builds `neurodesktop-agentic:codex-0.168.0` from a staged trusted
+Each worker run builds `neurodesktop-agentic:opencode-2.2.5` from a staged trusted
 context containing [`config/agentic/Dockerfile`](../config/agentic/Dockerfile)
 and the JavaScript lint lockfile, reusing the runner's Docker cache.
 Its ASTRA and anywidget pins must match the viewer's exact
@@ -53,13 +59,13 @@ baseline contains only tests. The validator redirects that helper to the
 patched checkout. Merge baseline test-path fixes before retrying blocked
 repairs, so their frozen snapshots include the corrected tests.
 
-The image pins Codex CLI `0.168.0`. To build and probe the worker locally:
+The image pins OpenCode CLI `2.2.5`. To build and probe the worker locally:
 
 ```bash
 agentic_control=$(mktemp -d)
 python3 .github/scripts/agentic_worker.py stage \
   --workspace "$PWD" --directory "$agentic_control"
-docker build --tag neurodesktop-agentic:codex-0.168.0 \
+docker build --tag neurodesktop-agentic:opencode-2.2.5 \
   --build-arg WORKER_UID="$(id -u)" --build-arg WORKER_GID="$(id -g)" \
   "$agentic_control/config/agentic"
 python3 .github/scripts/check_agentic_sandbox.py
@@ -68,31 +74,31 @@ python3 .github/scripts/check_agentic_sandbox.py
 The build arguments create the runner's UID/GID entry inside the image, which
 tools such as `ssh-keygen` require. Use `--sudo` only when your local Docker
 installation requires `sudo -n`.
-The probe uses dummy credentials and makes no model call. It verifies stdin,
-checkout writes, absent credential environment variables, denied
-credential/process/output reads, protected writes,
-in-sandbox loopback TCP and Unix sockets, blocked external TCP/UDP/DNS,
-isolation from outer-container loopback listeners, and deny-all proxy
-enforcement. It also checks that temporary bind mounts
-are visible to Docker. Each attempt allows 120 seconds and retries once on a
-timeout (never on a non-zero exit or modified dummy auth file), reporting
-container state and bounded output tails when a timeout occurs. Every worker
-run and pull-request unit-test run executes this probe before Codex or canary
-validation.
+The probe uses dummy credentials on a local dummy upstream and makes no external
+API call. It verifies stdin, checkout writes, absent credential environment
+variables, absent `/output` mount, read-only rootfs / `.git` / `/control`,
+in-sandbox loopback TCP and Unix sockets, `--network=none` denial of external
+TCP/UDP/DNS and host loopback listeners, host-only API key injection, and
+`403` rejection of disallowed proxy methods, paths, traversal, and `CONNECT`
+tunnels. Each attempt allows 120 seconds and retries once on a timeout (never
+on a non-zero exit), reporting container state and bounded output tails when a
+timeout occurs. Every worker run and pull-request unit-test run executes this
+probe before OpenCode or canary validation.
 
 A global Actions concurrency group (`neurodesktop-agentic-worker`) serializes
 candidate jobs to bound concurrent API usage, and an internal container timeout
-stops Codex after 5,350 seconds.
+stops the agent after 5,350 seconds.
 
 ## Verify setup with one issue
 
-After setting `OPENAI_API_KEY`, manually run **Agentic runner readiness**. It
-provisions the four agent labels, builds the worker image on `ubuntu-latest`,
-runs the credential-free sandbox probe and offline checkout canary, and checks
-that `OPENAI_API_KEY` is configured and readable by the pinned Codex CLI inside
-a `--network=none` container without displaying credentials or calling a model.
-The unit-test workflow runs the same sandbox probe and test-readiness canary on
-pull requests without accessing any secrets.
+After setting `OPENAI_API_KEY` (or `ANTHROPIC_API_KEY` with a matching
+`AGENTIC_MODEL`), manually run **Agentic runner readiness**. It provisions the
+four agent labels, builds the worker image on `ubuntu-latest`, runs the
+credential-free sandbox probe and offline checkout canary, and checks that the
+selected provider's API key is configured and the pinned OpenCode CLI and host
+proxy work inside a `--network=none` container without displaying credentials
+or calling an external API. The unit-test workflow runs the same sandbox probe
+and test-readiness canary on pull requests without accessing any secrets.
 
 Set the repository variable `AGENTIC_ENABLED=true`, then manually dispatch
 the issue workflow for a small existing bug. Verify that preparation, candidate
@@ -206,28 +212,19 @@ ready or merges it.
 All Actions checkouts disable persisted Git credentials. The hosted publisher
 passes authentication to Git through process environment configuration.
 
-The agent container has ephemeral API-key authentication in `/codex/auth.json`
-(not in its environment variables) and no GitHub publishing token. Validation
-runs in another container with neither authentication nor network access, after
-the ephemeral auth directory has been removed. Hosted publication consumes
-`task.json`, `result.json`, `change.patch`, and `validation.txt`. Raw Codex
-stdout and credentials are not uploaded. Container isolation separates the host
-from the agent, while the named Codex `worker` permissions profile blocks model
-tools from reading `/codex`, `/proc`, and `/output`. Tools can edit the checkout
-and run local loopback TCP or Unix socket test fixtures inside Bubblewrap's
-isolated network namespace, but cannot write Git metadata, reach outer-container
-listeners, or access any external network directly or through Codex's deny-all
-managed proxy. Codex hooks and multi-agent execution are disabled. The pre-run
-sandbox probe checks these restrictions against the actual image.
-
-The outer authentication container permits unconfined seccomp and AppArmor
-profiles so Codex can create the nested Bubblewrap sandbox. It still drops
-all Linux capabilities and forbids privilege escalation. These exceptions
-make the tested inner sandbox necessary; Docker alone does not conceal auth.
-Codex itself can read `/codex/auth.json` to authenticate API requests. An exact
-credential-value scan rejects the proposed patch or result if either contains
-the API key value. That scan does not detect every possible transformed
-disclosure and is not a replacement for the sandbox.
+The agent container runs with `--network=none`, `--read-only`, `--cap-drop=ALL`,
+`no-new-privileges`, and default seccomp and AppArmor profiles. It receives no
+API key, no GitHub publishing token, and no `/output` mount; it reaches only the
+host-side allowlisted LLM reverse proxy through a private mode-`0600` Unix
+socket mounted at `/proxy/llm.sock`. Tools can edit `/workspace` and run local
+loopback TCP or `/tmp` Unix socket test fixtures inside the container, but
+cannot write `.git` metadata or reach any external network or host loopback
+listener. Validation runs in a second `--network=none` container after the host
+proxy has shut down. Hosted publication consumes `task.json`, `result.json`,
+`change.patch`, and `validation.txt`. Raw OpenCode output and credentials are
+not uploaded, and an exact credential-value scan still rejects the proposed
+patch or result if the API key ever appears. The pre-run sandbox probe checks
+these restrictions against the actual image.
 
 Before independent testing, the controller resets the checkout and reapplies
 exactly `change.patch`, removing ignored or untracked state left by the agent.
@@ -290,16 +287,17 @@ compiled locks, or custom gh-aw timeout detector to regenerate.
 ## Recover a stopped run
 
 For authentication, model-access, or quota failures, check the candidate step
-log for `Codex candidate run failed (model MODEL): REASON`. Codex's raw
+log for `Agent candidate run failed (model MODEL): REASON`. Raw agent
 subprocess output is withheld so credentials and prompt text cannot reach the
 public log, and the controller maps the failure to a fixed allowlisted reason
 (such as HTTP 401/403, missing API scopes, quota exceeded, model access, HTTP
-400/429/5xx, startup/config failure, or container timeout/signal). Check the
-`OPENAI_API_KEY` repository secret, `AGENTIC_CODEX_MODEL`, and the key's
-project permissions, model access, rate limits, and spend cap in the OpenAI
-dashboard, then run **Agentic runner readiness** before retrying work. Note
-that **Agentic runner readiness** validates ephemeral auth setup offline
-without calling a model, so a passing readiness check does not verify live API
+400/429/5xx, startup/config failure, or container timeout/signal). Check
+`AGENTIC_MODEL`, the matching `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`
+repository secret, and the key's project permissions, model access, rate
+limits, and spend cap in the provider dashboard, then run **Agentic runner
+readiness** before retrying work. Note that **Agentic runner readiness**
+validates the pinned CLI, host proxy, and secret presence offline without
+calling an external API, so a passing readiness check does not verify live API
 quota or model entitlement.
 
 For a queued job, check the job currently holding the

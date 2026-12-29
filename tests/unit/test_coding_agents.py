@@ -62,7 +62,7 @@ def test_dockerfile_pins_the_native_claude_install():
     assert "bash -s -- stable" not in dockerfile
 
 
-@pytest.mark.parametrize("dockerfile_path", ["Dockerfile", "config/agentic/Dockerfile"])
+@pytest.mark.parametrize("dockerfile_path", ["Dockerfile"])
 @pytest.mark.parametrize(
     ("reported_version", "exit_code", "accepted"),
     [(None, 0, True), ("0.0.0", 0, False), (None, 1, False)],
@@ -72,10 +72,7 @@ def test_dockerfiles_verify_the_installed_codex_version(
 ):
     """Execute each build guard against matching, stale, and failing CLIs."""
     dockerfile = repo_path(dockerfile_path).read_text(encoding="utf-8")
-    if dockerfile_path == "Dockerfile":
-        version = re.search(r'ARG CODEX_CLI_VERSION="([^"]+)"', dockerfile).group(1)
-    else:
-        version = re.search(r"@openai/codex@(\d+\.\d+\.\d+)", dockerfile).group(1)
+    version = re.search(r'ARG CODEX_CLI_VERSION="([^"]+)"', dockerfile).group(1)
     check = " && ".join(
         line.strip().removeprefix("&& ").removesuffix(" \\")
         for line in dockerfile.splitlines()
@@ -99,8 +96,40 @@ def test_dockerfiles_verify_the_installed_codex_version(
     )
 
     assert (result.returncode == 0) is accepted, result.stderr
-    if dockerfile_path == "Dockerfile":
-        assert (tmp_path / "probe-home").read_text() == "/root/.codex"
+    assert (tmp_path / "probe-home").read_text() == "/root/.codex"
+
+
+@pytest.mark.parametrize(
+    ("reported_version", "exit_code", "accepted"),
+    [(None, 0, True), ("0.0.0", 0, False), (None, 1, False)],
+)
+def test_agentic_dockerfile_verifies_the_installed_opencode_version(
+    tmp_path, reported_version, exit_code, accepted
+):
+    """Execute the agentic Dockerfile OpenCode version guard against matching, stale, and failing CLIs."""
+    dockerfile = repo_path("config/agentic/Dockerfile").read_text(encoding="utf-8")
+    version = re.search(r'ARG OPENCODE_VERSION="([^"]+)"', dockerfile).group(1)
+    check = " && ".join(
+        line.strip().removeprefix("&& ").removesuffix(" \\")
+        for line in dockerfile.splitlines()
+        if "opencode_installed_version=" in line or 'test "$opencode_installed_version"' in line
+    )
+    binary = tmp_path / "opencode"
+    binary.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' 'opencode v{reported_version or version}'\n"
+        f"exit {exit_code}\n"
+    )
+    binary.chmod(0o755)
+
+    result = subprocess.run(
+        ["/bin/sh", "-c", check],
+        env={"PATH": str(tmp_path), "OPENCODE_VERSION": version},
+        capture_output=True,
+        text=True,
+    )
+
+    assert (result.returncode == 0) is accepted, result.stderr
 
 
 def test_codex_version_probe_keeps_stderr_diagnostics_separate(tmp_path):

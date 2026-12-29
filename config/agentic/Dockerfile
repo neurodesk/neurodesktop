@@ -1,24 +1,25 @@
 FROM node:24.22.3-bookworm-slim AS node
-RUN npm install --global @openai/codex@0.168.0 \
-    && codex_installed_version="$(codex --version)" \
-    && test "$codex_installed_version" = "codex-cli 0.168.0" \
-    && npm cache clean --force
 
 FROM python:3.15.2-slim-bookworm
 ARG WORKER_UID=1000
 ARG WORKER_GID=1000
-RUN (getent group "$WORKER_GID" || groupadd --gid "$WORKER_GID" codex) \
+ARG OPENCODE_VERSION="2.2.5"
+RUN (getent group "$WORKER_GID" || groupadd --gid "$WORKER_GID" opencode) \
     && (getent passwd "$WORKER_UID" || useradd --no-create-home --home-dir /tmp/home \
-        --uid "$WORKER_UID" --gid "$WORKER_GID" codex)
+        --uid "$WORKER_UID" --gid "$WORKER_GID" opencode)
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    && ln -s ../lib/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex \
     && apt-get update \
     && apt-get install -y --no-install-recommends bash git curl jq openssh-client acl ripgrep ca-certificates \
        gcc libc6-dev libx11-dev xvfb x11-xserver-utils \
     && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://opencode.ai/v2/install | bash -s -- --version "$OPENCODE_VERSION" --no-modify-path \
+    && install -m 0755 /root/.opencode/bin/opencode /usr/local/bin/opencode \
+    && rm -rf /root/.opencode \
+    && opencode_installed_version="$(opencode --version)" \
+    && test "$opencode_installed_version" = "opencode v${OPENCODE_VERSION}" \
     && pip install --no-cache-dir pytest==8.4.2 httpx==0.28.1 traitlets==5.16.1 \
        PyYAML==6.0.3 jupyter-server==2.21.1 jupyter-server-proxy==4.6.1 \
        astra-spec==0.1.0 astra-tools==0.3.0 anywidget==0.11.0 \

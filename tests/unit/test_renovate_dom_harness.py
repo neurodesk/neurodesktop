@@ -61,16 +61,17 @@ def test_renovate_extracts_all_dom_pins_at_the_same_versions(path):
     assert sorted(actual) == sorted(reference), f"DOM harness dependency drift: {path}"
 
 
-def test_renovate_extracts_worker_codex_install_and_version_guard():
+def test_renovate_extracts_worker_opencode_pin():
     config = json.loads(repo_path("renovate.json").read_text())
     path = "config/agentic/Dockerfile"
     content = repo_path(path).read_text()
 
-    pins = extract(config, path, content)
-    codex_pins = [pin for pin in pins if pin[0] == "@openai/codex"]
+    pins = extract(config, path, content, datasource="github-releases")
+    opencode_pins = [pin for pin in pins if pin[0] == "anomalyco/opencode"]
 
-    assert len(codex_pins) == 2, "Renovate must update both the install and its version guard"
-    assert codex_pins[0] == codex_pins[1]
+    assert len(opencode_pins) == 1, "Renovate must track the worker OPENCODE_VERSION ARG"
+    assert f'ARG OPENCODE_VERSION="{opencode_pins[0][1]}"' in content
+    assert 'test "$opencode_installed_version" = "opencode v${OPENCODE_VERSION}"' in content
 
 
 @pytest.mark.parametrize("path", SURFACES)

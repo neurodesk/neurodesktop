@@ -24,11 +24,17 @@ def test_no_generated_workflow_or_subscription_auth_survives_migration():
     assert not list(WORKFLOWS.glob('*.md'))
     for path in WORKFLOWS.glob('agentic-*.yml'):
         text = path.read_text()
-        for retired in ('llm.neurodesk.org', 'CODEX_API_KEY', 'AGENTIC_CODEX_HOME', 'AGENTIC_RUNNER', 'gh aw', 'GH_AW_'):
+        for retired in (
+            'llm.neurodesk.org', 'CODEX_API_KEY', 'AGENTIC_CODEX_HOME',
+            'AGENTIC_RUNNER', 'AGENTIC_CODEX_MODEL', 'gh aw', 'GH_AW_',
+            'apparmor_restrict_unprivileged_userns',
+        ):
             assert retired not in text, path.name
     worker = repo_path('.github/scripts/agentic_worker.py').read_text()
-    assert 'forced_login_method="api"' in worker
-    assert 'forced_login_method="chatgpt"' not in worker
+    assert 'HostLLMProxy' in worker
+    assert 'forced_login_method=' not in worker
+    assert 'seccomp=unconfined' not in worker
+    assert 'apparmor=unconfined' not in worker
     assert '--dangerously-bypass-approvals-and-sandbox' not in worker
 
 
@@ -72,12 +78,17 @@ def test_model_runner_and_publisher_have_separate_permissions_and_artifacts():
     assert 'OPENAI_API_KEY' not in str(parsed['jobs']['prepare'])
     assert 'OPENAI_API_KEY' not in str(parsed['jobs']['publish'])
     assert 'OPENAI_API_KEY' not in str(parsed['jobs']['report_failure'])
+    assert 'ANTHROPIC_API_KEY' not in str(parsed['jobs']['prepare'])
+    assert 'ANTHROPIC_API_KEY' not in str(parsed['jobs']['publish'])
+    assert 'ANTHROPIC_API_KEY' not in str(parsed['jobs']['report_failure'])
     assert 'contents: write' not in candidate and 'pull-requests: write' not in candidate
     assert "needs.prepare.result == 'success' && needs.prepare.outputs.skip == 'false'" in candidate
     candidate_steps = parsed['jobs']['candidate']['steps']
     secret_steps = [step for step in candidate_steps if 'secrets.' in str(step)]
     assert [step['name'] for step in secret_steps] == ['Generate and independently validate a candidate']
     assert secret_steps[0]['env']['OPENAI_API_KEY'] == '${{ secrets.OPENAI_API_KEY }}'
+    assert secret_steps[0]['env']['ANTHROPIC_API_KEY'] == '${{ secrets.ANTHROPIC_API_KEY }}'
+    assert secret_steps[0]['env']['AGENTIC_MODEL'] == "${{ vars.AGENTIC_MODEL || 'openai/gpt-5.6-sol' }}"
     assert 'GH_TOKEN: ${{ github.token }}' in publish
     assert 'AGENTIC_CI_TOKEN: ${{ secrets.AGENTIC_CI_TOKEN }}' in publish
     assert 'auth.json' not in workflow
@@ -86,7 +97,9 @@ def test_model_runner_and_publisher_have_separate_permissions_and_artifacts():
     assert 'agentic_worker.py" publish' in publish
     assert 'pytest' not in publish
     for caller in ('agentic-issue.yml', 'agentic-maintenance.yml', 'agentic-review.yml'):
-        assert 'OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}' in source(caller), caller
+        text = source(caller)
+        assert 'OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}' in text, caller
+        assert 'ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}' in text, caller
 
 
 def test_maintenance_runs_every_weekday_and_retains_manual_selection():
@@ -114,7 +127,11 @@ def test_readiness_is_manual_hosted_and_scopes_api_key_secret_to_auth_check():
     secret_steps = [step for step in steps if 'secrets.' in str(step)]
     assert len(secret_steps) == 1
     assert 'check_agentic_readiness.py' in secret_steps[0]['run']
-    assert secret_steps[0]['env'] == {'OPENAI_API_KEY': '${{ secrets.OPENAI_API_KEY }}'}
+    assert secret_steps[0]['env'] == {
+        'OPENAI_API_KEY': '${{ secrets.OPENAI_API_KEY }}',
+        'ANTHROPIC_API_KEY': '${{ secrets.ANTHROPIC_API_KEY }}',
+        'AGENTIC_MODEL': "${{ vars.AGENTIC_MODEL || 'openai/gpt-5.6-sol' }}",
+    }
 
 
 @pytest.mark.parametrize('category', ['updates', 'security', 'dead-code', 'test-coverage', 'refactoring'])
@@ -202,39 +219,8 @@ def test_readiness_and_unit_ci_exercise_the_offline_validator():
     unit_job = yaml.safe_load(source('unit-tests.yml'))['jobs']['worker-validation']
     assert 'secrets.' not in str(unit_job)
     assert 'OPENAI_API_KEY' not in str(unit_job)
-
-
-@pytest.mark.parametrize(('filename', 'job_name', 'guarded_marker'), [
-    ('agentic-worker.yml', 'candidate', 'agentic_worker.py" run'),
-    ('agentic-readiness.yml', 'readiness', 'check_agentic_sandbox.py'),
-    ('unit-tests.yml', 'worker-validation', 'check_agentic_sandbox.py'),
-])
-def test_hosted_codex_jobs_toggle_and_restore_apparmor_userns_policy(
-    filename, job_name, guarded_marker
-):
-    import yaml
-
-    steps = yaml.safe_load(source(filename))['jobs'][job_name]['steps']
-    permit_index, permit = next(
-        (index, step) for index, step in enumerate(steps)
-        if 'kernel.apparmor_restrict_unprivileged_userns=0' in step.get('run', '')
-    )
-    restore_index, restore = next(
-        (index, step) for index, step in enumerate(steps)
-        if 'kernel.apparmor_restrict_unprivileged_userns=$userns_policy' in step.get('run', '')
-    )
-    sandbox_index = next(
-        index for index, step in enumerate(steps)
-        if 'check_agentic_sandbox.py' in step.get('run', '')
-    )
-    guarded_index = next(
-        index for index, step in enumerate(steps)
-        if guarded_marker in step.get('run', '')
-    )
-    assert permit['if'] == "runner.environment == 'github-hosted'"
-    assert 'sysctl -n kernel.apparmor_restrict_unprivileged_userns' in permit['run']
-    assert restore['if'] == "always() && runner.environment == 'github-hosted'"
-    assert permit_index < sandbox_index <= guarded_index < restore_index
+    assert 'ANTHROPIC_API_KEY' not in str(unit_job)
+    assert 'apparmor_restrict_unprivileged_userns' not in str(unit_job)
 
 
 def test_nested_validation_deadlines_leave_time_to_report():
@@ -258,21 +244,21 @@ def test_nested_validation_deadlines_leave_time_to_report():
         assert job_seconds(filename, job) >= worker.VALIDATION_TIMEOUT + setup
 
 
-def test_worker_image_tags_and_renovate_sources_match_installed_codex():
+def test_worker_image_tags_and_renovate_sources_match_installed_opencode():
     from fnmatch import fnmatch
     import json
     import yaml
 
     dockerfile = repo_path('config/agentic/Dockerfile').read_text()
-    version = re.search(r'@openai/codex@(\d+\.\d+\.\d+)', dockerfile).group(1)
-    image = f'neurodesktop-agentic:codex-{version}'
+    version = re.search(r'ARG OPENCODE_VERSION="(\d+\.\d+\.\d+)"', dockerfile).group(1)
+    image = f'neurodesktop-agentic:opencode-{version}'
     controller = repo_path('.github/scripts/agentic_worker.py').read_text()
     assert re.search(r'^IMAGE = "([^"]+)"$', controller, re.M).group(1) == image
 
     config = json.loads(repo_path('renovate.json').read_text())
     manager = next(
         m for m in config['customManagers']
-        if m.get('depNameTemplate') == '@openai/codex'
+        if m.get('depNameTemplate') == 'anomalyco/opencode'
         and '/^config/agentic/Dockerfile$/' in m['managerFilePatterns']
     )
     rule = next(r for r in config['packageRules'] if r.get('groupName') == 'agentic worker image')

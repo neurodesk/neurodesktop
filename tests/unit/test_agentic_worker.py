@@ -55,7 +55,7 @@ def github(worker, monkeypatch):
     return responses, calls
 
 
-@pytest.mark.parametrize("script", ["agentic_worker.py", "check_agentic_sandbox.py"])
+@pytest.mark.parametrize("script", ["agentic_worker.py", "agentic_llm_proxy.py", "check_agentic_sandbox.py", "check_agentic_readiness.py"])
 def test_runner_host_scripts_load_without_python_311_datetime(script, tmp_path):
     # The self-hosted runner host executes these with Ubuntu 22.04's Python 3.10.
     (tmp_path / "sitecustomize.py").write_text("import datetime\ndel datetime.UTC\n")
@@ -229,42 +229,117 @@ def test_review_rejects_unowned_pr(worker, github, tmp_path, pr):
 
 
 def test_docker_has_no_publisher_credentials_or_host_socket(worker, monkeypatch, tmp_path):
-    for name in ("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"):
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY"):
         monkeypatch.setenv(name, f"secret-{name}")
-    args = worker.docker_args("task", tmp_path / "work", tmp_path / "control", tmp_path / "out", auth=tmp_path / "auth")
+    args = worker.docker_args("task", tmp_path / "work", tmp_path / "control", tmp_path / "out", proxy_dir=tmp_path / "proxy")
     joined = " ".join(args)
-    for forbidden in ("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "docker.sock"):
+    for forbidden in ("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "docker.sock", "unconfined", "/output"):
         assert forbidden not in joined
+    assert "--network=none" in args
     assert "--read-only" in args and "--cap-drop=ALL" in args
     assert f"type=bind,src={tmp_path / 'work' / '.git'},dst=/workspace/.git,readonly" in args
+    assert f"type=bind,src={tmp_path / 'proxy'},dst=/proxy" in args
 
 
-def test_validation_cannot_write_proposal_or_read_subscription(worker, tmp_path):
+def test_validation_cannot_write_proposal_or_reach_llm_proxy(worker, tmp_path):
     args = worker.docker_args("check", tmp_path / "work", tmp_path / "control", tmp_path / "out")
     assert "--network=none" in args
-    assert not any("/codex" in arg or "CODEX_HOME" in arg for arg in args)
+    assert not any("/proxy" in arg or "/codex" in arg or "unconfined" in arg for arg in args)
     outputs = [arg for arg in args if "dst=/output" in arg]
-    assert not outputs or all(arg.endswith(",readonly") for arg in outputs)
+    assert outputs and all(arg.endswith(",readonly") for arg in outputs)
 
 
-def test_worker_permissions_allow_local_sockets_only_under_deny_all_proxy(worker):
-    args = worker.permission_args()
-    settings = [args[index + 1] for index in range(0, len(args), 2) if args[index] == "-c"]
-    assert len(args) == len(settings) * 2
-    assert 'default_permissions="worker"' in settings
-    assert 'approval_policy="never"' in settings
-    assert 'features.network_proxy=true' in settings
-    assert 'permissions.worker.network.enabled=true' in settings
-    assert 'permissions.worker.network.allow_local_binding=true' in settings
-    assert 'permissions.worker.network.enable_socks5=false' in settings
-    assert 'permissions.worker.network.allow_upstream_proxy=false' in settings
-    assert 'permissions.worker.network.dangerously_allow_all_unix_sockets=true' in settings
-    assert 'permissions.worker.network.domains={}' in settings
-    assert 'features.hooks=false' in settings
-    assert 'features.multi_agent=false' in settings
-    filesystem = next(item for item in settings if item.startswith("permissions.worker.filesystem="))
-    for rule in ('"/codex"="deny"', '"/proc"="deny"', '"/output"="deny"', '"/workspace/.git"="read"'):
-        assert rule in filesystem
+def test_extract_opencode_result_handles_raw_and_fenced_json(worker):
+    payload = valid_result()
+    events = "\n".join([
+        json.dumps({"type": "step_start", "part": {"messageID": "m1", "type": "step-start"}}),
+        json.dumps({"type": "text", "part": {"messageID": "m1", "type": "text", "text": "Investigating..."}}),
+        json.dumps({"type": "text", "part": {"messageID": "m2", "type": "text", "text": "```json\n" + json.dumps(payload) + "\n```"}}),
+    ])
+    assert worker.extract_opencode_result(events) == payload
+    with pytest.raises(ValueError, match="structured result"):
+        worker.extract_opencode_result('{"type":"text","part":{"messageID":"m1","text":"not json"}}\n')
+
+
+@pytest.mark.parametrize(("provider", "path", "header_name", "expected_prefix"), [
+    ("openai", "/v1/responses", "Authorization", "Bearer "),
+    ("openai", "/v1/chat/completions", "Authorization", "Bearer "),
+    ("anthropic", "/v1/messages?beta=true", "x-api-key", ""),
+])
+def test_host_llm_proxy_injects_key_and_rejects_disallowed_requests(
+    worker, tmp_path, provider, path, header_name, expected_prefix,
+):
+    import http.client
+
+    seen = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+            resp = json.dumps({"ok": True}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, *args):
+            pass
+
+    upstream = HTTPServer(("127.0.0.1", 0), Upstream)
+    thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+    thread.start()
+    secret = "sk-proxy-test-key-" + "k" * 30
+    sock_path = tmp_path / "proxy" / "llm.sock"
+    bridge_mod = load_source_module("llm_bridge_test", "/opt/llm_bridge.py", "config/agentic/llm_bridge.py")
+    try:
+        with worker.llm_proxy.HostLLMProxy(
+            sock_path, provider, secret,
+            upstream_host="127.0.0.1", upstream_port=upstream.server_port, use_tls=False, timeout=5,
+        ):
+            bridge = bridge_mod.UnixSocketBridge(sock_path).start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", bridge.port, timeout=5)
+                conn.request(
+                    "POST", path,
+                    body=json.dumps({"hello": "world"}),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer spoofed",
+                        "x-api-key": "spoofed",
+                    },
+                )
+                resp = conn.getresponse()
+                assert resp.status == 200
+                assert json.loads(resp.read().decode()) == {"ok": True}
+                conn.close()
+
+                for bad_method, bad_path in (
+                    ("GET", "/v1/models"),
+                    ("POST", "/v1/files"),
+                    ("POST", "/v1/responses/../files"),
+                    ("CONNECT", "example.com:443"),
+                ):
+                    conn = http.client.HTTPConnection("127.0.0.1", bridge.port, timeout=5)
+                    conn.request(bad_method, bad_path)
+                    bad_resp = conn.getresponse()
+                    bad_resp.read()
+                    conn.close()
+                    assert bad_resp.status == 403
+            finally:
+                bridge.close()
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
+
+    assert len(seen) == 1
+    req_path, req_headers, _ = seen[0]
+    assert req_path == path
+    assert req_headers[header_name.lower()] == f"{expected_prefix}{secret}"
+    other = "x-api-key" if header_name.lower() == "authorization" else "authorization"
+    assert other not in req_headers
 
 
 def valid_result(**changes):
@@ -484,22 +559,17 @@ def test_branch_moved_during_run_skips_review_but_refuses_issue(worker, proposal
     assert not [path for path, _ in calls if path.endswith("/comments") or path.endswith("/pulls")]
 
 
-@pytest.mark.parametrize("auth_data", [
-    {"auth_mode": "chatgpt", "tokens": {"access_token": "x" * 40}},
-    {"auth_mode": "apikey", "OPENAI_API_KEY": "short"},
-    {"auth_mode": "apikey", "OPENAI_API_KEY": "sk-key with spaces 1234567890"},
-    {"auth_mode": "apikey"},
-])
-def test_worker_requires_usable_api_key_authentication(worker, tmp_path, auth_data):
-    worker.write_json(tmp_path / "auth.json", auth_data)
-    with pytest.raises(ValueError, match="OpenAI API key"):
-        worker.token_values(tmp_path)
+@pytest.mark.parametrize("spec", ["gpt-5.6-sol", "unknown/model", "openai/", "openai/bad model", ""])
+def test_parse_model_spec_rejects_invalid_values(worker, spec):
+    with pytest.raises(ValueError):
+        worker.llm_proxy.parse_model_spec(spec)
 
 
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
 @pytest.mark.parametrize("bad_key", ["", "short", "sk-has space-12345678901234", "sk-newline-12345678901234\n", None])
-def test_validate_api_key_rejects_unusable_values(worker, bad_key):
-    with pytest.raises(ValueError, match="OpenAI API key"):
-        worker.validate_api_key(bad_key)
+def test_validate_api_key_rejects_unusable_values(worker, provider, bad_key):
+    with pytest.raises(ValueError, match="API key"):
+        worker.llm_proxy.validate_api_key(provider, bad_key)
 
 
 @pytest.mark.parametrize("conclusion", ["success", "failure", "timed_out"])
@@ -662,7 +732,7 @@ def candidate(worker, git_repo, tmp_path, monkeypatch):
     worker.git("add", "tests", cwd=git_repo)
     worker.git("commit", "-m", "base test suite", cwd=git_repo)
     state = {
-        "calls": [], "auth_mounts": [], "result": valid_result(), "edit": "after\n", "validation_error": None,
+        "calls": [], "proxy_mounts": [], "result": valid_result(), "edit": "after\n", "validation_error": None,
         "base_sha": worker.git("rev-parse", "HEAD", cwd=git_repo),
     }
     original_command, original_run = worker.command, subprocess.run
@@ -670,20 +740,22 @@ def candidate(worker, git_repo, tmp_path, monkeypatch):
         if args[0] != "docker":
             return original_command(args, **kwargs)
         state["calls"].append(args)
-        if "codex" in args:
-            mount = next(arg for arg in args if arg.endswith(",dst=/codex"))
-            auth_dir = Path(mount.split(",src=", 1)[1].split(",dst=", 1)[0])
-            auth_file = auth_dir / "auth.json"
-            state["auth_mounts"].append((
-                auth_dir,
-                auth_dir.stat().st_mode & 0o777,
-                auth_file.stat().st_mode & 0o777,
-                json.loads(auth_file.read_text()),
+        if "/control/llm_bridge.py" in args:
+            mount = next(arg for arg in args if arg.endswith(",dst=/proxy"))
+            proxy_dir = Path(mount.split(",src=", 1)[1].split(",dst=", 1)[0])
+            sock_file = proxy_dir / "llm.sock"
+            state["proxy_mounts"].append((
+                proxy_dir,
+                proxy_dir.stat().st_mode & 0o777,
+                sock_file.stat().st_mode & 0o777,
+                sock_file.is_socket(),
             ))
             if state["edit"] is not None:
                 (git_repo / "file.txt").write_text(state["edit"])
-            worker.write_json(output / "result.json", state["result"])
-            return ""
+            return json.dumps({
+                "type": "text",
+                "part": {"messageID": "m1", "type": "text", "text": json.dumps(state["result"])},
+            }) + "\n"
         if state["validation_error"]:
             raise state["validation_error"]
         return "3 passed in 0.1s\n"
@@ -698,24 +770,22 @@ def candidate(worker, git_repo, tmp_path, monkeypatch):
 
 def test_candidate_runs_independent_credential_free_validation(worker, candidate):
     state, repo, control, output, api_key = candidate
-    worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, api_key, "chosen-model")
+    worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, api_key, "openai/chosen-model")
     assert len(state["calls"]) == 2
     agent, validation = state["calls"]
-    assert "chosen-model" in agent and 'forced_login_method="api"' in agent
+    assert "--network=none" in agent
+    assert "--provider" in agent and "openai" in agent and "chosen-model" in agent
     assert api_key not in " ".join(agent)
     assert "OPENAI_API_KEY" not in " ".join(agent)
-    auth_dir, dir_mode, file_mode, auth_payload = state["auth_mounts"][0]
-    assert dir_mode == 0o700 and file_mode == 0o600
-    assert auth_payload == {"auth_mode": "apikey", "OPENAI_API_KEY": api_key}
-    assert not auth_dir.exists()
-    codex_index = agent.index("codex")
-    assert agent[codex_index - 5:codex_index + 2] == [
-        "5350s", "sh", "-c",
-        'python /control/validate.py --prepare-workspace /workspace && exec "$@"',
-        "sh", "codex", "exec",
-    ]
+    assert "unconfined" not in " ".join(agent)
+    proxy_dir, dir_mode, sock_mode, is_sock = state["proxy_mounts"][0]
+    assert dir_mode == 0o700 and sock_mode == 0o600 and is_sock
+    assert not proxy_dir.exists()
+    bridge_index = agent.index("/control/llm_bridge.py")
+    assert agent[bridge_index - 2:bridge_index + 1] == ["5350s", "python", "/control/llm_bridge.py"]
+    assert "--prepare-workspace" in agent
     assert "--network=none" in validation
-    assert str(auth_dir) not in " ".join(validation)
+    assert str(proxy_dir) not in " ".join(validation)
     assert any("dst=/baseline,readonly" in arg for arg in validation)
     assert validation[-6:] == ["python", "/control/validate.py", "--baseline", "/baseline", "--workspace", "/workspace"]
     assert "+after" in (output / "change.patch").read_text()
@@ -728,7 +798,7 @@ def test_candidate_runs_independent_credential_free_validation(worker, candidate
 def test_candidate_failed_validation_becomes_blocked(worker, candidate, error):
     state, repo, control, output, api_key = candidate
     state["validation_error"] = error
-    worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, api_key, "chosen-model")
+    worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, api_key, "openai/chosen-model")
     result = json.loads((output / "result.json").read_text())
     assert result["outcome"] == "blocked"
     proof, log = (output / "validation.txt").read_text().split("\n", 1)
@@ -744,10 +814,10 @@ def test_candidate_rejects_api_key_in_artifacts(worker, candidate, location):
     else:
         state["result"]["body"] = api_key
     with pytest.raises(ValueError, match="Credential"):
-        worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, api_key, "chosen-model")
+        worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, api_key, "openai/chosen-model")
     assert not (output / "change.patch").exists()
     assert not (output / "result.json").exists()
-    assert not state["auth_mounts"][0][0].exists()
+    assert not state["proxy_mounts"][0][0].exists()
     assert len(state["calls"]) == 1
 
 
@@ -755,7 +825,7 @@ def test_candidate_refuses_pr_without_patch(worker, candidate):
     state, repo, control, output, api_key = candidate
     state["edit"] = None
     with pytest.raises(ValueError, match="without a patch"):
-        worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, api_key, "chosen-model")
+        worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, api_key, "openai/chosen-model")
     assert len(state["calls"]) == 1
 
 
@@ -764,7 +834,7 @@ def test_candidate_rejects_output_inside_checkout(worker, candidate):
     nested_output = repo / "nested" / "output"
     nested_output.mkdir(parents=True)
     with pytest.raises(ValueError, match="outside the checkout"):
-        worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, nested_output, api_key, "chosen-model")
+        worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, nested_output, api_key, "openai/chosen-model")
     assert not state["calls"]
 
 
@@ -898,7 +968,7 @@ def test_candidate_reports_allowlisted_codex_failure_without_leaking_output(
     def command(args, **kwargs):
         if args[0] != "docker":
             return original_command(args, **kwargs)
-        mount = next(arg for arg in args if arg.endswith(",dst=/codex"))
+        mount = next(arg for arg in args if arg.endswith(",dst=/proxy"))
         auth_dir = Path(mount.split(",src=", 1)[1].split(",dst=", 1)[0])
         auth_dirs.append(auth_dir)
         emitted = f"private-url=https://secret.example/{sentinel} {api_key}\n{stderr}"
@@ -928,10 +998,10 @@ def test_candidate_reports_allowlisted_codex_failure_without_leaking_output(
     with pytest.raises(RuntimeError) as failure:
         worker.run_candidate(
             {"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]},
-            repo, control, output, api_key, "gpt-5.6-sol",
+            repo, control, output, api_key, "openai/gpt-5.6-sol",
         )
     message = str(failure.value)
-    assert "gpt-5.6-sol" in message
+    assert "openai/gpt-5.6-sol" in message
     assert expected in message
     assert removed and auth_dirs and not auth_dirs[0].exists()
     log = "".join([*traceback.format_exception(failure.value), *capfd.readouterr()])
@@ -961,7 +1031,7 @@ def test_candidate_failure_uses_final_error_line_and_ignores_earlier_noise(worke
     with pytest.raises(RuntimeError, match="model does not exist or is not accessible"):
         worker.run_candidate(
             {"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]},
-            repo, control, output, api_key, "gpt-5.6-sol",
+            repo, control, output, api_key, "openai/gpt-5.6-sol",
         )
 
 
@@ -981,10 +1051,10 @@ def test_candidate_outer_timeout_reports_clean_message_without_output(worker, ca
     with pytest.raises(RuntimeError) as failure:
         worker.run_candidate(
             {"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]},
-            repo, control, output, api_key, "gpt-5.6-sol",
+            repo, control, output, api_key, "openai/gpt-5.6-sol",
         )
     message = str(failure.value)
-    assert "timed out" in message and "gpt-5.6-sol" in message
+    assert "timed out" in message and "openai/gpt-5.6-sol" in message
     log = "".join([*traceback.format_exception(failure.value), *capfd.readouterr()])
     assert api_key not in log
     assert sentinel not in log
@@ -1484,7 +1554,7 @@ def test_stage_cli_copies_trusted_controller_and_locked_lint_context(tmp_path):
         "--workspace", str(repo_path(".")), "--directory", str(destination),
     ], check=True, capture_output=True, text=True)
 
-    for script in ("agentic_worker.py", "check_agentic_sandbox.py"):
+    for script in ("agentic_worker.py", "agentic_llm_proxy.py", "check_agentic_sandbox.py"):
         assert (destination / ".github" / "scripts" / script).read_bytes() == repo_path(f".github/scripts/{script}").read_bytes()
     assert not (destination / ".github" / "scripts" / "check_agentic_readiness.py").exists()
     for manifest in ("package.json", "package-lock.json"):
@@ -1563,7 +1633,7 @@ def test_candidate_failure_keeps_both_suite_reports_in_result_and_publication_ev
     )
     state["validation_error"] = worker.CommandFailure(["docker", "run"], subprocess.CompletedProcess([], 1, report, ""))
 
-    worker.run_candidate({"kind": "issue", "validation_sha": state["base_sha"]}, repo, control, output, api_key, "model")
+    worker.run_candidate({"kind": "issue", "validation_sha": state["base_sha"]}, repo, control, output, api_key, "openai/model")
 
     result = json.loads((output / "result.json").read_text())
     validation = (output / "validation.txt").read_text()
@@ -1582,7 +1652,7 @@ def test_candidate_outer_timeout_reports_incomplete_validation(worker, candidate
     state, repo, control, output, api_key = candidate
     state["validation_error"] = subprocess.TimeoutExpired("docker", 1800, output=partial_output)
 
-    worker.run_candidate({"kind": "issue", "validation_sha": state["base_sha"]}, repo, control, output, api_key, "model")
+    worker.run_candidate({"kind": "issue", "validation_sha": state["base_sha"]}, repo, control, output, api_key, "openai/model")
 
     assert "incomplete" in (output / "validation.txt").read_text().lower()
     assert json.loads((output / "result.json").read_text())["outcome"] == "blocked"
@@ -1618,7 +1688,7 @@ def test_blocked_notice_fits_a_result_at_the_combined_publication_limit(worker, 
     state["result"] = valid_result(body="B", pending_validation=["p" * 1000] * 49 + ["p" * 999])
     state["validation_error"] = RuntimeError("validation failed")
 
-    worker.run_candidate({"kind": "issue", "validation_sha": state["base_sha"]}, repo, control, output, api_key, "model")
+    worker.run_candidate({"kind": "issue", "validation_sha": state["base_sha"]}, repo, control, output, api_key, "openai/model")
 
     result = worker.validate_result(json.loads((output / "result.json").read_text()))
     assert result["outcome"] == "blocked"

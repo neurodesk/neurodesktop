@@ -37,5 +37,6 @@ jobs:
       subject: ${{ format('{0}', github.event.issue.number || inputs.issue-number) }}
     secrets:
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       AGENTIC_CI_TOKEN: ${{ secrets.AGENTIC_CI_TOKEN }}
       AGENTIC_PUSH_TOKEN: ${{ secrets.AGENTIC_PUSH_TOKEN }}
