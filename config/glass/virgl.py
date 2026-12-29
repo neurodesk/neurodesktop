@@ -460,7 +460,7 @@ def main() -> int:
     if sys.argv[1:] == ["check"]:
         return 0 if render_node() is not None else 1
     if sys.argv[1:] == ["wait-ready"]:
-        if wait_ready(SOCKET):
+        if wait_ready(SOCKET, timeout=WAIT_READY_TIMEOUT, poll=WAIT_READY_POLL):
             return 0
         print(
             f"virgl.py: bridge socket {SOCKET} did not become ready within "
