@@ -29,7 +29,9 @@ if "limits-id" in args or "--cgroupns=private" in args:
     stage = "limits-" + args[0]
     if args[0] == "exec":
         stage = "limits-job" if "srun" in args else "limits-setup"
-elif args[0] in ("run", "kill", "start", "stop"):
+elif args[0] == "start":
+    stage = "restart" if sum(call == ["start", "slurm-id"] for call in calls) > 1 else "start"
+elif args[0] in ("create", "kill", "stop"):
     stage = args[0]
 elif args[0] == "rm":
     stage = "cleanup"
@@ -43,7 +45,7 @@ elif args[-1] == "/opt/neurodesktop/setup_and_start_slurm.sh":
         if failure != "no-fallback-message":
             output = "[WARN] SLURM fallback activated: auto fallback"
     else:
-        restarted = any(call[0] == "start" for call in calls)
+        restarted = sum(call == ["start", "slurm-id"] for call in calls) > 1
         stage = "restarted-setup" if restarted else "setup"
 elif "proctrack/linuxproc" in command:
     stage = "cgroup-fallback-config"
@@ -64,8 +66,8 @@ elif "pytest" in args:
     stage = "tests"
 else:
     stage = "other"
-if args[0] == "run":
-    output = "limits-id" if stage == "limits-run" else "slurm-id"
+if args[0] == "create":
+    output = "limits-id" if stage == "limits-create" else "slurm-id"
 print(output)
 with open(trace + ".stages", "a") as stream:
     stream.write(stage + "\\n")
@@ -99,25 +101,29 @@ def validate(tmp_path):
 def test_slurm_image_validation_restarts_before_the_suites_and_cleans_up(validate):
     result, calls, stages = validate()
     assert result.returncode == 0, result.stderr
-    run = calls[0]
-    name = run[run.index("--name") + 1]
+    create = calls[0]
+    name = create[create.index("--name") + 1]
     assert name.startswith("neurodesktop-slurm-test-")
-    assert run == ["run", "-d", "--init", "--user", "root", "--name", name,
-                   "-e", "NEURODESKTOP_SLURM_ENABLE=1", "-e", "NEURODESKTOP_SLURM_MODE=local",
-                   "--entrypoint", "/bin/bash", "candidate:slurm", "-c", "sleep infinity"]
+    assert create == ["create", "--init", "--user", "root", "--name", name,
+                      "-e", "NEURODESKTOP_SLURM_ENABLE=1", "-e", "NEURODESKTOP_SLURM_MODE=local",
+                      "--entrypoint", "/bin/bash", "candidate:slurm", "-c", "sleep infinity"]
+    assert calls[1] == ["start", "slurm-id"]
     assert stages == [
-        "run", "no-image-key", "setup", "munge-key-cp", "job", "early-state",
-        "kill", "start", "restarted-setup", "munge-key-cmp", "accounting 1",
+        "create", "start", "no-image-key", "setup", "munge-key-cp", "job", "early-state",
+        "kill", "restart", "restarted-setup", "munge-key-cmp", "accounting 1",
         "job", "held-job", "complete-state",
-        "stop", "start", "restarted-setup", "munge-key-cmp", "accounting 1 2",
+        "stop", "restart", "restarted-setup", "munge-key-cmp", "accounting 1 2",
         "queue", "job",
         "tests", "tests",
-        "stop", "start", "cgroup-fallback-setup", "cgroup-fallback-config", "job",
-        "limits-run", "limits-setup", "limits-job", "stop", "cleanup", "limits-stop", "limits-rm",
+        "stop", "restart", "cgroup-fallback-setup", "cgroup-fallback-config", "job",
+        "limits-create", "limits-start", "limits-setup", "limits-job",
+        "stop", "cleanup", "limits-stop", "limits-rm",
     ]
-    limits_run, setup, job = calls[-7:-4]
-    assert "--cgroupns=private" in limits_run and "writable-cgroups=true" in limits_run
-    assert "NEURODESKTOP_SLURM_USE_CGROUP=1" in limits_run
+    limits_create, limits_start, setup, job = calls[-8:-4]
+    assert limits_create[0] == "create"
+    assert "--cgroupns=private" in limits_create and "writable-cgroups=true" in limits_create
+    assert "NEURODESKTOP_SLURM_USE_CGROUP=1" in limits_create
+    assert limits_start == ["start", "limits-id"]
     assert setup == ["exec", "limits-id", "/opt/neurodesktop/setup_and_start_slurm.sh"]
     assert "--mem=100" in job and "104857600" in job[-1]
     assert ["exec", "--user", "jovyan", "slurm-id", "pytest", "/opt/tests/test_slurm.py", "-v"] in calls
@@ -157,15 +163,33 @@ def test_slurm_image_validation_stops_at_the_first_failure(validate, failure, st
     assert stages[-3] == last
 
 
-@pytest.mark.parametrize("failure", ["run", "limits-run"])
-def test_failed_run_does_not_clean_up_an_unowned_container(validate, failure):
+@pytest.mark.parametrize("failure", ["create", "limits-create"])
+def test_failed_create_does_not_clean_up_an_unowned_container(validate, failure):
     result, calls, stages = validate(failure)
     assert result.returncode == 37
-    if failure == "run":
-        assert stages == ["run"]
+    if failure == "create":
+        assert stages == ["create"]
     else:
-        assert calls[-3][0] == "run"
+        assert calls[-3][0] == "create"
         assert calls[-2:] == [["stop", "slurm-id"], ["rm", "slurm-id"]]
+
+
+@pytest.mark.parametrize("failure", ["start", "limits-start"])
+def test_failed_first_start_cleans_up_created_container(validate, failure):
+    result, calls, stages = validate(failure)
+    assert result.returncode == 37
+    if failure == "start":
+        assert stages == ["create", "start", "stop", "cleanup"]
+        assert calls[-3:] == [["start", "slurm-id"], ["stop", "slurm-id"], ["rm", "slurm-id"]]
+    else:
+        assert stages[-6:] == [
+            "limits-create", "limits-start", "stop", "cleanup", "limits-stop", "limits-rm",
+        ]
+        assert calls[-5:] == [
+            ["start", "limits-id"],
+            ["stop", "slurm-id"], ["rm", "slurm-id"],
+            ["stop", "limits-id"], ["rm", "limits-id"],
+        ]
 
 
 @pytest.mark.parametrize("failure", ["cleanup", "limits-rm"])
