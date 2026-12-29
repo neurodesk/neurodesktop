@@ -110,10 +110,9 @@ WORKING_MODELS=()
 WORKING_MODEL_LABELS=()
 SELECTED_MODEL=""
 
-# Copy AGENTS.md from /opt to current directory.
-if [ ! -f ./AGENTS.md ]; then
-    cp /opt/AGENTS.md ./AGENTS.md
-fi
+# Seed /opt/AGENTS.md into the current directory, refreshing an unedited copy
+# of an earlier image revision.
+/opt/neurodesktop/seed_agents_guidance.sh ./AGENTS.md
 
 ensure_opencode_config_file() {
     mkdir -p "${OPENCODE_CONFIG_DIR}"

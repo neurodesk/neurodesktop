@@ -2443,3 +2443,41 @@ def test_claude_prints_brain_researcher_inactive_banner(tmp_path):
 
     assert result.returncode == 0, f"Wrapper execution failed: {result.stdout}"
     assert "Brain Researcher MCP server: inactive" in result.stdout
+
+
+def test_opencode_wrapper_refreshes_an_outdated_guidance_seed(tmp_path, monkeypatch):
+    """An unedited earlier AGENTS.md seed picks up the image's current guidance."""
+    import hashlib
+
+    monkeypatch.setenv(
+        "NEURODESKTOP_TEST_OPENCODE_WRAPPER", str(repo_path("config/agents/opencode"))
+    )
+    test_wrapper, _home_dir, env = make_opencode_litellm_wrapper(tmp_path)
+    old, current = "guidance revision: old\n", "guidance revision: current\n"
+    image = tmp_path / "image"
+    image.mkdir()
+    (image / "AGENTS.md").write_text(current, encoding="utf-8")
+    previous = image / "previous.sha256"
+    previous.write_text(hashlib.sha256(old.encode()).hexdigest() + "\n", encoding="utf-8")
+    helper = image / "seed_agents_guidance.sh"
+    helper.write_text(
+        repo_path("config/agents/seed_agents_guidance.sh").read_text(encoding="utf-8")
+        .replace("/opt/neurodesktop/agents_previous_seeds.sha256", str(previous))
+        .replace("/opt/AGENTS.md", str(image / "AGENTS.md")),
+        encoding="utf-8",
+    )
+    helper.chmod(0o755)
+    contents = test_wrapper.read_text(encoding="utf-8")
+    assert "/opt/neurodesktop/seed_agents_guidance.sh ./AGENTS.md" in contents
+    test_wrapper.write_text(
+        contents.replace("/opt/neurodesktop/seed_agents_guidance.sh", str(helper)),
+        encoding="utf-8",
+    )
+    (tmp_path / "AGENTS.md").write_text(old, encoding="utf-8")
+
+    returncode, output = run_pty_command(
+        [str(test_wrapper)], "neurodesk-test-key\n1\nn\n", cwd=tmp_path, env=env
+    )
+
+    assert returncode == 0, output
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == current

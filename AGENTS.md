@@ -34,6 +34,10 @@
 
 ## Subsystem safeguards
 
+- When changing `config/agents/AGENTS.md`, append the outgoing revision's
+  SHA-256 to `config/agents/agents_previous_seeds.sha256` so unedited workspace
+  seeds refresh; run `pytest tests/unit/test_agents_guidance_seed.py`.
+
 - When changing the root image's base tag or direct package pins, run
   `python scripts/audit_image_versions.py` for the live release report and
   `pytest tests/unit/test_audit_image_versions.py`. The Dockerfile owns current

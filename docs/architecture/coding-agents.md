@@ -17,7 +17,27 @@ three agents share is described in [ASTRA integration](astra.md).
 ## Analysis workspace contract
 
 The image installs [`config/agents/AGENTS.md`](../../config/agents/AGENTS.md)
-as `/opt/AGENTS.md` and seeds it into agent-authored workspaces. It keeps
+as `/opt/AGENTS.md` and seeds it into agent-authored workspaces. The Codex,
+OpenCode, and Claude wrappers (Claude as `CLAUDE.md`), the T3 Codex launcher,
+and the Jupyter AI chat hook all seed through
+[`seed_agents_guidance.sh`](../../config/agents/seed_agents_guidance.sh). It
+copies the guidance when the file is absent and replaces an existing file only
+when its SHA-256 matches an earlier shipped revision listed in
+[`agents_previous_seeds.sha256`](../../config/agents/agents_previous_seeds.sha256),
+so unedited seeds follow image upgrades while project edits, symlinks, and
+unrelated files stay untouched. The shell helper publishes only by exclusive
+hard link, so it neither seeds nor refreshes on a filesystem without hard links.
+The Jupyter AI hook creates an absent file with an exclusive `O_EXCL` write and
+uses the same hard-link rule only for refreshes. A refresh renames the old file
+aside, checks what it actually moved, and deletes it only after publishing
+while it is still unedited, so a file saved, created or swapped in meanwhile is
+restored or kept. An edit written through an editor's open file before that
+final check survives as `AGENTS.md.previous.*` beside the destination; a write
+landing between the final check and the deletion can still be lost, because
+closing that window would need cooperative locking.
+Changing `config/agents/AGENTS.md` must add the
+outgoing revision's digest; a unit test checks the list against git history.
+The contract keeps
 substantive data retrieval and neuroimaging computation in retained Slurm
 scripts while allowing lightweight module, command-interface, dataset-metadata,
 ASTRA, and file-format discovery in the active shell.
@@ -307,8 +327,9 @@ that compares a specification's declared software with what really ran. See
 `neurodesk agent preflight` (`neurodesk-agent-preflight` in agent guidance) reports the installed guidance revision, differences
 from workspace `AGENTS.md` or `CLAUDE.md`, Lmod availability, and live Slurm
 node capacity and state. Its scheduler query has a 15-second timeout.
-Differences can represent project edits or an older seed; preflight never
-rewrites those files. Existing workspaces can run the command after an image
+It names a file that is an unedited copy of a listed earlier revision and
+otherwise treats a difference as a project edit; preflight never rewrites
+those files. Existing workspaces can run the command after an image
 upgrade to consult current environment guidance without replacing project rules.
 The command does not verify module payloads or account/QOS limits.
 

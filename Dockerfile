@@ -1619,6 +1619,8 @@ RUN --mount=type=bind,source=config/agents/patch_agent_skills.py,target=/tmp/pat
 RUN --mount=type=bind,source=config/jupyter/restore_home_defaults.sh,target=/tmp/restore_home_defaults.sh,ro \
     --mount=type=bind,source=config/jupyter/update_page_config.py,target=/tmp/update_page_config.py,ro \
     --mount=type=bind,source=config/agents/AGENTS.md,target=/tmp/agents/AGENTS.md,ro \
+    --mount=type=bind,source=config/agents/agents_previous_seeds.sha256,target=/tmp/agents/agents_previous_seeds.sha256,ro \
+    --mount=type=bind,source=config/agents/seed_agents_guidance.sh,target=/tmp/agents/seed_agents_guidance.sh,ro \
     --mount=type=bind,source=config/agents/claude,target=/tmp/agents/claude,ro \
     --mount=type=bind,source=config/agents/claude_exec,target=/tmp/agents/claude_exec,ro \
     --mount=type=bind,source=config/agents/opencode,target=/tmp/agents/opencode,ro \
@@ -1638,6 +1640,10 @@ RUN --mount=type=bind,source=config/jupyter/restore_home_defaults.sh,target=/tmp
     install -m 0755 -o root -g users /tmp/restore_home_defaults.sh /opt/neurodesktop/restore_home_defaults.sh \
     && install -m 0755 -o root -g users /tmp/update_page_config.py /opt/neurodesktop/update_page_config.py \
     && install -D -m 0644 /tmp/agents/AGENTS.md /opt/AGENTS.md \
+    # Workspace guidance seeding: wrappers refresh only unedited copies of
+    # the earlier revisions listed by digest.
+    && install -m 0644 -o root -g users /tmp/agents/agents_previous_seeds.sha256 /opt/neurodesktop/agents_previous_seeds.sha256 \
+    && install -m 0755 -o root -g users /tmp/agents/seed_agents_guidance.sh /opt/neurodesktop/seed_agents_guidance.sh \
     && install -m 0755 -o root -g root /tmp/agents/claude /usr/local/sbin/claude \
     && install -m 0755 -o root -g root /tmp/agents/claude_exec /opt/neurodesktop/claude-exec \
     && install -m 0755 -o root -g root /tmp/agents/opencode /usr/local/sbin/opencode \

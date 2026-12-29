@@ -9,8 +9,8 @@ fi
 
 # T3 probes the provider from its own working directory, which may be
 # read-only; seeding guidance must never stop the app server from starting.
-if [ ! -e ./AGENTS.md ] && [ -r /opt/AGENTS.md ]; then
-    cp /opt/AGENTS.md ./AGENTS.md 2>/dev/null || true
+if [ -x /opt/neurodesktop/seed_agents_guidance.sh ]; then
+    /opt/neurodesktop/seed_agents_guidance.sh ./AGENTS.md || true
 fi
 
 exec /opt/neurodesktop/t3-agent-exec codex /usr/bin/codex "$@"
