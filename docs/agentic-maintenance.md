@@ -1,48 +1,42 @@
 ---
 title: Agentic maintenance workflows
-description: Run subscription-authenticated Codex on the existing self-hosted runner and review its proposed fixes
+description: Run API-key authenticated Codex on GitHub-hosted runners and review its proposed fixes
 parent: index.md
 status: current
-last-reviewed: "2026-12-28"
+last-reviewed: "2026-12-29"
 ---
 
 # Agentic maintenance workflows
 
-Neurodesktop uses the existing self-hosted Actions runner to run Codex with a
-dedicated ChatGPT subscription login. New issues lead to investigation and a
-proposed fix in a draft pull request. Scheduled jobs cover five maintenance
-categories each week. GitHub-hosted jobs prepare tasks and publish changes.
+Neurodesktop uses GitHub-hosted `ubuntu-latest` Actions runners to run Codex
+with a repository `OPENAI_API_KEY` secret. New issues lead to investigation and
+a proposed fix in a draft pull request. Scheduled jobs cover five maintenance
+categories each week. Separate hosted jobs prepare tasks, generate and validate
+candidates, and publish changes.
 
 This page covers setup and operation. See
 [Agentic CI workflows](architecture/agentic-workflows.md) for the trust
-boundaries and [the redesign record](designs/agentic-subscription-redesign.md)
-for the reasons behind the change.
+boundaries and [the September 2026 redesign record](designs/agentic-subscription-redesign.md)
+for the earlier migration off gh-aw.
 
 ## Configure the worker
 
-The repository contains the workflow implementation. The runner still needs
-a persistent authentication directory and a working Docker daemon before the
-first live run. Repository changes do not provision these resources.
+The repository contains the workflow implementation. Configure the required
+secret and repository variables before enabling unattended execution.
 
-| Repository variable | Default | Purpose |
-| --- | --- | --- |
-| `AGENTIC_ENABLED` | unset | Set to `true` after runner readiness checks to enable issue, maintenance, and review execution |
-| `AGENTIC_RUNNER` | `neurodesk-syd-arcrunner-neurodesktop` | Runner label for the Codex job |
-| `AGENTIC_CODEX_HOME` | `/var/lib/neurodesktop-codex` | Persistent dedicated Codex authentication directory on that runner |
-| `AGENTIC_CODEX_MODEL` | `gpt-5.6-sol` | Explicit model for the agent |
+| Setting | Kind | Default | Purpose |
+| --- | --- | --- | --- |
+| `OPENAI_API_KEY` | Secret | required | OpenAI API key used only in the isolated candidate execution step |
+| `AGENTIC_ENABLED` | Variable | unset | Set to `true` after readiness checks to enable issue, maintenance, and review execution |
+| `AGENTIC_CODEX_MODEL` | Variable | `gpt-5.6-sol` | Explicit OpenAI model for the agent |
 
-The directory must survive replacement of the runner process or pod. The
-existing Actions Runner Controller setup uses a Docker-in-Docker sidecar.
-Bind-mount sources must exist at identical absolute paths in both the runner
-container and the Docker daemon's container. That includes the checkout,
-`RUNNER_TEMP`, and the persistent authentication directory. A path visible
-only in the runner container cannot be mounted by the sidecar's Docker daemon.
-
-An administrator must provide the persistent volume claim and mount the
-credential directory into both containers. Match ownership to the account
-that launches the worker. Do not use a personal home directory containing
-unrelated credentials. The repository does not configure the runner's PVC or
-Kubernetes mounts.
+No self-hosted runner or persistent authentication directory is required.
+During each candidate run, the controller reads `OPENAI_API_KEY` on the hosted
+runner, removes it from the host process environment, writes an ephemeral
+mode-`0600` `auth.json` (`auth_mode: "apikey"`) inside a private mode-`0700`
+temporary directory under `RUNNER_TEMP`, mounts it at `/codex`, and removes it
+before independent offline validation starts. Set a hard monthly spend limit on
+the API key in the OpenAI dashboard.
 
 Each worker run builds `neurodesktop-agentic:codex-0.168.0` from a staged trusted
 context containing [`config/agentic/Dockerfile`](../config/agentic/Dockerfile)
@@ -59,12 +53,7 @@ baseline contains only tests. The validator redirects that helper to the
 patched checkout. Merge baseline test-path fixes before retrying blocked
 repairs, so their frozen snapshots include the corrected tests.
 
-The image pins Codex CLI `0.168.0`. Verify Docker can build and
-run that image on the selected runner. The first build needs outbound access
-to its package and base-image sources.
-
-On the trusted runner, build the image and create the private directory as
-an administrator. Run these commands as the account that runs Actions jobs:
+The image pins Codex CLI `0.168.0`. To build and probe the worker locally:
 
 ```bash
 agentic_control=$(mktemp -d)
@@ -73,80 +62,41 @@ python3 .github/scripts/agentic_worker.py stage \
 docker build --tag neurodesktop-agentic:codex-0.168.0 \
   --build-arg WORKER_UID="$(id -u)" --build-arg WORKER_GID="$(id -g)" \
   "$agentic_control/config/agentic"
-sudo install -d -m 700 -o "$(id -u)" -g "$(id -g)" /var/lib/neurodesktop-codex
-docker run --rm -it --user "$(id -u):$(id -g)" \
-  --env CODEX_HOME=/codex \
-  --mount type=bind,src=/var/lib/neurodesktop-codex,dst=/codex \
-  neurodesktop-agentic:codex-0.168.0 \
-  codex -c 'cli_auth_credentials_store="file"' login --device-auth
-```
-
-Complete the device login in your browser. Use the configured path if
-`AGENTIC_CODEX_HOME` differs from the default. If the directory already exists,
-check that it belongs to the runner account before changing its ownership.
-Do not replace a healthy existing authentication file. The image's pinned CLI
-creates file-backed credentials in the same directory used by normal jobs.
-The build arguments create the runner's UID/GID entry inside the image, which
-tools such as `ssh-keygen` require.
-If device login is unavailable, follow OpenAI's headless-login alternatives
-linked from the [authentication research](designs/agentic-codex-auth-research.md).
-
-After building the image, run the credential-free sandbox check:
-
-```bash
 python3 .github/scripts/check_agentic_sandbox.py
 ```
 
-Use `--sudo` only when your local Docker installation requires `sudo -n`.
+The build arguments create the runner's UID/GID entry inside the image, which
+tools such as `ssh-keygen` require. Use `--sudo` only when your local Docker
+installation requires `sudo -n`.
 The probe uses dummy credentials and makes no model call. It verifies stdin,
-checkout writes, denied credential/process/output reads, protected writes,
+checkout writes, absent credential environment variables, denied
+credential/process/output reads, protected writes,
 in-sandbox loopback TCP and Unix sockets, blocked external TCP/UDP/DNS,
 isolation from outer-container loopback listeners, and deny-all proxy
 enforcement. It also checks that temporary bind mounts
 are visible to Docker. Each attempt allows 120 seconds and retries once on a
 timeout (never on a non-zero exit or modified dummy auth file), reporting
 container state and bounded output tails when a timeout occurs. Every worker
-run executes this probe before Codex.
-The administrator must still verify the real persistent auth mount.
+run and pull-request unit-test run executes this probe before Codex or canary
+validation.
 
-The workflows use no `OPENAI_API_KEY` or `CODEX_API_KEY`. Do not copy the login
-file into GitHub secrets, caches, logs, or artifacts. Normal runs preserve
-Codex's refreshed credentials. A global Actions concurrency group queues
-workers, and host and container file locks prevent simultaneous use of the
-authentication directory. The container retains its lock if the runner
-process disappears and stops Codex after 5,350 seconds. Do not share that
-login with another uncoordinated worker.
-
-OpenAI documents subscription login and saved-auth reuse in `codex exec`.
-Its account-authentication CI guide explicitly says not to use this pattern
-for public/open-source repositories. This public repository's subscription
-worker does not comply with that guidance; a private runner does not erase
-that caveat. See the exact sources and implications in
-[Codex authentication research](designs/agentic-codex-auth-research.md).
+A global Actions concurrency group (`neurodesktop-agentic-worker`) serializes
+candidate jobs to bound concurrent API usage, and an internal container timeout
+stops Codex after 5,350 seconds.
 
 ## Verify setup with one issue
 
-After configuring the runner and completing login, manually run **Agentic
-runner readiness**. It provisions the four agent labels, then checks the real Docker mounts, sandbox, private file
-permissions, and matching authentication storage in the runner and daemon.
-It also runs both checkout suites in a disposable unchanged clone using the
-actual offline validator. It does not call a model or prove the saved session
-is still valid. The unit-test workflow runs the same test-readiness canary on
-pull requests, without accessing subscription storage.
-
-Readiness distinguishes storage setup from account authentication. If the
-configured directory is absent, check the runner's `AGENTIC_CODEX_HOME` value
-and persistent-volume mounts. If that directory exists but lacks `auth.json`,
-the dedicated Codex login has not saved data there. The readiness check reports
-these cases without including credentials in its diagnostic or claiming that an
-account session is unauthenticated. The storage check requires a successful
-worker image build. It runs even if the checkout canary fails, unless the
-workflow is cancelled.
+After setting `OPENAI_API_KEY`, manually run **Agentic runner readiness**. It
+provisions the four agent labels, builds the worker image on `ubuntu-latest`,
+runs the credential-free sandbox probe and offline checkout canary, and checks
+that `OPENAI_API_KEY` is configured and readable by the pinned Codex CLI inside
+a `--network=none` container without displaying credentials or calling a model.
+The unit-test workflow runs the same sandbox probe and test-readiness canary on
+pull requests without accessing any secrets.
 
 Set the repository variable `AGENTIC_ENABLED=true`, then manually dispatch
-the issue workflow for a small existing bug. Verify that
-preparation completes on a hosted runner, the Codex job acquires the configured
-self-hosted runner, and validation runs in a separate container.
+the issue workflow for a small existing bug. Verify that preparation, candidate
+execution, offline validation, and publication complete cleanly.
 
 A successful fix produces a draft PR with the issue link, the concrete change,
 and checkout test evidence. Required image validation that could not run must
@@ -172,15 +122,14 @@ python3 .github/scripts/agentic_worker.py canary \
 The canary retains validation evidence in `$agentic_canary/canary-validation.txt`,
 including when validation fails.
 
-This check and the sandbox probe make no model request. The production
-runner's persistent mounts, account access, and complete issue-to-PR canary
-still require administrator verification.
+This check and the sandbox probe make no model request. Live API entitlement
+and complete issue-to-PR publication are verified by dispatching a real task.
 
 Until that variable is set, failure reporting still creates issues but does
 not dispatch repair or record a dispatch marker. After activation, manually
 dispatch repair for any earlier failure issue that still needs attention.
-Clear the variable to stop new work while repairing runner
-configuration. Existing running jobs must be canceled separately.
+Clear the variable to stop new work while pausing automation. Existing running
+jobs must be canceled separately.
 
 ## Issue and failure handling
 
@@ -257,27 +206,28 @@ ready or merges it.
 All Actions checkouts disable persisted Git credentials. The hosted publisher
 passes authentication to Git through process environment configuration.
 
-The agent container has subscription credentials but no GitHub publishing
-token. Validation runs in another container with neither authentication nor
-network access. Hosted publication consumes `task.json`, `result.json`, `change.patch`, and
-`validation.txt`. Raw Codex stdout and account state are not uploaded. Container
-isolation separates the host from the agent, while the named Codex `worker`
-permissions profile blocks model tools from reading `/codex`, `/proc`, and
-`/output`. Tools can edit the checkout and run local loopback TCP or Unix
-socket test fixtures inside Bubblewrap's isolated network namespace, but cannot
-write Git metadata, reach outer-container listeners, or access any external
-network directly or through Codex's deny-all managed proxy. Codex hooks and
-multi-agent execution are disabled. The pre-run sandbox probe checks these
-restrictions against the actual image.
+The agent container has ephemeral API-key authentication in `/codex/auth.json`
+(not in its environment variables) and no GitHub publishing token. Validation
+runs in another container with neither authentication nor network access, after
+the ephemeral auth directory has been removed. Hosted publication consumes
+`task.json`, `result.json`, `change.patch`, and `validation.txt`. Raw Codex
+stdout and credentials are not uploaded. Container isolation separates the host
+from the agent, while the named Codex `worker` permissions profile blocks model
+tools from reading `/codex`, `/proc`, and `/output`. Tools can edit the checkout
+and run local loopback TCP or Unix socket test fixtures inside Bubblewrap's
+isolated network namespace, but cannot write Git metadata, reach outer-container
+listeners, or access any external network directly or through Codex's deny-all
+managed proxy. Codex hooks and multi-agent execution are disabled. The pre-run
+sandbox probe checks these restrictions against the actual image.
 
 The outer authentication container permits unconfined seccomp and AppArmor
 profiles so Codex can create the nested Bubblewrap sandbox. It still drops
 all Linux capabilities and forbids privilege escalation. These exceptions
 make the tested inner sandbox necessary; Docker alone does not conceal auth.
-Codex itself can access the login to authenticate and refresh it. An exact
+Codex itself can read `/codex/auth.json` to authenticate API requests. An exact
 credential-value scan rejects the proposed patch or result if either contains
-known pre-run or refreshed token values. That scan does not detect every
-possible transformed disclosure and is not a replacement for the sandbox.
+the API key value. That scan does not detect every possible transformed
+disclosure and is not a replacement for the sandbox.
 
 Before independent testing, the controller resets the checkout and reapplies
 exactly `change.patch`, removing ignored or untracked state left by the agent.
@@ -339,14 +289,12 @@ compiled locks, or custom gh-aw timeout detector to regenerate.
 
 ## Recover a stopped run
 
-For authentication failures, sign in again on the runner using its dedicated
-Codex home. Do not reset that directory during a healthy run. Subscription
-limits are shared with other work on the account, so exhausted capacity needs
-the allowance to reset or the account's available credits to change.
+For authentication or quota failures, check the `OPENAI_API_KEY` repository
+secret and its project permissions, rate limits, and spend cap in the OpenAI
+dashboard, then run **Agentic runner readiness** before retrying work.
 
-For a queued job, check the runner label, runner availability, and the job
-currently holding the global worker slot. Check persistent storage and the
-host lock if the runner is available but cannot acquire authentication state.
+For a queued job, check the job currently holding the
+`neurodesktop-agentic-worker` concurrency slot.
 
 For publication failures, choose **Re-run failed jobs** after correcting the
 cause. This preserves the prepared task and candidate artifacts for the

@@ -1,9 +1,9 @@
 ---
 title: Agentic CI workflows
-description: Failure reporting, issue repair, scheduled maintenance, and subscription-authenticated Codex execution through conventional Actions
+description: Failure reporting, issue repair, scheduled maintenance, and API-key Codex execution through conventional Actions
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-28"
+last-reviewed: "2026-12-29"
 ---
 
 # Agentic CI workflows
@@ -211,14 +211,15 @@ itself cannot fit,
 the record names the exact omitted job and step counts and links the source
 attempt. Generic context trimming does not trim packed failure evidence again.
 
-The Codex job runs on the configured existing self-hosted runner. It invokes
-`codex exec` in a disposable Docker container using a persistent dedicated
-ChatGPT login. Global Actions concurrency queues worker jobs, and a host lock
-serializes access to the authentication directory. The CLI refreshes that
-state in place. Jobs have finite execution bounds.
+The Codex job runs on a GitHub-hosted `ubuntu-latest` runner. It invokes
+`codex exec` in a disposable Docker container using an ephemeral mode-`0600`
+`auth.json` populated from the `OPENAI_API_KEY` repository secret. Global
+Actions concurrency (`neurodesktop-agentic-worker`) serializes candidate jobs
+to bound concurrent API spend. Jobs have finite execution bounds.
 
-The agent container receives a checkout, task context, and Codex authentication.
-It receives no GitHub publication token or Docker socket. The named Codex
+The agent container receives a checkout, task context, and an ephemeral
+`/codex/auth.json` file (never `OPENAI_API_KEY` in container environment
+variables). It receives no GitHub publication token or Docker socket. The named Codex
 `worker` permissions profile denies model-tool access to `/codex`, `/proc`,
 and `/output`, makes Git metadata read-only, and isolates model-tool
 networking through Codex's managed network proxy (`features.network_proxy=true`,
@@ -327,15 +328,16 @@ in the offline validator remain explicit pending work in the draft, following
 [Testing](../testing.md). A green worker job is not evidence that those image
 checks passed.
 
-## Subscription authentication and remaining trust
+## API-key authentication and remaining trust
 
 Each worker run builds `neurodesktop-agentic:codex-0.168.0` from the trusted
-[`config/agentic/Dockerfile`](../../config/agentic/Dockerfile), using Docker's
-layer cache. The controller's `stage` command assembles a narrow build context
-from that trusted checkout, including the JavaScript lint package manifest and
-lockfile. The preparation artifact carries these inputs separately from the
-candidate checkout. `WORKER_UID` and `WORKER_GID` build arguments create the runner's
-identity inside the image. The image pins Codex CLI `0.168.0`.
+[`config/agentic/Dockerfile`](../../config/agentic/Dockerfile) on
+`ubuntu-latest`. The controller's `stage` command assembles a narrow build
+context from that trusted checkout, including the JavaScript lint package
+manifest and lockfile. The preparation artifact carries these inputs separately
+from the candidate checkout. `WORKER_UID` and `WORKER_GID` build arguments
+create the runner's identity inside the image. The image pins Codex CLI
+`0.168.0`.
 The build rejects a different installed CLI version. Renovate updates the
 installation pin and the matching version check together.
 
@@ -359,36 +361,22 @@ validation remains offline and credential-free.
 The `canary` command validates a disposable unchanged clone through the same
 credential-free Docker path and frozen-suite runner used for candidates. It
 does not modify the caller's checkout or make a model request. Both the manual
-readiness workflow and the unit-test workflow build the staged worker and run
-this check. A failure writes the bounded report for artifact upload and emits
-the same report in the credential-free step log so workflow incidents retain
-the failing suite detail. The required `pytest tests/unit` context gates both the
+readiness workflow and the unit-test workflow build the staged worker on
+`ubuntu-latest` and run both `check_agentic_sandbox.py` and this check. A
+failure writes the bounded report for artifact upload and emits the same report
+in the credential-free step log so workflow incidents retain the failing suite
+detail. The required `pytest tests/unit` context gates both the
 checkout unit job and the offline canary, so a failing canary blocks merge.
 The canary result applies to the tested source revision and worker image;
-a successful login-storage check alone does not establish test readiness.
+an API-key setup check alone does not establish test readiness.
 Both workflows run unconditional cleanup through the staged controller before
 uploading canary evidence, including after cancellation or failure.
 
 `AGENTIC_CODEX_MODEL` defaults to `gpt-5.6-sol`.
-`AGENTIC_RUNNER` defaults to `neurodesk-syd-arcrunner-neurodesktop` and
-`AGENTIC_CODEX_HOME` defaults to `/var/lib/neurodesktop-codex`. The persistent
-directory must survive runner replacement. The runner uses a Docker-in-Docker
-sidecar, so checkout, temporary, and authentication paths must be visible at
-identical absolute mount locations to both runner and daemon. Administrators
-provision the PVC and mounts, then complete the dedicated account's device
-login.
-
-The workflows need no OpenAI API key and never transport the Codex login as a
-GitHub secret or artifact. Removing gh-aw is necessary because its built-in
-Codex engine configures API-key authentication rather than adopting the local
-subscription session. Conventional YAML and repository-owned scripts now own
-event routing, bounds, validation, and publication.
-
-OpenAI documents local subscription login and saved-auth reuse by `codex exec`,
-but its account-auth CI recipe explicitly says not to use it for public or
-open-source repositories. This setup does not comply with that guidance. The
-[authentication research](../designs/agentic-codex-auth-research.md) records the
-exact sources.
+`OPENAI_API_KEY` is provided only to the candidate execution step (and to the
+final auth-setup check in manual readiness) as a GitHub Actions repository
+secret; it is never passed to `prepare`, `publish`, `report_failure`,
+`check_agentic_sandbox.py`, `canary`, or the offline validation container.
 
 Docker separates agent execution from unrelated host resources and the GitHub
 publisher. The Codex permissions profile supplies credential read denial for
@@ -397,18 +385,12 @@ profiles to permit the inner Bubblewrap sandbox, while retaining capability
 dropping and `no-new-privileges`. The automatic probe verifies the inner
 boundary rather than assuming that an auth mount is inherently private.
 
-The controller scans the patch and result for exact token values before
-artifact publication. Codex's own process still needs the account session,
-and the trusted runner and controller can read it. The probe and scan reduce
-specific exposures; they do not prove arbitrary code or transformed output
-cannot disclose credentials.
+The controller scans the patch and result for the exact API key value before
+artifact publication and removes the ephemeral auth directory before offline
+validation starts. Codex's own process still reads `/codex/auth.json` to
+authenticate API requests. The probe and scan reduce specific exposures; they
+do not prove arbitrary code or transformed output cannot disclose credentials.
 
-The final image passed the checkout unit suite and the sandbox probe with
-dummy credentials and no model request. Changed workflows passed Actionlint.
-Production runner mounts, login, inference, and live PR publication still
-need an administrator's canary.
-
-The Codex container also holds a file lock on its persistent authentication
-volume and an internal 5,350-second timeout. Those controls survive loss of
-the runner process; the Actions cleanup step removes any remaining task
-container when the job can still finish its steps.
+The Codex container also enforces an internal 5,350-second timeout. The Actions
+cleanup step removes any remaining task container when the job can still finish
+its steps.

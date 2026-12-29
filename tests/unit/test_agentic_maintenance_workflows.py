@@ -1,4 +1,4 @@
-"""Protect the subscription workflow's event and credential boundaries."""
+"""Protect the hosted API-key agentic workflow's event and credential boundaries."""
 
 import os
 import re
@@ -19,15 +19,16 @@ def source(name):
     return (WORKFLOWS / name).read_text()
 
 
-def test_no_api_engine_or_generated_workflow_survives_migration():
+def test_no_generated_workflow_or_subscription_auth_survives_migration():
     assert not list(WORKFLOWS.glob('*.lock.yml'))
     assert not list(WORKFLOWS.glob('*.md'))
     for path in WORKFLOWS.glob('agentic-*.yml'):
         text = path.read_text()
-        for retired in ('llm.neurodesk.org', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'gh aw', 'GH_AW_'):
+        for retired in ('llm.neurodesk.org', 'CODEX_API_KEY', 'AGENTIC_CODEX_HOME', 'AGENTIC_RUNNER', 'gh aw', 'GH_AW_'):
             assert retired not in text, path.name
     worker = repo_path('.github/scripts/agentic_worker.py').read_text()
-    assert 'forced_login_method="chatgpt"' in worker
+    assert 'forced_login_method="api"' in worker
+    assert 'forced_login_method="chatgpt"' not in worker
     assert '--dangerously-bypass-approvals-and-sandbox' not in worker
 
 
@@ -51,22 +52,32 @@ def test_issue_events_and_reporter_dispatch_share_one_worker():
 
 
 def test_model_runner_and_publisher_have_separate_permissions_and_artifacts():
+    import yaml
+
     workflow = source('agentic-worker.yml')
+    parsed = yaml.safe_load(workflow)
     prepare, candidate = workflow.split('  candidate:\n')
     assert "if: vars.AGENTIC_ENABLED == 'true'" in prepare
     candidate, publish = candidate.split('  publish:\n')
     assert 'runs-on: ubuntu-latest' in prepare and 'runs-on: ubuntu-latest' in publish
-    assert "vars.AGENTIC_RUNNER || 'neurodesk-syd-arcrunner-neurodesktop'" in candidate
-    assert "vars.AGENTIC_CODEX_HOME || '/var/lib/neurodesktop-codex'" in candidate
-    assert 'group: neurodesktop-codex-subscription' in candidate
+    assert 'runs-on: ubuntu-latest' in candidate
+    assert 'group: neurodesktop-agentic-worker' in candidate
     assert 'queue: max' in candidate and 'cancel-in-progress: false' in candidate
     assert 'persist-credentials: false' in candidate
     assert 'ref: ${{ needs.prepare.outputs.base_sha }}' not in workflow
     assert 'ref: ${{ github.event.repository.default_branch }}' in candidate
     assert 'ref: ${{ github.event.repository.default_branch }}' in publish
-    assert 'GH_TOKEN:' not in candidate and 'secrets.' not in candidate
+    assert 'GH_TOKEN:' not in candidate
+    assert 'AGENTIC_CI_TOKEN' not in candidate and 'AGENTIC_PUSH_TOKEN' not in candidate
+    assert 'OPENAI_API_KEY' not in str(parsed['jobs']['prepare'])
+    assert 'OPENAI_API_KEY' not in str(parsed['jobs']['publish'])
+    assert 'OPENAI_API_KEY' not in str(parsed['jobs']['report_failure'])
     assert 'contents: write' not in candidate and 'pull-requests: write' not in candidate
     assert "needs.prepare.result == 'success' && needs.prepare.outputs.skip == 'false'" in candidate
+    candidate_steps = parsed['jobs']['candidate']['steps']
+    secret_steps = [step for step in candidate_steps if 'secrets.' in str(step)]
+    assert [step['name'] for step in secret_steps] == ['Generate and independently validate a candidate']
+    assert secret_steps[0]['env']['OPENAI_API_KEY'] == '${{ secrets.OPENAI_API_KEY }}'
     assert 'GH_TOKEN: ${{ github.token }}' in publish
     assert 'AGENTIC_CI_TOKEN: ${{ secrets.AGENTIC_CI_TOKEN }}' in publish
     assert 'auth.json' not in workflow
@@ -74,6 +85,8 @@ def test_model_runner_and_publisher_have_separate_permissions_and_artifacts():
     assert publish.index('name: agentic-candidate') < publish.index('name: agentic-task')
     assert 'agentic_worker.py" publish' in publish
     assert 'pytest' not in publish
+    for caller in ('agentic-issue.yml', 'agentic-maintenance.yml', 'agentic-review.yml'):
+        assert 'OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}' in source(caller), caller
 
 
 def test_maintenance_runs_every_weekday_and_retains_manual_selection():
@@ -85,15 +98,23 @@ def test_maintenance_runs_every_weekday_and_retains_manual_selection():
     assert 'uses: ./.github/workflows/agentic-worker.yml' in workflow
 
 
-def test_readiness_is_manual_and_uses_trusted_default_branch_without_secrets():
+def test_readiness_is_manual_hosted_and_scopes_api_key_secret_to_auth_check():
+    import yaml
+
     workflow = source('agentic-readiness.yml')
+    parsed = yaml.safe_load(workflow)
     assert 'workflow_dispatch:' in workflow
     assert 'schedule:' not in workflow
     assert 'github.event.repository.default_branch' in workflow
+    assert parsed['jobs']['readiness']['runs-on'] == 'ubuntu-latest'
     assert 'check_agentic_sandbox.py' in workflow
     assert 'check_agentic_readiness.py' in workflow
-    assert 'secrets.' not in workflow
     assert 'contents: write' not in workflow
+    steps = parsed['jobs']['readiness']['steps']
+    secret_steps = [step for step in steps if 'secrets.' in str(step)]
+    assert len(secret_steps) == 1
+    assert 'check_agentic_readiness.py' in secret_steps[0]['run']
+    assert secret_steps[0]['env'] == {'OPENAI_API_KEY': '${{ secrets.OPENAI_API_KEY }}'}
 
 
 @pytest.mark.parametrize('category', ['updates', 'security', 'dead-code', 'test-coverage', 'refactoring'])
@@ -169,16 +190,18 @@ def test_readiness_and_unit_ci_exercise_the_offline_validator():
         job = yaml.safe_load(source(filename))['jobs'][job_name]
         commands = '\n'.join(step.get('run', '') for step in job['steps'])
         assert 'agentic_worker.py stage' in commands
+        assert 'check_agentic_sandbox.py' in commands
         assert 'agentic_worker.py canary' in commands
         assert commands.index('agentic_worker.py stage') < commands.index('docker build')
-        assert commands.index('docker build') < commands.index('agentic_worker.py canary')
+        assert commands.index('docker build') < commands.index('check_agentic_sandbox.py')
+        assert commands.index('check_agentic_sandbox.py') < commands.index('agentic_worker.py canary')
         checkout = next(step for step in job['steps'] if step.get('uses', '').startswith('actions/checkout@'))
         assert checkout['with']['ref'] == '${{ github.sha }}'
         assert checkout['with']['persist-credentials'] is False
 
     unit_job = yaml.safe_load(source('unit-tests.yml'))['jobs']['worker-validation']
     assert 'secrets.' not in str(unit_job)
-    assert 'AGENTIC_CODEX_HOME' not in str(unit_job)
+    assert 'OPENAI_API_KEY' not in str(unit_job)
 
 
 def test_nested_validation_deadlines_leave_time_to_report():

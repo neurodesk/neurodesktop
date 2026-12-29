@@ -10,6 +10,8 @@ on:
         required: true
         type: string
     secrets:
+      OPENAI_API_KEY:
+        required: true
       AGENTIC_CI_TOKEN:
         required: false
       AGENTIC_PUSH_TOKEN:
@@ -68,12 +70,12 @@ jobs:
   candidate:
     needs: prepare
     if: needs.prepare.result == 'success' && needs.prepare.outputs.skip == 'false'
-    runs-on: ${{ vars.AGENTIC_RUNNER || 'neurodesk-syd-arcrunner-neurodesktop' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 155
     permissions:
       contents: read
     concurrency:
-      group: neurodesktop-codex-subscription
+      group: neurodesktop-agentic-worker
       cancel-in-progress: false
       queue: max
     steps:
@@ -99,7 +101,7 @@ jobs:
         run: python3 "$RUNNER_TEMP/agentic-control/.github/scripts/check_agentic_sandbox.py"
       - name: Generate and independently validate a candidate
         env:
-          AGENTIC_CODEX_HOME: ${{ vars.AGENTIC_CODEX_HOME || '/var/lib/neurodesktop-codex' }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           AGENTIC_CODEX_MODEL: ${{ vars.AGENTIC_CODEX_MODEL || 'gpt-5.6-sol' }}
         run: >-
           python3 "$RUNNER_TEMP/agentic-control/.github/scripts/agentic_worker.py" run

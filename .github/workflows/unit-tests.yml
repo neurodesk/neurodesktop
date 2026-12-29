@@ -99,6 +99,8 @@ jobs:
           docker build --tag neurodesktop-agentic:codex-0.168.0
           --build-arg WORKER_UID="$(id -u)" --build-arg WORKER_GID="$(id -g)"
           "$RUNNER_TEMP/agentic-control/config/agentic"
+      - name: Check worker sandbox without credentials
+        run: python3 .github/scripts/check_agentic_sandbox.py
       - name: Validate an unchanged checkout without credentials or network
         run: >-
           python3 .github/scripts/agentic_worker.py canary
