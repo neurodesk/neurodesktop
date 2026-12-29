@@ -100,7 +100,13 @@ def _replica_job():
     ("example.org", "2026-12-31", False),
 ])
 def test_planned_outage_pauses_only_the_named_mirror_until_its_last_day(tmp_path, server, today, paused):
-    lookup, check = _replica_job()["steps"][-2:]
+    steps = _replica_job()["steps"]
+    lookup = next(step for step in steps if step.get("id") == "outage")
+    download = next(
+        step for step in steps
+        if step.get("uses", "").startswith("actions/download-artifact@")
+    )
+    check = next(step for step in steps if "test_cvmfs.sh" in step.get("run", ""))
     fake_date = tmp_path / "date"
     fake_date.write_text(f'#!/bin/sh\n[ "$*" = "-u +%F" ] && echo {today}\n')
     fake_date.chmod(0o755)
@@ -114,8 +120,42 @@ def test_planned_outage_pauses_only_the_named_mirror_until_its_last_day(tmp_path
     assert output.read_text() == ("active=true\n" if paused else "")
     assert ("::warning" in result.stdout and server in result.stdout) == paused
     # The check must be skipped, not passed, so that it cannot close an outage issue.
+    assert download["if"] == f"steps.{lookup['id']}.outputs.active != 'true'"
     assert check["if"] == f"steps.{lookup['id']}.outputs.active != 'true'"
     assert "test_cvmfs.sh" in check["run"]
+
+
+def test_replica_jobs_reuse_the_origin_inventory_snapshot():
+    """Origin downloads the inventory once; downstream jobs compare the same snapshot."""
+    workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    jobs = workflow["jobs"]
+
+    origin_steps = jobs["test_cvmfs_origin"]["steps"]
+    origin_check = next(step for step in origin_steps if "test_cvmfs.sh" in step.get("run", ""))
+    upload = next(
+        step for step in origin_steps
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    )
+    saved_path = origin_check["env"]["CVMFS_INVENTORY_SAVE_PATH"]
+    assert upload["with"]["name"] == "cvmfs-inventory"
+    assert upload["with"]["path"] == saved_path
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert 1 <= upload["with"]["retention-days"] <= 7
+    saved_name = saved_path.rsplit("/", 1)[-1]
+
+    for job_name in ("test_cvmfs_1_2_3", "test_cvmfs"):
+        steps = jobs[job_name]["steps"]
+        download = next(
+            step for step in steps
+            if step.get("uses", "").startswith("actions/download-artifact@")
+        )
+        check = next(
+            step for step in steps
+            if "test_cvmfs" in step.get("run", "")
+        )
+        assert download["with"]["name"] == "cvmfs-inventory"
+        download_dir = download["with"]["path"].rstrip("/")
+        assert check["env"]["CVMFS_INVENTORY_FILE"] == f"{download_dir}/{saved_name}"
 
 
 def test_planned_outages_name_checked_mirrors_and_real_dates():
