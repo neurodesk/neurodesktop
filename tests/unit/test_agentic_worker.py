@@ -834,10 +834,38 @@ def test_candidate_rejects_output_inside_checkout(worker, candidate):
         1,
         (
             "OpenAI Codex v0.168.0\n"
-            'ERROR: {"error": {"message": "Unknown parameter: \'reasoning.context\'.", '
-            '"type": "invalid_request_error", "code": "unknown_parameter"}}\n'
+            'ERROR: {"error": {"message": "Billing hard limit has been reached", '
+            '"type": "invalid_request_error", "code": "billing_hard_limit_reached"}}\n'
         ),
-        "HTTP 400 invalid_request_error",
+        "OpenAI API quota exceeded",
+    ),
+    (
+        1,
+        (
+            "OpenAI Codex v0.168.0\n"
+            'ERROR: {"error": {"message": "Unknown parameter: \'reasoning.context\'.", '
+            '"type": "invalid_request_error", "param": "reasoning.context", "code": "unknown_parameter"}}\n'
+        ),
+        "HTTP 400 invalid_request_error (code=unknown_parameter; param=reasoning.context; hints=unknown_parameter; fields=reasoning.context)",
+    ),
+    (
+        1,
+        (
+            "OpenAI Codex v0.168.0\n"
+            'ERROR: unexpected status 400 Bad Request: {"error": {"message": "This model is not supported '
+            'when using X-OpenAI-Internal-Codex-Responses-Lite.", "type": "invalid_request_error", '
+            '"param": "model", "code": "unsupported_value"}}, url: https://api.openai.com/v1/responses\n'
+        ),
+        "HTTP 400 invalid_request_error (code=unsupported_value; param=model; hints=responses_lite,not_supported; fields=x-openai-internal-codex-responses-lite,model)",
+    ),
+    (
+        1,
+        (
+            "OpenAI Codex v0.168.0\n"
+            'ERROR: {"error": {"message": "Invalid value", "type": "invalid_request_error", '
+            '"param": "sk-not-a-param", "code": "sk-not-a-code"}}\n'
+        ),
+        "HTTP 400 invalid_request_error (hints=invalid_value)",
     ),
     (
         1,
@@ -939,6 +967,8 @@ def test_candidate_reports_allowlisted_codex_failure_without_leaking_output(
     assert sentinel not in log
     assert "https://secret.example" not in log
     assert "sk-test***xxxx" not in log
+    assert "sk-not-a-param" not in log
+    assert "sk-not-a-code" not in log
 
 
 def test_candidate_failure_uses_final_error_line_and_ignores_earlier_noise(worker, candidate, monkeypatch):

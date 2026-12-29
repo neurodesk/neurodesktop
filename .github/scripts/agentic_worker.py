@@ -61,6 +61,52 @@ CODEX_STARTUP_REASONS = (
     ("unexpected argument", "Codex rejected its CLI flags or configuration"),
     ("API key login is required", "Codex rejected the ephemeral API-key authentication file"),
 )
+OPENAI_API_PARAM_ROOTS = frozenset({
+    "background", "client_metadata", "context_management", "conversation",
+    "include", "input", "instructions", "max_output_tokens", "metadata",
+    "model", "parallel_tool_calls", "previous_response_id", "prompt_cache_key",
+    "reasoning", "response_format", "service_tier", "store", "stream",
+    "temperature", "text", "tool_choice", "tools", "top_p", "truncation", "user",
+})
+OPENAI_400_HINTS = (
+    ("x-openai-internal-codex-responses-lite", "responses_lite"),
+    ("invalid schema", "invalid_schema"),
+    ("response_format", "invalid_schema"),
+    ("unknown parameter", "unknown_parameter"),
+    ("unrecognized request argument", "unknown_parameter"),
+    ("extra_forbidden", "unknown_parameter"),
+    ("unsupported parameter", "unsupported_parameter"),
+    ("unsupported value", "unsupported_value"),
+    ("not supported", "not_supported"),
+    ("missing required parameter", "missing_required_parameter"),
+    ("invalid value", "invalid_value"),
+    ("country, region, or territory", "unsupported_region"),
+    ("unsupported_country_region_territory", "unsupported_region"),
+)
+OPENAI_API_FIELD_NAMES = (
+    "x-openai-internal-codex-responses-lite",
+    "internal_chat_message_metadata_passthrough",
+    "additional_tools",
+    "reasoning.context",
+    "reasoning.effort",
+    "reasoning.summary",
+    "reasoning.encrypted_content",
+    "text.format",
+    "text.verbosity",
+    "response_format",
+    "json_schema",
+    "client_metadata",
+    "prompt_cache_key",
+    "parallel_tool_calls",
+    "web_search",
+    "tool_choice",
+    "tools",
+    "instructions",
+    "store",
+    "include",
+    "input",
+    "model",
+)
 FAILURE_RUN_FIELDS = (
     "id", "name", "path", "html_url", "run_attempt", "event", "status",
     "conclusion", "head_branch", "head_sha", "created_at", "updated_at",
@@ -86,6 +132,50 @@ def _decode_stream(value):
     return value.decode(errors="replace") if isinstance(value, bytes) else str(value)
 
 
+def _extract_openai_error_details(raw_error_line):
+    details = []
+    decoder = json.JSONDecoder()
+    search_from = 0
+    error_obj = None
+    while True:
+        brace = raw_error_line.find("{", search_from)
+        if brace == -1:
+            break
+        try:
+            parsed, _ = decoder.raw_decode(raw_error_line, brace)
+        except json.JSONDecodeError:
+            search_from = brace + 1
+            continue
+        if isinstance(parsed, dict):
+            candidate = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+            if any(key in candidate for key in ("code", "param", "type")):
+                error_obj = candidate
+                break
+        search_from = brace + 1
+    if isinstance(error_obj, dict):
+        code = error_obj.get("code")
+        if isinstance(code, str) and re.fullmatch(r"[a-z]+(?:_[a-z0-9]+){1,6}", code):
+            details.append(f"code={code}")
+        param = error_obj.get("param")
+        if isinstance(param, str) and re.fullmatch(r"[a-z][a-z0-9_.\[\]]{0,63}", param):
+            root = param.split(".", 1)[0].split("[", 1)[0]
+            if root in OPENAI_API_PARAM_ROOTS:
+                details.append(f"param={param}")
+    lowered = raw_error_line.lower()
+    hints = list(dict.fromkeys(
+        label for needle, label in OPENAI_400_HINTS if needle in lowered
+    ))
+    if hints:
+        details.append("hints=" + ",".join(hints[:4]))
+    fields = [
+        field for field in OPENAI_API_FIELD_NAMES
+        if re.search(rf"(?<![a-z0-9_.-]){re.escape(field)}(?![a-z0-9_-]|\.[a-z0-9_])", lowered)
+    ]
+    if fields:
+        details.append("fields=" + ",".join(fields[:4]))
+    return f" ({'; '.join(details)})" if details else ""
+
+
 def codex_failure_reason(failure):
     returncode = getattr(failure, "returncode", None)
     stderr = _decode_stream(getattr(failure, "stderr", ""))
@@ -104,9 +194,11 @@ def codex_failure_reason(failure):
         if line.startswith("ERROR:") and not line.startswith("ERROR: Reconnecting")
     ]
     if error_lines:
-        last_error = error_lines[-1].lower()
+        raw_last_error = error_lines[-1]
+        last_error = raw_last_error.lower()
         if any(token in last_error for token in (
             "quota exceeded", "insufficient_quota", "exceeded your current quota",
+            "billing_hard_limit_reached", "billing hard limit", "credit balance",
         )):
             return "OpenAI API quota exceeded; check billing, credits, and spend limits for OPENAI_API_KEY"
         if any(token in last_error for token in (
@@ -128,7 +220,7 @@ def codex_failure_reason(failure):
                 "OPENAI_API_KEY; check AGENTIC_CODEX_MODEL and project model access"
             )
         if "organization must be verified" in last_error:
-            return "OpenAI API returned HTTP 403 because the organization must be verified to use this model"
+            return "OpenAI API reported that the organization must be verified to use this model"
         if "403 forbidden" in last_error or "unexpected status 403" in last_error:
             return (
                 "OpenAI API returned HTTP 403 Forbidden; check OPENAI_API_KEY project permissions, "
@@ -144,8 +236,9 @@ def codex_failure_reason(failure):
             "unknown_parameter", "unsupported_parameter", "unsupported_value",
             "invalid_request_error", "unexpected status 400",
         )):
+            detail = _extract_openai_error_details(raw_last_error)
             return (
-                "OpenAI API rejected the request with HTTP 400 invalid_request_error; "
+                f"OpenAI API rejected the request with HTTP 400 invalid_request_error{detail}; "
                 "check pinned Codex CLI and model compatibility"
             )
         if (

@@ -400,6 +400,7 @@ Codex container fails or times out, the controller classifies the exit status
 and final stderr error line against a fixed allowlist (workspace preparation,
 Codex CLI/auth startup, OpenAI API auth/scopes/quota/model/rate-limit/4xx/5xx,
 network errors, output limits, and fatal container signals) and raises that
-allowlisted reason without emitting raw subprocess output or credentials. The
-Actions cleanup step removes any remaining task container when the job can
-still finish its steps.
+allowlisted reason—plus validated snake_case error codes, allowlisted API
+parameter names, and static 400 hint tags for HTTP 400 rejections—without
+emitting raw subprocess output or credentials. The Actions cleanup step removes
+any remaining task container when the job can still finish its steps.
