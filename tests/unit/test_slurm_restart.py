@@ -17,7 +17,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from testlib import repo_path
+from testlib import CGROUP_V2_CASES, GIB, repo_path, write_cgroup_v2_tree
 
 STATE_FILES = (
     "assoc_usage", "fed_mgr_state", "job_state", "node_state", "resv_state", "trigger_state",
@@ -907,6 +907,8 @@ def configure_cgroup(container, *, before="", **env):
         "/.singularity.d": ".singularity.d", "/.apptainer.d": ".apptainer.d",
     }.items():
         script = script.replace(path, local)
+    if (container.root / "meminfo").exists():
+        script = script.replace("/proc/meminfo", "meminfo")
     env.setdefault("NEURODESKTOP_SLURM_USE_CGROUP", "1")
     env.setdefault("NEURODESKTOP_SLURM_CGROUP_MOUNTPOINT", str(container.root / "cgroup"))
     status, output = container.finish(script, **env)
@@ -1094,6 +1096,29 @@ echo() {
     assert (cgroup / "neurodesktop/cgroup.procs").read_text() == "57\n"
     for group in (cgroup, cgroup / "system.slice"):
         assert (group / "cgroup.subtree_control").read_text() == "+cpuset +cpu +memory\n"
+
+
+@pytest.mark.parametrize("case", CGROUP_V2_CASES)
+def test_node_size_follows_limits_of_the_own_group_and_its_parents(container, case):
+    group, limits, (memory, cpus) = CGROUP_V2_CASES[case]
+    write_cgroup_v2_tree(container.root / "cgroup", limits)
+    (container.root / "self-group").write_text(f"0::{group}\n")
+    (container.root / "meminfo").write_text(f"MemTotal: {16 * 1024**2} kB\n")
+    output = configure_cgroup(container, NEURODESKTOP_SLURM_USE_CGROUP="0")
+    megabytes = (memory or 16 * GIB) // 1024**2 - 256
+    assert output.splitlines()[-1] == f"proctrack/linuxproc {int(cpus or 8)} {megabytes}"
+
+
+def test_node_size_follows_v1_limits_on_a_hybrid_host(container):
+    root = container.root / "cgroup"
+    for directory in ("memory", "cpu", "system.slice/docker-abc.scope"):
+        (root / directory).mkdir(parents=True)
+    (root / "memory/memory.limit_in_bytes").write_text(f"{2 * GIB}\n")
+    (root / "cpu/cpu.cfs_quota_us").write_text("300000\n")
+    (root / "cpu/cpu.cfs_period_us").write_text("100000\n")
+    (container.root / "self-group").write_text("0::/system.slice/docker-abc.scope\n")
+    output = configure_cgroup(container, NEURODESKTOP_SLURM_USE_CGROUP="0")
+    assert output.splitlines()[-1] == "proctrack/linuxproc 3 1792"
 
 
 def test_current_cgroup_failure_rewrites_slurm_conf_and_retries_slurmd(container):

@@ -79,20 +79,61 @@ detect_slurm_mem_limit_bytes() {
 	return 1
 }
 
-# Usage: detect_resource_limits [cgroup_root]
-# The root defaults to /sys/fs/cgroup; tests pass a temporary directory.
+# Print the cgroup v2 directories that limit this process, from its own group up
+# to the root. With a host cgroup namespace the root has no limits of its own.
+cgroup_v2_dirs() {
+	local root="$1" group
+	group="$(sed -n 's/^0:://p' "$2" 2>/dev/null || true)"
+	group="${group%/}"
+	# A path with ".." lies outside this cgroup namespace.
+	if [[ "$group" == /* && "$group/" != */../* && -d "$root$group" ]]; then
+		while [ -n "$group" ]; do
+			echo "$root$group"
+			group="${group%/*}"
+		done
+	fi
+	echo "$root"
+}
+
+# Usage: detect_resource_limits [cgroup_root] [proc_cgroup]
+# The root defaults to /sys/fs/cgroup and proc_cgroup to /proc/self/cgroup;
+# tests pass temporary paths.
 # Slurm allocation variables override the cgroup values inside a Slurm job.
 detect_resource_limits() {
 	local cgroup_root="${1:-/sys/fs/cgroup}"
-	local cgroup_mem_limit cgroup_mem_limit_file
-	local cpu_max_line cpu_quota cpu_period cpu_limit
+	local proc_cgroup="${2:-/proc/self/cgroup}"
+	local dir cgroup_dirs value found_v2_mem=0 found_v2_cpu=0
+	local -a cpu_max_files=()
+	local cgroup_mem_limit="" cgroup_mem_limit_file
+	local cpu_quota cpu_period cpu_limit
 	local cgroup_cpu_quota_file cpu_period_file quota_file
 	local slurm_mem_limit_bytes slurm_cpu_limit
 
 	echo "Detecting container resource limits from cgroups..."
-	if [ -f "${cgroup_root}/memory.max" ]; then
-		cgroup_mem_limit="$(cat "${cgroup_root}/memory.max")"
-		if [ "${cgroup_mem_limit}" != "max" ]; then
+	cgroup_dirs="$(cgroup_v2_dirs "${cgroup_root}" "${proc_cgroup}")"
+	while IFS= read -r dir; do
+		if [ -f "${dir}/memory.max" ]; then
+			found_v2_mem=1
+			value=""
+			if [ -r "${dir}/memory.max" ]; then
+				read -r value <"${dir}/memory.max" || true
+			fi
+			if [[ "${value}" =~ ^[0-9]+$ ]]; then
+				if [ -z "${cgroup_mem_limit}" ] || [ "${value}" -lt "${cgroup_mem_limit}" ]; then
+					cgroup_mem_limit="${value}"
+				fi
+			fi
+		fi
+		if [ -f "${dir}/cpu.max" ]; then
+			found_v2_cpu=1
+			if [ -r "${dir}/cpu.max" ]; then
+				cpu_max_files+=("${dir}/cpu.max")
+			fi
+		fi
+	done <<<"${cgroup_dirs}"
+
+	if [ "${found_v2_mem}" -eq 1 ]; then
+		if [ -n "${cgroup_mem_limit}" ]; then
 			export MEM_LIMIT="${cgroup_mem_limit}"
 			echo "Memory limit detected (cgroup v2): $(numfmt --to=iec "${cgroup_mem_limit}")"
 		else
@@ -114,16 +155,14 @@ detect_resource_limits() {
 		echo "No cgroup memory limit file found."
 	fi
 
-	if [ -f "${cgroup_root}/cpu.max" ]; then
-		cpu_max_line="$(cat "${cgroup_root}/cpu.max")"
-		cpu_quota="$(echo "${cpu_max_line}" | awk '{print $1}')"
-		cpu_period="$(echo "${cpu_max_line}" | awk '{print $2}')"
-		if [ "${cpu_quota}" != "max" ] && [[ "${cpu_period}" =~ ^[0-9]+$ ]] && [ "${cpu_period}" -gt 0 ]; then
-			if [[ "${cpu_quota}" =~ ^[0-9]+$ ]]; then
-				cpu_limit="$(awk "BEGIN {printf \"%.2f\", ${cpu_quota}/${cpu_period}}")"
-				export CPU_LIMIT="${cpu_limit}"
-				echo "CPU limit detected (cgroup v2): ${cpu_limit} CPUs"
-			fi
+	if [ "${found_v2_cpu}" -eq 1 ]; then
+		cpu_limit=""
+		if [ "${#cpu_max_files[@]}" -gt 0 ]; then
+			cpu_limit="$(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $2 > 0 { v = $1 / $2; if (!set || v < min) { min = v; set = 1 } } END { if (set) printf "%.2f", min }' "${cpu_max_files[@]}" 2>/dev/null || true)"
+		fi
+		if [ -n "${cpu_limit}" ]; then
+			export CPU_LIMIT="${cpu_limit}"
+			echo "CPU limit detected (cgroup v2): ${cpu_limit} CPUs"
 		else
 			echo "CPU limit: unlimited"
 		fi

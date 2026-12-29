@@ -23,6 +23,9 @@ BIN_DIR = Path("/usr/local/bin")
 TESTS_DIR = Path("/opt/tests")
 TEST_PYTHON = Path("/opt/conda/bin/python")
 CVMFS_REPOSITORY = Path("/cvmfs/neurodesk.ardc.edu.au")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+PROC_CGROUP = Path("/proc/self/cgroup")
+PROC_MEMINFO = Path("/proc/meminfo")
 DOCS_URL = "https://neurodesk.org/getting-started/neurodesktop/neurodesk-cli/"
 GROUPS = ("Analysis", "Environment", "Agents")
 
@@ -295,29 +298,44 @@ def command_test(args: Sequence[str], execv: Exec = os.execv) -> int:
 
 # --- info ------------------------------------------------------------------
 
-def read_text(path: str) -> str:
+def read_text(path: str | Path) -> str:
     try:
         return Path(path).read_text().strip()
     except OSError:
         return ""
 
 
+def cgroup_dirs() -> list[Path]:
+    group = next((line[3:] for line in read_text(PROC_CGROUP).splitlines()
+                  if line.startswith("0::")), "").rstrip("/")
+    dirs: list[Path] = []
+    if group.startswith("/") and ".." not in group.split("/"):
+        path = CGROUP_ROOT.joinpath(*group.lstrip("/").split("/"))
+        if path.is_dir():
+            while path != CGROUP_ROOT:
+                dirs.append(path)
+                path = path.parent
+    dirs.append(CGROUP_ROOT)
+    return dirs
+
+
 def memory_limit() -> str:
-    limit = read_text("/sys/fs/cgroup/memory.max")
-    total_kib = next((int(line.split()[1]) for line in read_text("/proc/meminfo").splitlines()
+    total_kib = next((int(line.split()[1]) for line in read_text(PROC_MEMINFO).splitlines()
                       if line.startswith("MemTotal:")), 0)
-    limit_bytes = int(limit) if limit.isdigit() else total_kib * 1024
+    limits = [int(v) for d in cgroup_dirs() if (v := read_text(d / "memory.max")).isdigit()]
     if total_kib:
-        limit_bytes = min(limit_bytes, total_kib * 1024)
+        limits.append(total_kib * 1024)
+    limit_bytes = min(limits, default=0)
     return f"{limit_bytes / 2**30:.1f} GiB" if limit_bytes else "unknown"
 
 
 def cpu_limit() -> str:
-    available = len(os.sched_getaffinity(0))
-    quota, _, period = read_text("/sys/fs/cgroup/cpu.max").partition(" ")
-    if quota.isdigit() and period.strip().isdigit() and int(period):
-        return f"{min(available, int(quota) / int(period)):g}"
-    return str(available)
+    limits: list[float] = [len(os.sched_getaffinity(0))]
+    for d in cgroup_dirs():
+        quota, _, period = read_text(d / "cpu.max").partition(" ")
+        if quota.isdigit() and period.strip().isdigit() and int(period):
+            limits.append(int(quota) / int(period))
+    return f"{min(limits):g}"
 
 
 def command_info(args: Sequence[str], _execv: Exec = os.execv) -> int:

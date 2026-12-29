@@ -164,6 +164,8 @@ In local mode, `setup_and_start_slurm.sh` sizes the single-node queue from the m
 2. Container cgroup limits (v2 and v1 paths)
 3. Host-visible defaults (`nproc`, `/proc/meminfo`)
 
+For cgroup v2, it uses the smallest limit between the process's own group and `/sys/fs/cgroup`, so `--cgroupns=host` works too.
+
 ### Cgroup mode
 
 `setup_and_start_slurm.sh` defaults to non-cgroup mode in `NEURODESKTOP_SLURM_USE_CGROUP=auto`

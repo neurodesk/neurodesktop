@@ -27,6 +27,61 @@ IN_IMAGE = TESTS_DIR == Path("/opt/tests")
 #: The repository checkout, or ``None`` when running from the installed copy.
 REPO_ROOT = None if IN_IMAGE else TESTS_DIR.parent
 
+GIB = 1024**3
+
+#: Cgroup v2 trees for every reader of the container's limits. Each case has the
+#: process's own group, (memory.max, cpu.max quota) per directory, and the
+#: memory limit and CPU count that apply.
+CGROUP_V2_CASES = {
+    "host-namespace": (
+        "/system.slice/docker-abc.scope",
+        {"system.slice/docker-abc.scope": (2 * GIB, 150000), "system.slice": ("max", "max")},
+        (2 * GIB, 1.5),
+    ),
+    "parent-only": (
+        "/system.slice/docker-abc.scope",
+        {"system.slice/docker-abc.scope": ("max", "max"), "system.slice": (3 * GIB, 250000)},
+        (3 * GIB, 2.5),
+    ),
+    "parent-stricter": (
+        "/system.slice/docker-abc.scope",
+        {"system.slice/docker-abc.scope": (4 * GIB, 300000), "system.slice": (2 * GIB, 150000)},
+        (2 * GIB, 1.5),
+    ),
+    "no-limit": (
+        "/system.slice/docker-abc.scope",
+        {"system.slice/docker-abc.scope": ("max", "max"), "system.slice": ("max", "max")},
+        (None, None),
+    ),
+    # Slurm setup moves processes here; the container's limits stay at the root.
+    "private-namespace-subgroup": (
+        "/neurodesktop",
+        {"neurodesktop": ("max", "max"), ".": (2 * GIB, 150000)},
+        (2 * GIB, 1.5),
+    ),
+    "outside-namespace": (
+        "/../other",
+        {"../other": (GIB, 50000), ".": (2 * GIB, 150000)},
+        (2 * GIB, 1.5),
+    ),
+    "missing-directory": (
+        "/system.slice/missing.scope",
+        {"system.slice": (GIB, 50000), ".": (2 * GIB, 150000)},
+        (2 * GIB, 1.5),
+    ),
+}
+
+
+def write_cgroup_v2_tree(root, limits):
+    """Write memory.max and cpu.max for each directory below *root*."""
+    root.mkdir(exist_ok=True)
+    for directory, (memory, quota) in limits.items():
+        group = root / directory
+        group.mkdir(parents=True, exist_ok=True)
+        (group / "memory.max").write_text(f"{memory}\n")
+        (group / "cpu.max").write_text(f"{quota} 100000\n")
+
+
 
 def repo_path(relative):
     """Absolute path to *relative* inside the repository checkout.

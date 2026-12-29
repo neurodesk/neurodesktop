@@ -9,12 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from testlib import repo_path
+from testlib import CGROUP_V2_CASES, GIB, repo_path, write_cgroup_v2_tree
 
 CLI = repo_path("config/jupyter/neurodesk_cli.py")
 
-# Runs the real dispatcher, including its os.execv, with BIN_DIR, TESTS_DIR and
-# the CVMFS repository pointed at the test's own directories.
+# Runs the real dispatcher, including its os.execv, with BIN_DIR, TESTS_DIR,
+# the CVMFS repository and cgroup paths pointed at the test's own directories.
 RUNNER = """
 import importlib.util, sys
 from pathlib import Path
@@ -24,7 +24,9 @@ spec.loader.exec_module(cli)
 cli.BIN_DIR = Path(sys.argv[2])
 cli.TESTS_DIR = Path(sys.argv[3])
 cli.CVMFS_REPOSITORY = Path(sys.argv[4])
-sys.exit(cli.main(sys.argv[5:]))
+cli.CGROUP_ROOT = Path(sys.argv[5])
+cli.PROC_CGROUP = Path(sys.argv[6])
+sys.exit(cli.main(sys.argv[7:]))
 """
 
 
@@ -45,8 +47,11 @@ class Neurodesk:
         self.tests = root / "opt-tests"
         self.cvmfs = root / "cvmfs/neurodesk.ardc.edu.au"
         self.path = root / "path"
-        for directory in (self.bin, self.tests, self.path):
+        self.cgroup = root / "cgroup"
+        self.proc_cgroup = root / "proc-cgroup"
+        for directory in (self.bin, self.tests, self.path, self.cgroup):
             directory.mkdir(parents=True)
+        self.proc_cgroup.write_text("0::/\n")
         # Only stand-ins are on PATH, so host GPUs or Slurm never leak in.
         self.env = {"PATH": str(self.path), "HOME": str(root),
                     "NEURODESKTOP_VERSION": "2026-11-13"}
@@ -63,7 +68,7 @@ class Neurodesk:
     def run(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, "-I", "-c", RUNNER, str(CLI), str(self.bin), str(self.tests),
-             str(self.cvmfs), *args],
+             str(self.cvmfs), str(self.cgroup), str(self.proc_cgroup), *args],
             capture_output=True, text=True, timeout=60, env={**self.env, **env}, check=False)
 
 
@@ -270,6 +275,21 @@ def test_info_reports_version_and_cvmfs_state(neurodesk):
     assert fields["CVMFS"].strip() == "disabled"
     assert float(fields["CPUs"]) > 0
     assert set(fields) >= {"User", "Memory", "GPU"}
+
+
+@pytest.mark.parametrize("case", CGROUP_V2_CASES)
+def test_info_reports_limits_of_the_own_group_and_its_parents(tmp_path, monkeypatch, case):
+    group, limits, (memory, cpus) = CGROUP_V2_CASES[case]
+    write_cgroup_v2_tree(tmp_path / "cgroup", limits)
+    (tmp_path / "proc-cgroup").write_text(f"0::{group}\n")
+    (tmp_path / "meminfo").write_text(f"MemTotal: {16 * 1024**2} kB\n")
+    cli = load_cli()
+    monkeypatch.setattr(cli, "CGROUP_ROOT", tmp_path / "cgroup")
+    monkeypatch.setattr(cli, "PROC_CGROUP", tmp_path / "proc-cgroup")
+    monkeypatch.setattr(cli, "PROC_MEMINFO", tmp_path / "meminfo")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(8)))
+    assert cli.cpu_limit() == f"{cpus or 8:g}"
+    assert cli.memory_limit() == f"{(memory or 16 * GIB) / GIB:.1f} GiB"
 
 
 def test_installed_dispatcher_uses_the_isolated_system_python():
