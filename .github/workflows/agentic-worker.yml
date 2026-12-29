@@ -10,6 +10,8 @@ on:
         required: true
         type: string
     secrets:
+      OPENAI_API_KEY:
+        required: true
       AGENTIC_CI_TOKEN:
         required: false
       AGENTIC_PUSH_TOKEN:
@@ -68,12 +70,12 @@ jobs:
   candidate:
     needs: prepare
     if: needs.prepare.result == 'success' && needs.prepare.outputs.skip == 'false'
-    runs-on: ${{ vars.AGENTIC_RUNNER || 'neurodesk-syd-arcrunner-neurodesktop' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 155
     permissions:
       contents: read
     concurrency:
-      group: neurodesktop-codex-subscription
+      group: neurodesktop-agentic-worker
       cancel-in-progress: false
       queue: max
     steps:
@@ -95,11 +97,16 @@ jobs:
           docker build --tag neurodesktop-agentic:codex-0.168.0
           --build-arg WORKER_UID="$(id -u)" --build-arg WORKER_GID="$(id -g)"
           "$RUNNER_TEMP/agentic-control/config/agentic"
+      - name: Permit nested Codex Bubblewrap sandbox on the disposable runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          sysctl -n kernel.apparmor_restrict_unprivileged_userns > "$RUNNER_TEMP/neurodesktop-userns-policy"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Verify container mounts and Codex sandbox without credentials
         run: python3 "$RUNNER_TEMP/agentic-control/.github/scripts/check_agentic_sandbox.py"
       - name: Generate and independently validate a candidate
         env:
-          AGENTIC_CODEX_HOME: ${{ vars.AGENTIC_CODEX_HOME || '/var/lib/neurodesktop-codex' }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           AGENTIC_CODEX_MODEL: ${{ vars.AGENTIC_CODEX_MODEL || 'gpt-5.6-sol' }}
         run: >-
           python3 "$RUNNER_TEMP/agentic-control/.github/scripts/agentic_worker.py" run
@@ -111,6 +118,13 @@ jobs:
         run: >-
           python3 "$RUNNER_TEMP/agentic-control/.github/scripts/agentic_worker.py" cleanup
           --directory "$RUNNER_TEMP/agentic-output"
+      - name: Restore host user namespace policy
+        if: always() && runner.environment == 'github-hosted'
+        run: |
+          if [ -s "$RUNNER_TEMP/neurodesktop-userns-policy" ]; then
+            read -r userns_policy < "$RUNNER_TEMP/neurodesktop-userns-policy"
+            sudo sysctl -w "kernel.apparmor_restrict_unprivileged_userns=$userns_policy"
+          fi
       - name: Save candidate for isolated publication
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

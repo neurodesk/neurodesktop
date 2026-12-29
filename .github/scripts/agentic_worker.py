@@ -1,9 +1,8 @@
-"""Subscription Codex execution and deterministic draft publication."""
+"""API-key Codex execution on hosted runners and deterministic draft publication."""
 
 import argparse
 import base64
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
 import os
@@ -749,17 +748,47 @@ def permission_args():
     return [part for setting in settings for part in ("-c", setting)]
 
 
-def subscription_guard():
-    # The container retains this lock if its Actions runner process disappears.
-    return ["flock", "--nonblock", "--close", "/codex/.neurodesktop-execution.lock",
-            "timeout", "--signal=TERM", "--kill-after=30s", "5350s"]
+def execution_guard():
+    # Stop Codex before the outer controller timeout so cleanup can finish.
+    return ["timeout", "--signal=TERM", "--kill-after=30s", "5350s"]
+
+
+def validate_api_key(api_key):
+    if (
+        not isinstance(api_key, str)
+        or len(api_key) < 20
+        or any(ch.isspace() for ch in api_key)
+    ):
+        raise ValueError("Worker needs a usable OpenAI API key in OPENAI_API_KEY")
+    return api_key
+
+
+def write_api_key_auth(directory, api_key):
+    key = validate_api_key(api_key)
+    directory.chmod(0o700)
+    path = directory / "auth.json"
+    payload = json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": key}, indent=2) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return path
 
 
 def token_values(auth):
     data = json.loads((auth / "auth.json").read_text())
-    if data.get("auth_mode") != "chatgpt" or not data.get("tokens"):
-        raise ValueError("Worker needs a dedicated ChatGPT subscription login")
-    return [value for value in data["tokens"].values() if isinstance(value, str) and len(value) >= 32]
+    key = data.get("OPENAI_API_KEY")
+    if (
+        data.get("auth_mode") != "apikey"
+        or not isinstance(key, str)
+        or len(key) < 20
+        or any(ch.isspace() for ch in key)
+    ):
+        raise ValueError("Worker needs a usable OpenAI API key")
+    return [key]
 
 
 def check_patch(workspace):
@@ -898,28 +927,29 @@ def validate_checkout_canary(workspace, control, output):
     return validation
 
 
-def run_candidate(task, workspace, control, output, auth, model):
+def run_candidate(task, workspace, control, output, api_key, model):
+    key = validate_api_key(api_key)
     output.mkdir(parents=True, exist_ok=True)
-    auth = auth.resolve(strict=True)
-    if auth == workspace or workspace in auth.parents:
-        raise ValueError("Codex authentication must be outside the checkout")
     with tempfile.TemporaryDirectory(prefix="neurodesktop-agentic-baseline-", dir=output.parent) as directory:
         baseline = Path(directory)
         # The model never receives this mount. Snapshot before it can alter the checkout.
         snapshot_validation_baseline(workspace, task["validation_sha"], baseline)
-        with (auth / ".neurodesktop-worker.lock").open("w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(prefix="neurodesktop-agentic-auth-", dir=output.parent) as auth_dir:
+            auth = Path(auth_dir).resolve(strict=True)
+            if auth == workspace or workspace in auth.parents:
+                raise ValueError("Codex authentication must be outside the checkout")
+            write_api_key_auth(auth, key)
             secrets = token_values(auth)
             prompt = (control / "prompt.md").read_text() + "\nTask evidence:\n" + json.dumps(task)
             if len(prompt) > 250000:
                 raise ValueError("Task evidence exceeds 250000 characters; narrow the issue")
             name = f"neurodesktop-codex-{uuid.uuid4().hex}"
             (output / "container-name").write_text(name)
-            args = docker_args(name, workspace, control, output, auth=auth) + subscription_guard() + [
+            args = docker_args(name, workspace, control, output, auth=auth) + execution_guard() + [
                 "sh", "-c", 'python /control/validate.py --prepare-workspace /workspace && exec "$@"', "sh",
                 "codex", "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral",
                 "--strict-config", "--model", model,
-                "-c", 'forced_login_method="chatgpt"',
+                "-c", 'forced_login_method="api"',
                 "-c", 'cli_auth_credentials_store="file"',
                 "-c", 'model_reasoning_effort="high"',
                 "-c", 'web_search="live"' if task.get("kind") == "maintenance" else 'web_search="disabled"',
@@ -930,7 +960,6 @@ def run_candidate(task, workspace, control, output, auth, model):
                 command(args, data=prompt, timeout=CODEX_TIMEOUT)
             finally:
                 subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
-            secrets += token_values(auth)
             result = validate_result(json.loads((output / "result.json").read_text()))
             git("add", "--all", cwd=workspace)
             patch = check_patch(workspace)
@@ -1263,10 +1292,11 @@ def main():
         task = json.loads((output / "task.json").read_text())
         fetch_revision(args.workspace.resolve(), task["base_sha"])
         if args.phase == "run":
+            api_key = os.environ.pop("OPENAI_API_KEY", "")
             fetch_revision(args.workspace.resolve(), task["validation_sha"])
             git("checkout", "--detach", "--force", task["base_sha"], cwd=args.workspace.resolve())
             run_candidate(task, args.workspace.resolve(), args.control.resolve(), output,
-                          Path(os.environ["AGENTIC_CODEX_HOME"]), os.environ["AGENTIC_CODEX_MODEL"])
+                          api_key, os.environ["AGENTIC_CODEX_MODEL"])
         else:
             publish(task, output, args.workspace.resolve())
 

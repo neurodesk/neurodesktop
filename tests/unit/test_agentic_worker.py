@@ -485,13 +485,21 @@ def test_branch_moved_during_run_skips_review_but_refuses_issue(worker, proposal
 
 
 @pytest.mark.parametrize("auth_data", [
-    {"auth_mode": "apikey", "OPENAI_API_KEY": "key"},
-    {"auth_mode": "chatgpt", "tokens": {}},
+    {"auth_mode": "chatgpt", "tokens": {"access_token": "x" * 40}},
+    {"auth_mode": "apikey", "OPENAI_API_KEY": "short"},
+    {"auth_mode": "apikey", "OPENAI_API_KEY": "sk-key with spaces 1234567890"},
+    {"auth_mode": "apikey"},
 ])
-def test_worker_requires_subscription_authentication(worker, tmp_path, auth_data):
+def test_worker_requires_usable_api_key_authentication(worker, tmp_path, auth_data):
     worker.write_json(tmp_path / "auth.json", auth_data)
-    with pytest.raises(ValueError, match="subscription"):
+    with pytest.raises(ValueError, match="OpenAI API key"):
         worker.token_values(tmp_path)
+
+
+@pytest.mark.parametrize("bad_key", ["", "short", "sk-has space-12345678901234", "sk-newline-12345678901234\n", None])
+def test_validate_api_key_rejects_unusable_values(worker, bad_key):
+    with pytest.raises(ValueError, match="OpenAI API key"):
+        worker.validate_api_key(bad_key)
 
 
 @pytest.mark.parametrize("conclusion", ["success", "failure", "timed_out"])
@@ -630,12 +638,11 @@ def test_snapshot_validation_baseline_reads_the_requested_base_revision(worker, 
 
 @pytest.fixture
 def candidate(worker, git_repo, tmp_path, monkeypatch):
-    control, output, auth = (tmp_path / name for name in ("control", "candidate-output", "auth"))
-    for path in (control, output, auth):
+    control, output = (tmp_path / name for name in ("control", "candidate-output"))
+    for path in (control, output):
         path.mkdir()
     (control / "prompt.md").write_text("Investigate the issue and fix it.")
-    token = "subscription-token-" + "x" * 40
-    worker.write_json(auth / "auth.json", {"auth_mode": "chatgpt", "tokens": {"access_token": token}})
+    api_key = "sk-test-api-key-" + "x" * 40
     tests = git_repo / "tests"
     (tests / "unit").mkdir(parents=True)
     (tests / "testlib.py").write_text(
@@ -655,7 +662,7 @@ def candidate(worker, git_repo, tmp_path, monkeypatch):
     worker.git("add", "tests", cwd=git_repo)
     worker.git("commit", "-m", "base test suite", cwd=git_repo)
     state = {
-        "calls": [], "result": valid_result(), "edit": "after\n", "validation_error": None,
+        "calls": [], "auth_mounts": [], "result": valid_result(), "edit": "after\n", "validation_error": None,
         "base_sha": worker.git("rev-parse", "HEAD", cwd=git_repo),
     }
     original_command, original_run = worker.command, subprocess.run
@@ -664,6 +671,15 @@ def candidate(worker, git_repo, tmp_path, monkeypatch):
             return original_command(args, **kwargs)
         state["calls"].append(args)
         if "codex" in args:
+            mount = next(arg for arg in args if arg.endswith(",dst=/codex"))
+            auth_dir = Path(mount.split(",src=", 1)[1].split(",dst=", 1)[0])
+            auth_file = auth_dir / "auth.json"
+            state["auth_mounts"].append((
+                auth_dir,
+                auth_dir.stat().st_mode & 0o777,
+                auth_file.stat().st_mode & 0o777,
+                json.loads(auth_file.read_text()),
+            ))
             if state["edit"] is not None:
                 (git_repo / "file.txt").write_text(state["edit"])
             worker.write_json(output / "result.json", state["result"])
@@ -677,15 +693,21 @@ def candidate(worker, git_repo, tmp_path, monkeypatch):
         return original_run(args, **kwargs)
     monkeypatch.setattr(worker, "command", command)
     monkeypatch.setattr(worker.subprocess, "run", run)
-    return state, git_repo, control, output, auth, token
+    return state, git_repo, control, output, api_key
 
 
 def test_candidate_runs_independent_credential_free_validation(worker, candidate):
-    state, repo, control, output, auth, _ = candidate
-    worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, auth, "chosen-model")
+    state, repo, control, output, api_key = candidate
+    worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, api_key, "chosen-model")
     assert len(state["calls"]) == 2
     agent, validation = state["calls"]
-    assert "chosen-model" in agent and 'forced_login_method="chatgpt"' in agent
+    assert "chosen-model" in agent and 'forced_login_method="api"' in agent
+    assert api_key not in " ".join(agent)
+    assert "OPENAI_API_KEY" not in " ".join(agent)
+    auth_dir, dir_mode, file_mode, auth_payload = state["auth_mounts"][0]
+    assert dir_mode == 0o700 and file_mode == 0o600
+    assert auth_payload == {"auth_mode": "apikey", "OPENAI_API_KEY": api_key}
+    assert not auth_dir.exists()
     codex_index = agent.index("codex")
     assert agent[codex_index - 5:codex_index + 2] == [
         "5350s", "sh", "-c",
@@ -693,7 +715,7 @@ def test_candidate_runs_independent_credential_free_validation(worker, candidate
         "sh", "codex", "exec",
     ]
     assert "--network=none" in validation
-    assert str(auth) not in " ".join(validation)
+    assert str(auth_dir) not in " ".join(validation)
     assert any("dst=/baseline,readonly" in arg for arg in validation)
     assert validation[-6:] == ["python", "/control/validate.py", "--baseline", "/baseline", "--workspace", "/workspace"]
     assert "+after" in (output / "change.patch").read_text()
@@ -704,9 +726,9 @@ def test_candidate_runs_independent_credential_free_validation(worker, candidate
 
 @pytest.mark.parametrize("error", [RuntimeError("failed"), subprocess.TimeoutExpired("pytest", 1800)])
 def test_candidate_failed_validation_becomes_blocked(worker, candidate, error):
-    state, repo, control, output, auth, _ = candidate
+    state, repo, control, output, api_key = candidate
     state["validation_error"] = error
-    worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, auth, "chosen-model")
+    worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, api_key, "chosen-model")
     result = json.loads((output / "result.json").read_text())
     assert result["outcome"] == "blocked"
     proof, log = (output / "validation.txt").read_text().split("\n", 1)
@@ -715,33 +737,34 @@ def test_candidate_failed_validation_becomes_blocked(worker, candidate, error):
 
 
 @pytest.mark.parametrize("location", ["patch", "result"])
-def test_candidate_rejects_subscription_token_in_artifacts(worker, candidate, location):
-    state, repo, control, output, auth, token = candidate
+def test_candidate_rejects_api_key_in_artifacts(worker, candidate, location):
+    state, repo, control, output, api_key = candidate
     if location == "patch":
-        state["edit"] = token + "\n"
+        state["edit"] = api_key + "\n"
     else:
-        state["result"]["body"] = token
+        state["result"]["body"] = api_key
     with pytest.raises(ValueError, match="Credential"):
-        worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, auth, "chosen-model")
+        worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, api_key, "chosen-model")
     assert not (output / "change.patch").exists()
     assert not (output / "result.json").exists()
+    assert not state["auth_mounts"][0][0].exists()
     assert len(state["calls"]) == 1
 
 
 def test_candidate_refuses_pr_without_patch(worker, candidate):
-    state, repo, control, output, auth, _ = candidate
+    state, repo, control, output, api_key = candidate
     state["edit"] = None
     with pytest.raises(ValueError, match="without a patch"):
-        worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, auth, "chosen-model")
+        worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, api_key, "chosen-model")
     assert len(state["calls"]) == 1
 
 
-def test_candidate_rejects_auth_inside_checkout(worker, candidate):
-    state, repo, control, output, _, _ = candidate
-    auth = repo / "auth"
-    auth.mkdir()
+def test_candidate_rejects_output_inside_checkout(worker, candidate):
+    state, repo, control, _, api_key = candidate
+    nested_output = repo / "nested" / "output"
+    nested_output.mkdir(parents=True)
     with pytest.raises(ValueError, match="outside the checkout"):
-        worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, output, auth, "chosen-model")
+        worker.run_candidate({"kind": "issue", "base_sha": state["base_sha"], "validation_sha": state["base_sha"]}, repo, control, nested_output, api_key, "chosen-model")
     assert not state["calls"]
 
 
@@ -1291,7 +1314,7 @@ def test_checkout_canary_uses_clean_disposable_head_and_offline_validator(worker
     monkeypatch.setattr(worker, "command", command)
     monkeypatch.setattr(worker.subprocess, "run", run)
     monkeypatch.setenv("GH_TOKEN", "must-not-reach-canary")
-    monkeypatch.delenv("AGENTIC_CODEX_HOME", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setattr(sys, "argv", [
         "agentic_worker.py", "canary", "--workspace", str(git_repo),
         "--control", str(control), "--directory", str(output),
@@ -1309,7 +1332,7 @@ def test_checkout_canary_uses_clean_disposable_head_and_offline_validator(worker
 
 
 def test_candidate_failure_keeps_both_suite_reports_in_result_and_publication_evidence(worker, candidate):
-    state, repo, control, output, auth, _ = candidate
+    state, repo, control, output, api_key = candidate
     report = (
         "=== frozen_baseline output ===\n" + "early failure detail\n" * 300
         + "=== candidate output ===\n" + "later candidate detail\n" * 300
@@ -1318,7 +1341,7 @@ def test_candidate_failure_keeps_both_suite_reports_in_result_and_publication_ev
     )
     state["validation_error"] = worker.CommandFailure(["docker", "run"], subprocess.CompletedProcess([], 1, report, ""))
 
-    worker.run_candidate({"kind": "issue", "validation_sha": state["base_sha"]}, repo, control, output, auth, "model")
+    worker.run_candidate({"kind": "issue", "validation_sha": state["base_sha"]}, repo, control, output, api_key, "model")
 
     result = json.loads((output / "result.json").read_text())
     validation = (output / "validation.txt").read_text()
@@ -1334,10 +1357,10 @@ def test_candidate_failure_keeps_both_suite_reports_in_result_and_publication_ev
 
 @pytest.mark.parametrize("partial_output", ["partial suite output", "VALIDATION_SUMMARY "])
 def test_candidate_outer_timeout_reports_incomplete_validation(worker, candidate, partial_output):
-    state, repo, control, output, auth, _ = candidate
+    state, repo, control, output, api_key = candidate
     state["validation_error"] = subprocess.TimeoutExpired("docker", 1800, output=partial_output)
 
-    worker.run_candidate({"kind": "issue", "validation_sha": state["base_sha"]}, repo, control, output, auth, "model")
+    worker.run_candidate({"kind": "issue", "validation_sha": state["base_sha"]}, repo, control, output, api_key, "model")
 
     assert "incomplete" in (output / "validation.txt").read_text().lower()
     assert json.loads((output / "result.json").read_text())["outcome"] == "blocked"
@@ -1350,7 +1373,7 @@ def test_candidate_outer_timeout_reports_incomplete_validation(worker, candidate
 def test_canary_persists_and_reports_validator_failure_without_candidate_artifacts(
     worker, candidate, failure, capsys,
 ):
-    state, repo, control, output, _, _ = candidate
+    state, repo, control, output, _ = candidate
     if isinstance(failure, subprocess.CalledProcessError):
         failure = worker.CommandFailure(["docker", "run"], subprocess.CompletedProcess([], 1, "canary suite failed", ""))
     state["validation_error"] = failure
@@ -1369,11 +1392,11 @@ def test_canary_persists_and_reports_validator_failure_without_candidate_artifac
 
 
 def test_blocked_notice_fits_a_result_at_the_combined_publication_limit(worker, candidate):
-    state, repo, control, output, auth, _ = candidate
+    state, repo, control, output, api_key = candidate
     state["result"] = valid_result(body="B", pending_validation=["p" * 1000] * 49 + ["p" * 999])
     state["validation_error"] = RuntimeError("validation failed")
 
-    worker.run_candidate({"kind": "issue", "validation_sha": state["base_sha"]}, repo, control, output, auth, "model")
+    worker.run_candidate({"kind": "issue", "validation_sha": state["base_sha"]}, repo, control, output, api_key, "model")
 
     result = worker.validate_result(json.loads((output / "result.json").read_text()))
     assert result["outcome"] == "blocked"

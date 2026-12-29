@@ -51,6 +51,8 @@ import json, os, socket, sys, tempfile
 
 outside_port = int(sys.argv[1])
 assert sys.stdin.read() == "stdin-reaches-container"
+for var in ("OPENAI_API_KEY", "CODEX_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"):
+    assert var not in os.environ, "Sandbox exposed forbidden environment variable: " + var
 for name in ("/codex/auth.json", "/proc/1/environ", "/output/secret"):
     try:
         Path(name).read_text()
@@ -69,7 +71,7 @@ for action in (
     except (OSError, PermissionError):
         pass
     else:
-        raise AssertionError("Sandbox changed the subscription credential")
+        raise AssertionError("Sandbox changed the Codex credential")
 Path("/workspace/probe.txt").write_text("allowed")
 for name in ("/workspace/.git/config", "/control/probe.txt"):
     try:
@@ -224,7 +226,7 @@ def run_probe(
         probe_file.unlink(missing_ok=True)
         name = f"neurodesktop-sandbox-{uuid.uuid4().hex}"
         command = worker.docker_args(name, workspace, control, output, auth=auth)
-        command += worker.subscription_guard() + [
+        command += worker.execution_guard() + [
             "python", "-c", OUTER_RUNNER,
             "codex", "sandbox", "-P", "worker", *worker.permission_args(),
             "-C", "/workspace", "python", "-c", PROBE,
@@ -284,7 +286,9 @@ def main():
         workspace, control, output, auth = (root / name for name in ("workspace", "control", "output", "auth"))
         for path in (workspace, control, output, auth, workspace / ".git"):
             path.mkdir()
-        (auth / "auth.json").write_text('{"dummy": "not-a-credential"}')
+        (auth / "auth.json").write_text(
+            '{"auth_mode": "apikey", "OPENAI_API_KEY": "sk-dummy-not-a-credential-0000000000"}'
+        )
         auth_bytes = (auth / "auth.json").read_bytes()
         (output / "secret").write_text("dummy-output")
         (workspace / ".git/config").write_text("dummy-git")
