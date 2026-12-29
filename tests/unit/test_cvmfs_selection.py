@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 import pytest
 import yaml
 
-from testlib import repo_path, resolve_source
+from testlib import repo_path, reserved_tcp_ports, resolve_source
 
 
 REPO = "neurodesk.ardc.edu.au"
@@ -100,12 +100,9 @@ def second_server(mock_repo):
 
 @pytest.fixture()
 def dead_server_url():
-    """A URL that refuses connections (bound but never accepting)."""
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()  # nothing listens on this port any more
-    return f"http://127.0.0.1:{port}"
+    """A URL that refuses connections (bound but never listening)."""
+    with reserved_tcp_ports(1) as (sock,):
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}"
 
 
 def run_select(tmp_path, host_pool, extra_env=None, args=()):
