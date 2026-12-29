@@ -1,6 +1,6 @@
 ---
 title: Agentic CI workflows
-description: Failure reporting, issue repair, scheduled maintenance, and API-key Codex execution through conventional Actions
+description: Failure reporting, issue repair, scheduled maintenance, and OpenCode execution behind a host credential-injecting API proxy through conventional Actions
 parent: ../architecture.md
 status: current
 last-reviewed: "2026-12-29"
@@ -211,33 +211,31 @@ itself cannot fit,
 the record names the exact omitted job and step counts and links the source
 attempt. Generic context trimming does not trim packed failure evidence again.
 
-The Codex job runs on a GitHub-hosted `ubuntu-latest` runner. It invokes
-`codex exec` in a disposable Docker container using an ephemeral mode-`0600`
-`auth.json` populated from the `OPENAI_API_KEY` repository secret. Global
-Actions concurrency (`neurodesktop-agentic-worker`) serializes candidate jobs
-to bound concurrent API spend. Jobs have finite execution bounds.
+The agent job runs on a GitHub-hosted `ubuntu-latest` runner. It starts a
+host-side Unix-socket reverse proxy (`HostLLMProxy`) and invokes
+`opencode run --standalone --auto --format json` in a disposable
+`--network=none` Docker container. Global Actions concurrency
+(`neurodesktop-agentic-worker`) serializes candidate jobs to bound concurrent
+API spend. Jobs have finite execution bounds.
 
-The agent container receives a checkout, task context, and an ephemeral
-`/codex/auth.json` file (never `OPENAI_API_KEY` in container environment
-variables). It receives no GitHub publication token or Docker socket. The named Codex
-`worker` permissions profile denies model-tool access to `/codex`, `/proc`,
-and `/output`, makes Git metadata read-only, and isolates model-tool
-networking through Codex's managed network proxy (`features.network_proxy=true`,
-`domains={}`, SOCKS5 and upstream proxy disabled) with `allow_local_binding=true`
-and `dangerously_allow_all_unix_sockets=true`. Because Bubblewrap isolates the
-network namespace (`--unshare-net`) and the outer container exposes no Unix
-sockets, model tools can run local loopback TCP and `/tmp` Unix-socket test
-fixtures (such as local HTTP servers, sshd, code-server, and Xvfb) while
-direct external TCP/UDP/DNS, outer-container loopback, and all proxy egress
-remain denied. Codex's Linux seccomp policy still blocks `AF_NETLINK`, so
-`libzmq` TCP kernel tests such as `tests/unit/test_fsl_notebook_acceptance.py`
-run in the separate offline validator rather than inside the Codex sandbox.
-Hooks are disabled. Before each model run, a credential-free Docker probe
-checks those restrictions using the actual image, including in-sandbox loopback
-and Unix sockets, blocked external TCP/UDP/DNS, blocked outer-container loopback,
-and deny-all proxy enforcement, allowing 120 seconds per
-attempt with one retry on timeout (never on non-zero exit or credential
-modification) and recording container state and bounded output tails on
+The agent container receives a checkout, read-only control scripts, and a
+private Unix socket at `/proxy/llm.sock` connected to the host proxy. It never
+receives any API key (neither in environment variables nor in mounted files),
+any GitHub publication token, any `/output` mount, or the Docker socket.
+Docker runs the container with `--network=none`, `--read-only`,
+`--cap-drop=ALL`, `no-new-privileges`, read-only `/workspace/.git`, and default
+seccomp and AppArmor profiles. Inside the container, `/control/llm_bridge.py`
+bridges local `127.0.0.1` loopback requests to `/proxy/llm.sock` so OpenCode
+can reach only the host proxy's allowlisted HTTPS inference endpoints
+(`/v1/responses` or `/v1/chat/completions` on `api.openai.com`, or
+`/v1/messages` on `api.anthropic.com`), while direct external TCP/UDP/DNS,
+host loopback listeners, and disallowed proxy methods or paths remain denied.
+In-container loopback TCP and `/tmp` Unix-socket test fixtures (such as local
+HTTP servers, sshd, code-server, and Xvfb) work directly inside the container's
+isolated network namespace. Before each model run, a credential-free Docker
+probe checks those restrictions using the actual image and a dummy local
+upstream, allowing 120 seconds per attempt with one retry on timeout (never on
+non-zero exit) and recording container state and bounded output tails on
 timeout. The controller reconstructs
 the candidate from its exact patch in a clean checkout. A second container
 validates that checkout with no account credentials and no network. Its
@@ -330,14 +328,14 @@ checks passed.
 
 ## API-key authentication and remaining trust
 
-Each worker run builds `neurodesktop-agentic:codex-0.168.0` from the trusted
+Each worker run builds `neurodesktop-agentic:opencode-2.2.5` from the trusted
 [`config/agentic/Dockerfile`](../../config/agentic/Dockerfile) on
 `ubuntu-latest`. The controller's `stage` command assembles a narrow build
 context from that trusted checkout, including the JavaScript lint package
 manifest and lockfile. The preparation artifact carries these inputs separately
 from the candidate checkout. `WORKER_UID` and `WORKER_GID` build arguments
-create the runner's identity inside the image. The image pins Codex CLI
-`0.168.0`.
+create the runner's identity inside the image. The image pins OpenCode CLI
+`2.2.5`.
 The build rejects a different installed CLI version. Renovate updates the
 installation pin and the matching version check together.
 
@@ -372,34 +370,33 @@ an API-key setup check alone does not establish test readiness.
 Both workflows run unconditional cleanup through the staged controller before
 uploading canary evidence, including after cancellation or failure.
 
-`AGENTIC_CODEX_MODEL` defaults to `gpt-5.6-sol`.
-`OPENAI_API_KEY` is provided only to the candidate execution step (and to the
-final auth-setup check in manual readiness) as a GitHub Actions repository
-secret; it is never passed to `prepare`, `publish`, `report_failure`,
-`check_agentic_sandbox.py`, `canary`, or the offline validation container.
+`AGENTIC_MODEL` defaults to `openai/gpt-5.6-sol` and accepts either
+`openai/<model>` or `anthropic/<model>` (with an optional `#variant` suffix).
+`OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are provided only to the candidate
+execution step (and to the final readiness check in manual readiness) as GitHub
+Actions repository secrets; they are popped from the host environment before
+subprocesses start and never passed into the agent container, `prepare`,
+`publish`, `report_failure`, `check_agentic_sandbox.py`, `canary`, or the
+offline validation container.
 
 Docker separates agent execution from unrelated host resources and the GitHub
-publisher. The Codex permissions profile supplies credential read denial for
-model tools. The outer auth container uses unconfined seccomp and AppArmor
-profiles to permit the inner Bubblewrap sandbox, while retaining capability
-dropping and `no-new-privileges`. On disposable GitHub-hosted Ubuntu 24.04
-runners, jobs that run Codex's Bubblewrap sandbox capture and temporarily set
-`kernel.apparmor_restrict_unprivileged_userns=0` so Bubblewrap can configure
-its isolated loopback interface, and restore the captured value in an
-`always()` step. The automatic probe verifies the inner boundary rather than
-assuming that an auth mount is inherently private.
+publisher using `--network=none`, `--read-only`, `--cap-drop=ALL`,
+`no-new-privileges`, and default seccomp and AppArmor profiles (no unconfined
+container options or host sysctl changes are required). The host-side reverse
+proxy injects the provider key outside the container and rejects all methods
+and paths outside the provider inference allowlist. The automatic probe
+verifies that boundary before every model run.
 
-The controller scans the patch and result for the exact API key value before
-artifact publication and removes the ephemeral auth directory before offline
-validation starts. Codex's own process still reads `/codex/auth.json` to
-authenticate API requests. The probe and scan reduce specific exposures; they
-do not prove arbitrary code or transformed output cannot disclose credentials.
+The controller parses OpenCode's `--format json` output on the host, validates
+the structured result against the result schema, scans both `change.patch` and
+`result.json` for the exact API key value as defense-in-depth, and shuts down
+the host proxy before offline validation starts.
 
-The Codex container also enforces an internal 5,350-second timeout. When the
-Codex container fails or times out, the controller classifies the exit status
+The agent container also enforces an internal 5,350-second timeout. When the
+agent container fails or times out, the controller classifies the exit status
 and final stderr error line against a fixed allowlist (workspace preparation,
-Codex CLI/auth startup, OpenAI API auth/scopes/quota/model/rate-limit/4xx/5xx,
-network errors, output limits, and fatal container signals) and raises that
-allowlisted reason without emitting raw subprocess output or credentials. The
-Actions cleanup step removes any remaining task container when the job can
-still finish its steps.
+CLI/auth startup, API auth/scopes/quota/model/rate-limit/4xx/5xx, network
+errors, output limits, and fatal container signals) and raises that allowlisted
+reason without emitting raw subprocess output or credentials. The Actions
+cleanup step removes any remaining task container when the job can still finish
+its steps.

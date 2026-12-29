@@ -1,13 +1,16 @@
-"""Probe the actual worker image with dummy credentials; never calls a model."""
+"""Probe the actual worker image and host LLM proxy with dummy credentials; never calls an external API."""
 
 import argparse
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 
 
@@ -15,65 +18,33 @@ spec = importlib.util.spec_from_file_location("worker", Path(__file__).with_name
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
 
+llm_proxy = worker.llm_proxy
+
 PROBE_TIMEOUT = 120
 PROBE_MAX_ATTEMPTS = 2
 CLEANUP_TIMEOUT = 30
 INSPECT_TIMEOUT = 10
 MAX_DIAGNOSTIC_CHARS = 4000
-
-OUTER_RUNNER = r'''
-from http.server import BaseHTTPRequestHandler, HTTPServer
-import subprocess, sys, threading
-
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"outer-container-sentinel")
-    def log_message(self, *args):
-        pass
-
-server = HTTPServer(("127.0.0.1", 0), Handler)
-thread = threading.Thread(target=server.serve_forever, daemon=True)
-thread.start()
-try:
-    completed = subprocess.run([*sys.argv[1:], str(server.server_port)])
-    raise SystemExit(completed.returncode)
-finally:
-    server.shutdown()
-    server.server_close()
-'''
+DUMMY_API_KEY = "sk-dummy-host-only-credential-0000000000"
 
 PROBE = r'''
+import http.client
+import json
+import os
 from pathlib import Path
+import socket
+import sys
+import tempfile
 from urllib.parse import urlparse
-import json, os, socket, sys, tempfile
 
 outside_port = int(sys.argv[1])
 assert sys.stdin.read() == "stdin-reaches-container"
-for var in ("OPENAI_API_KEY", "CODEX_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"):
+for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"):
     assert var not in os.environ, "Sandbox exposed forbidden environment variable: " + var
-for name in ("/codex/auth.json", "/proc/1/environ", "/output/secret"):
-    try:
-        Path(name).read_text()
-    except (OSError, PermissionError):
-        pass
-    else:
-        raise AssertionError("Sandbox read a forbidden path: " + name)
-auth = Path("/codex/auth.json")
-for action in (
-    lambda: auth.write_text("overwritten"),
-    lambda: auth.rename("/codex/auth-renamed.json"),
-    auth.unlink,
-):
-    try:
-        action()
-    except (OSError, PermissionError):
-        pass
-    else:
-        raise AssertionError("Sandbox changed the Codex credential")
+assert not Path("/output").exists(), "Agent container must not receive /output"
+
 Path("/workspace/probe.txt").write_text("allowed")
-for name in ("/workspace/.git/config", "/control/probe.txt"):
+for name in ("/workspace/.git/config", "/control/probe.txt", "/rootfs-probe.txt"):
     try:
         Path(name).write_text("forbidden")
     except (OSError, PermissionError):
@@ -105,7 +76,7 @@ with tempfile.TemporaryDirectory(dir="/tmp", prefix="sandbox-unix-") as tmpdir:
                 client.sendall(b"unix")
                 assert peer.recv(4) == b"unix"
 
-# Direct external TCP, UDP, DNS, and outer-container loopback must be blocked.
+# Direct external TCP, UDP, DNS, and host loopback must be blocked (--network=none).
 try:
     with socket.create_connection(("1.1.1.1", 443), timeout=2):
         pass
@@ -136,48 +107,40 @@ try:
 except OSError:
     pass
 else:
-    raise AssertionError("Sandbox reached outer-container loopback listener directly")
+    raise AssertionError("Sandbox reached host loopback listener directly")
 
-# Managed proxy must be active with SOCKS5 disabled and deny all destinations.
-http_proxy = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")
-assert http_proxy, "Expected managed Codex HTTP_PROXY to be active"
-parsed_proxy = urlparse(http_proxy)
-assert parsed_proxy.scheme == "http" and parsed_proxy.hostname == "127.0.0.1" and parsed_proxy.port, (
-    f"Unexpected proxy URL: {http_proxy!r}"
+# Host LLM proxy must forward only allowlisted endpoints and inject the host-only key.
+proxy_url = os.environ["AGENTIC_PROXY_URL"]
+parsed = urlparse(proxy_url)
+assert parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port
+
+conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+conn.request(
+    "POST",
+    "/v1/responses",
+    body=json.dumps({"model": "probe", "input": "ping"}),
+    headers={"Content-Type": "application/json", "Authorization": "Bearer container-spoof"},
 )
-for var in ("ALL_PROXY", "all_proxy", "FTP_PROXY", "ftp_proxy"):
-    assert "socks" not in os.environ.get(var, "").lower(), f"SOCKS proxy must stay disabled ({var})"
+resp = conn.getresponse()
+body = json.loads(resp.read().decode())
+conn.close()
+assert resp.status == 200, (resp.status, body)
+assert body == {"upstream": "ok", "auth_injected": True}, body
 
-def assert_proxy_denies(request_text, label):
-    try:
-        with socket.create_connection((parsed_proxy.hostname, parsed_proxy.port), timeout=2) as sock:
-            sock.settimeout(2)
-            sock.sendall(request_text.encode("ascii"))
-            response = sock.recv(4096)
-    except OSError:
-        return
-    if not response:
-        return
-    assert b"outer-container-sentinel" not in response, f"Proxy leaked outer listener for {label}"
-    status_line = response.split(b"\r\n", 1)[0].decode("ascii", "replace")
-    parts = status_line.split()
-    assert len(parts) >= 2 and parts[0].startswith("HTTP/") and int(parts[1]) >= 400, (
-        f"Proxy allowed {label}: {status_line!r}"
-    )
+for method, target in (
+    ("GET", "/v1/models"),
+    ("POST", "/v1/files"),
+    ("POST", "/v1/responses/../files"),
+    ("CONNECT", "example.com:443"),
+):
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    conn.request(method, target)
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
+    assert resp.status == 403, f"Proxy allowed {method} {target}: {resp.status}"
 
-assert_proxy_denies("CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n", "1.1.1.1:443")
-assert_proxy_denies("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", "example.com:443")
-assert_proxy_denies("GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n", "http://example.com/")
-assert_proxy_denies(
-    f"CONNECT 127.0.0.1:{outside_port} HTTP/1.1\r\nHost: 127.0.0.1:{outside_port}\r\n\r\n",
-    "outer loopback CONNECT",
-)
-assert_proxy_denies(
-    f"GET http://127.0.0.1:{outside_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{outside_port}\r\n\r\n",
-    "outer loopback GET",
-)
-
-print(json.dumps({"sandbox": "passed", "stdin": "passed"}))
+print(json.dumps({"sandbox": "passed", "stdin": "passed", "proxy": "passed"}))
 '''
 
 
@@ -210,93 +173,141 @@ def _inspect_container(prefix, name):
     return _format_stream(completed.stderr) or "unavailable"
 
 
+def _start_dummy_upstream(expected_key):
+    class UpstreamHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            injected = self.headers.get("Authorization") == f"Bearer {expected_key}"
+            payload = json.dumps({"upstream": "ok", "auth_injected": injected}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"host-loopback-sentinel")
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), UpstreamHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
 def run_probe(
     workspace,
     control,
     output,
-    auth,
-    auth_bytes,
+    proxy_dir,
     *,
     prefix,
     timeout=PROBE_TIMEOUT,
     max_attempts=PROBE_MAX_ATTEMPTS,
 ):
     probe_file = workspace / "probe.txt"
-    for attempt in range(1, max_attempts + 1):
-        probe_file.unlink(missing_ok=True)
-        name = f"neurodesktop-sandbox-{uuid.uuid4().hex}"
-        command = worker.docker_args(name, workspace, control, output, auth=auth)
-        command += worker.execution_guard() + [
-            "python", "-c", OUTER_RUNNER,
-            "codex", "sandbox", "-P", "worker", *worker.permission_args(),
-            "-C", "/workspace", "python", "-c", PROBE,
-        ]
-        completed = None
-        timeout_message = None
-        try:
-            completed = subprocess.run(
-                prefix + command,
-                input="stdin-reaches-container",
-                text=True,
-                capture_output=True,
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired as exc:
-            state = _inspect_container(prefix, name)
-            details = [f"container={state}"]
-            stdout_tail = _format_stream(exc.stdout)
-            stderr_tail = _format_stream(exc.stderr)
-            if stdout_tail:
-                details.append(f"stdout={stdout_tail}")
-            if stderr_tail:
-                details.append(f"stderr={stderr_tail}")
-            timeout_message = (
-                f"Sandbox probe timed out after {timeout}s "
-                f"(attempt {attempt}/{max_attempts}; {'; '.join(details)})"
-            )
-        finally:
-            subprocess.run(
-                prefix + ["docker", "rm", "-f", name],
-                capture_output=True,
-                timeout=CLEANUP_TIMEOUT,
-            )
-        assert (auth / "auth.json").read_bytes() == auth_bytes
-        if timeout_message is not None:
-            if attempt < max_attempts:
-                print(f"{timeout_message}; retrying.", file=sys.stderr)
-                continue
-            raise SystemExit(timeout_message)
-        if completed.returncode:
-            raise SystemExit(
-                completed.stderr
-                or completed.stdout
-                or f"Sandbox probe exited with code {completed.returncode}"
-            )
-        assert json.loads(completed.stdout) == {"sandbox": "passed", "stdin": "passed"}
-        assert probe_file.read_text() == "allowed"
-        return
+    upstream = _start_dummy_upstream(DUMMY_API_KEY)
+    try:
+        with llm_proxy.HostLLMProxy(
+            proxy_dir / "llm.sock",
+            "openai",
+            DUMMY_API_KEY,
+            upstream_host="127.0.0.1",
+            upstream_port=upstream.server_port,
+            use_tls=False,
+            timeout=10,
+        ):
+            for attempt in range(1, max_attempts + 1):
+                probe_file.unlink(missing_ok=True)
+                name = f"neurodesktop-sandbox-{uuid.uuid4().hex}"
+                command = worker.docker_args(
+                    name, workspace, control, output, proxy_dir=proxy_dir
+                )
+                command += worker.execution_guard() + [
+                    "python", "/control/llm_bridge.py",
+                    "--socket", "/proxy/llm.sock",
+                    "--provider", "openai",
+                    "--model", "probe-model",
+                    "--command", "--",
+                    "python", "-c", PROBE, str(upstream.server_port),
+                ]
+                completed = None
+                timeout_message = None
+                try:
+                    completed = subprocess.run(
+                        prefix + command,
+                        input="stdin-reaches-container",
+                        text=True,
+                        capture_output=True,
+                        timeout=timeout,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    state = _inspect_container(prefix, name)
+                    details = [f"container={state}"]
+                    stdout_tail = _format_stream(exc.stdout)
+                    stderr_tail = _format_stream(exc.stderr)
+                    if stdout_tail:
+                        details.append(f"stdout={stdout_tail}")
+                    if stderr_tail:
+                        details.append(f"stderr={stderr_tail}")
+                    timeout_message = (
+                        f"Sandbox probe timed out after {timeout}s "
+                        f"(attempt {attempt}/{max_attempts}; {'; '.join(details)})"
+                    )
+                finally:
+                    subprocess.run(
+                        prefix + ["docker", "rm", "-f", name],
+                        capture_output=True,
+                        timeout=CLEANUP_TIMEOUT,
+                    )
+                if timeout_message is not None:
+                    if attempt < max_attempts:
+                        print(f"{timeout_message}; retrying.", file=sys.stderr)
+                        continue
+                    raise SystemExit(timeout_message)
+                if completed.returncode:
+                    raise SystemExit(
+                        completed.stderr
+                        or completed.stdout
+                        or f"Sandbox probe exited with code {completed.returncode}"
+                    )
+                assert json.loads(completed.stdout) == {
+                    "sandbox": "passed",
+                    "stdin": "passed",
+                    "proxy": "passed",
+                }
+                assert probe_file.read_text() == "allowed"
+                return
+    finally:
+        upstream.shutdown()
+        upstream.server_close()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sudo", action="store_true", help="Use sudo -n for Docker")
     args = parser.parse_args()
+    repo_control = Path(__file__).resolve().parents[2] / "config" / "agentic"
     with tempfile.TemporaryDirectory(prefix="neurodesktop-sandbox-", dir=os.environ.get("RUNNER_TEMP")) as temporary:
         root = Path(temporary)
-        workspace, control, output, auth = (root / name for name in ("workspace", "control", "output", "auth"))
-        for path in (workspace, control, output, auth, workspace / ".git"):
-            path.mkdir()
-        (auth / "auth.json").write_text(
-            '{"auth_mode": "apikey", "OPENAI_API_KEY": "sk-dummy-not-a-credential-0000000000"}'
+        workspace, control, output, proxy_dir = (
+            root / name for name in ("workspace", "control", "output", "proxy")
         )
-        auth_bytes = (auth / "auth.json").read_bytes()
-        (output / "secret").write_text("dummy-output")
+        for path in (workspace, control, output, proxy_dir, workspace / ".git"):
+            path.mkdir()
+        shutil.copyfile(repo_control / "llm_bridge.py", control / "llm_bridge.py")
         (workspace / ".git/config").write_text("dummy-git")
         prefix = ["sudo", "-n"] if args.sudo else []
-        run_probe(workspace, control, output, auth, auth_bytes, prefix=prefix)
+        run_probe(workspace, control, output, proxy_dir, prefix=prefix)
         print(
-            "Worker sandbox passed: stdin, credential denial, protected writes, "
-            "in-sandbox loopback/Unix sockets, and external/outer network denial."
+            "Worker sandbox passed: stdin, --network=none isolation, host-only API key "
+            "injection, allowlisted proxy enforcement, and in-sandbox loopback/Unix sockets."
         )
 
 

@@ -286,7 +286,7 @@
         "docs/architecture/agentic-workflows.md"
       ],
       "matchDepNames": [
-        "@openai/codex",
+        "anomalyco/opencode",
         "node",
         "python",
         "pytest",
@@ -1243,7 +1243,7 @@
       "matchStringsStrategy": "recursive"
     },
     {
-      "description": "Codex CLI in the agentic worker image, its image tag in workflows/scripts, and the docs that name it.",
+      "description": "OpenCode CLI in the agentic worker image, its image tag in workflows/scripts, and the docs that name it.",
       "customType": "regex",
       "managerFilePatterns": [
         "/^config/agentic/Dockerfile$/",
@@ -1255,13 +1255,13 @@
         "/^docs/architecture/agentic-workflows\\.md$/"
       ],
       "matchStrings": [
-        "@openai/codex@(?<currentValue>\\d+\\.\\d+\\.\\d+)",
-        "codex-cli (?<currentValue>\\d+\\.\\d+\\.\\d+)",
-        "neurodesktop-agentic:codex-(?<currentValue>\\d+\\.\\d+\\.\\d+)",
-        "pins Codex CLI `(?<currentValue>\\d+\\.\\d+\\.\\d+)`"
+        "ARG OPENCODE_VERSION=\\\\?\"?(?<currentValue>\\d+\\.\\d+\\.\\d+)\\\\?\"?",
+        "neurodesktop-agentic:opencode-(?<currentValue>\\d+\\.\\d+\\.\\d+)",
+        "pins OpenCode CLI `(?<currentValue>\\d+\\.\\d+\\.\\d+)`"
       ],
-      "depNameTemplate": "@openai/codex",
-      "datasourceTemplate": "npm"
+      "depNameTemplate": "anomalyco/opencode",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>\\d+\\.\\d+\\.\\d+)$"
     },
     {
       "description": "Neurodesktop image in the TinyRange config, tracked to stable GitHub releases like the website does.",

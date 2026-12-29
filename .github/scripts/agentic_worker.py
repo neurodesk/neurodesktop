@@ -1,9 +1,10 @@
-"""API-key Codex execution on hosted runners and deterministic draft publication."""
+"""OpenCode execution behind a host credential-injecting proxy and deterministic draft publication."""
 
 import argparse
 import base64
 from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -19,9 +20,21 @@ import tempfile
 import uuid
 
 
+def _load_llm_proxy():
+    path = Path(__file__).with_name("agentic_llm_proxy.py")
+    spec = importlib.util.spec_from_file_location("agentic_llm_proxy", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+llm_proxy = _load_llm_proxy()
+
 CATEGORIES = ("updates", "security", "dead-code", "test-coverage", "refactoring")
-IMAGE = "neurodesktop-agentic:codex-0.168.0"
-CODEX_TIMEOUT = 5400
+IMAGE = "neurodesktop-agentic:opencode-2.2.5"
+DEFAULT_MODEL = "openai/gpt-5.6-sol"
+AGENT_TIMEOUT = 5400
+CODEX_TIMEOUT = AGENT_TIMEOUT
 VALIDATION_TIMEOUT = 3120
 MAX_COMMAND_OUTPUT = 8 * 1024 * 1024
 MAX_PATCH = 2 * 1024 * 1024
@@ -808,9 +821,10 @@ def prepare(kind, subject, repo, run_id, output):
     return task
 
 
-def docker_args(name, workspace, control, output, *, auth=None, baseline=None):
+def docker_args(name, workspace, control, output, *, proxy_dir=None, baseline=None):
     args = [
         "docker", "run", "--rm", "--name", name, "--init", "--read-only",
+        "--network=none",
         "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
         "--pids-limit=512", "--memory=12g", "--cpus=4",
         "--user", f"{os.getuid()}:{os.getgid()}",
@@ -819,88 +833,79 @@ def docker_args(name, workspace, control, output, *, auth=None, baseline=None):
         "--mount", f"type=bind,src={workspace},dst=/workspace",
         "--mount", f"type=bind,src={workspace / '.git'},dst=/workspace/.git,readonly",
         "--mount", f"type=bind,src={control},dst=/control,readonly",
-        "--mount", f"type=bind,src={output},dst=/output" + (",readonly" if auth is None else ""),
         "--workdir", "/workspace",
     ]
     if baseline is not None:
         args += ["--mount", f"type=bind,src={baseline},dst=/baseline,readonly"]
-    if auth is None:
-        args += ["--network=none"]
+    if proxy_dir is None:
+        args += ["--mount", f"type=bind,src={output},dst=/output,readonly"]
     else:
-        # Codex's Linux sandbox creates namespaces. The outer container still
-        # drops capabilities, host mounts, devices and the Docker socket.
-        args += ["--interactive", "--security-opt=seccomp=unconfined",
-                 "--security-opt=apparmor=unconfined", "--env", "CODEX_HOME=/codex",
-                 "--mount", f"type=bind,src={auth},dst=/codex"]
+        # The agent container keeps --network=none and default seccomp/AppArmor;
+        # it reaches only the allowlisted LLM endpoint through this Unix socket
+        # and never receives any API key or writable /output mount.
+        args += ["--interactive", "--mount", f"type=bind,src={proxy_dir},dst=/proxy"]
     return args + [IMAGE, "sh", "-c", 'mkdir -p "$HOME"; exec "$@"', "sh"]
 
 
-def permission_args():
-    # Use Codex's managed network proxy with an empty domain allowlist so
-    # Bubblewrap isolates the network namespace (--unshare-net) while still
-    # permitting in-sandbox loopback TCP and Unix sockets for local test
-    # fixtures. Without features.network_proxy=true, network.enabled=true
-    # would expose direct networking; check_agentic_sandbox.py verifies both
-    # direct and proxy egress remain denied before every model run.
-    settings = [
-        'default_permissions="worker"', 'approval_policy="never"',
-        'permissions.worker.filesystem={":root"="read", "/workspace"="write", '
-        '"/workspace/.git"="read", "/tmp"="write", "/codex"="deny", '
-        '"/proc"="deny", "/output"="deny"}',
-        'features.network_proxy=true',
-        'permissions.worker.network.enabled=true',
-        'permissions.worker.network.allow_local_binding=true',
-        'permissions.worker.network.enable_socks5=false',
-        'permissions.worker.network.allow_upstream_proxy=false',
-        'permissions.worker.network.dangerously_allow_all_unix_sockets=true',
-        'permissions.worker.network.domains={}',
-        'features.hooks=false', 'features.multi_agent=false',
-        'projects={"/workspace"={trust_level="untrusted"}}',
-    ]
-    return [part for setting in settings for part in ("-c", setting)]
-
-
 def execution_guard():
-    # Stop Codex before the outer controller timeout so cleanup can finish.
+    # Stop the agent before the outer controller timeout so cleanup can finish.
     return ["timeout", "--signal=TERM", "--kill-after=30s", "5350s"]
 
 
-def validate_api_key(api_key):
-    if (
-        not isinstance(api_key, str)
-        or len(api_key) < 20
-        or any(ch.isspace() for ch in api_key)
-    ):
-        raise ValueError("Worker needs a usable OpenAI API key in OPENAI_API_KEY")
-    return api_key
-
-
-def write_api_key_auth(directory, api_key):
-    key = validate_api_key(api_key)
-    directory.chmod(0o700)
-    path = directory / "auth.json"
-    payload = json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": key}, indent=2) + "\n"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def _parse_result_json_text(text):
+    cleaned = text.strip()
+    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", cleaned, re.DOTALL | re.IGNORECASE)
+    if fence:
+        cleaned = fence.group(1).strip()
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(payload)
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
-    return path
+        return validate_result(json.loads(cleaned))
+    except (json.JSONDecodeError, ValueError):
+        pass
+    decoder = json.JSONDecoder()
+    for index in range(len(cleaned) - 1, -1, -1):
+        if cleaned[index] != "{":
+            continue
+        try:
+            candidate, end = decoder.raw_decode(cleaned, index)
+        except json.JSONDecodeError:
+            continue
+        if cleaned[end:].strip():
+            continue
+        try:
+            return validate_result(candidate)
+        except ValueError:
+            continue
+    raise ValueError("OpenCode did not return a valid structured result JSON object")
 
 
-def token_values(auth):
-    data = json.loads((auth / "auth.json").read_text())
-    key = data.get("OPENAI_API_KEY")
-    if (
-        data.get("auth_mode") != "apikey"
-        or not isinstance(key, str)
-        or len(key) < 20
-        or any(ch.isspace() for ch in key)
-    ):
-        raise ValueError("Worker needs a usable OpenAI API key")
-    return [key]
+def extract_opencode_result(raw_stdout):
+    messages = []
+    by_message = {}
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "text":
+            continue
+        part = event.get("part")
+        if not isinstance(part, dict) or not isinstance(part.get("text"), str):
+            continue
+        msg_id = part.get("messageID") or f"anon-{len(messages)}"
+        if msg_id not in by_message:
+            by_message[msg_id] = []
+            messages.append(msg_id)
+        by_message[msg_id].append(part["text"])
+    for msg_id in reversed(messages):
+        text = "\n".join(by_message[msg_id])
+        try:
+            return _parse_result_json_text(text)
+        except ValueError:
+            continue
+    raise ValueError("OpenCode output did not contain a valid structured result")
 
 
 def check_patch(workspace):
@@ -975,7 +980,7 @@ def snapshot_validation_baseline(workspace, base_sha, destination):
 def stage_worker_build_context(workspace, destination):
     scripts = destination / ".github" / "scripts"
     scripts.mkdir(parents=True, exist_ok=True)
-    for name in ("agentic_worker.py", "check_agentic_sandbox.py"):
+    for name in ("agentic_worker.py", "agentic_llm_proxy.py", "check_agentic_sandbox.py"):
         shutil.copyfile(workspace / ".github" / "scripts" / name, scripts / name)
     control = destination / "config" / "agentic"
     shutil.copytree(workspace / "config" / "agentic", control, dirs_exist_ok=True,
@@ -1039,57 +1044,54 @@ def validate_checkout_canary(workspace, control, output):
     return validation
 
 
-def run_candidate(task, workspace, control, output, api_key, model):
-    key = validate_api_key(api_key)
+def run_candidate(task, workspace, control, output, api_key, model_spec):
+    provider, model = llm_proxy.parse_model_spec(model_spec)
+    key = llm_proxy.validate_api_key(provider, api_key)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="neurodesktop-agentic-baseline-", dir=output.parent) as directory:
         baseline = Path(directory)
         # The model never receives this mount. Snapshot before it can alter the checkout.
         snapshot_validation_baseline(workspace, task["validation_sha"], baseline)
-        with tempfile.TemporaryDirectory(prefix="neurodesktop-agentic-auth-", dir=output.parent) as auth_dir:
-            auth = Path(auth_dir).resolve(strict=True)
-            if auth == workspace or workspace in auth.parents:
-                raise ValueError("Codex authentication must be outside the checkout")
-            write_api_key_auth(auth, key)
-            secrets = token_values(auth)
+        with tempfile.TemporaryDirectory(prefix="neurodesktop-agentic-proxy-", dir=output.parent) as proxy_tmp:
+            proxy_dir = Path(proxy_tmp).resolve(strict=True)
+            if proxy_dir == workspace or workspace in proxy_dir.parents:
+                raise ValueError("Proxy socket directory must be outside the checkout")
             prompt = (control / "prompt.md").read_text() + "\nTask evidence:\n" + json.dumps(task)
             if len(prompt) > 250000:
                 raise ValueError("Task evidence exceeds 250000 characters; narrow the issue")
-            name = f"neurodesktop-codex-{uuid.uuid4().hex}"
+            name = f"neurodesktop-agent-{uuid.uuid4().hex}"
             (output / "container-name").write_text(name)
-            args = docker_args(name, workspace, control, output, auth=auth) + execution_guard() + [
-                "sh", "-c", 'python /control/validate.py --prepare-workspace /workspace && exec "$@"', "sh",
-                "codex", "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral",
-                "--strict-config", "--model", model,
-                "-c", 'forced_login_method="api"',
-                "-c", 'cli_auth_credentials_store="file"',
-                "-c", 'model_reasoning_effort="high"',
-                "-c", 'web_search="live"' if task.get("kind") == "maintenance" else 'web_search="disabled"',
-                "--output-schema", "/control/result.schema.json",
-                "--output-last-message", "/output/result.json",
-            ] + permission_args() + ["-"]
-            try:
-                command(args, data=prompt, timeout=CODEX_TIMEOUT)
-            except CommandFailure as failure:
-                raise RuntimeError(
-                    f"Codex candidate run failed (model {model}): {codex_failure_reason(failure)}"
-                ) from failure
-            except subprocess.TimeoutExpired:
-                raise RuntimeError(
-                    f"Codex candidate run timed out after {CODEX_TIMEOUT}s (model {model})"
-                ) from None
-            finally:
-                subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
-            result = validate_result(json.loads((output / "result.json").read_text()))
+            args = docker_args(name, workspace, control, output, proxy_dir=proxy_dir) + execution_guard() + [
+                "python", "/control/llm_bridge.py",
+                "--socket", "/proxy/llm.sock",
+                "--provider", provider,
+                "--model", model,
+                "--workspace", "/workspace",
+                "--prepare-workspace",
+            ]
+            with llm_proxy.HostLLMProxy(proxy_dir / "llm.sock", provider, key):
+                try:
+                    raw_output = command(args, data=prompt, timeout=AGENT_TIMEOUT)
+                except CommandFailure as failure:
+                    raise RuntimeError(
+                        f"Agent candidate run failed (model {model_spec}): {codex_failure_reason(failure)}"
+                    ) from failure
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(
+                        f"Agent candidate run timed out after {AGENT_TIMEOUT}s (model {model_spec})"
+                    ) from None
+                finally:
+                    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
+            result = extract_opencode_result(raw_output)
             git("add", "--all", cwd=workspace)
             patch = check_patch(workspace)
-            if any(secret.encode() in patch or secret in json.dumps(result) for secret in secrets):
-                (output / "result.json").unlink()
+            if key.encode() in patch or key in json.dumps(result):
                 raise ValueError("Credential material detected; refusing artifacts")
+            write_json(output / "result.json", result)
             (output / "change.patch").write_bytes(patch)
         if result["outcome"] == "change":
             if not patch:
-                raise ValueError("Codex requested a PR without a patch")
+                raise ValueError("Agent requested a PR without a patch")
             # Validate only the submitted patch, without ignored files or other
             # untracked state left by the model's commands.
             git("reset", "--hard", "HEAD", cwd=workspace)
@@ -1120,7 +1122,7 @@ def cleanup(output):
     path = output / "container-name"
     if path.exists():
         name = path.read_text()
-        if not re.fullmatch(r"neurodesktop-(?:codex|check)-[a-f0-9]{32}", name):
+        if not re.fullmatch(r"neurodesktop-(?:agent|codex|check)-[a-f0-9]{32}", name):
             raise ValueError("Invalid cleanup container name")
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
 
@@ -1412,11 +1414,18 @@ def main():
         task = json.loads((output / "task.json").read_text())
         fetch_revision(args.workspace.resolve(), task["base_sha"])
         if args.phase == "run":
-            api_key = os.environ.pop("OPENAI_API_KEY", "")
+            model_spec = os.environ.get("AGENTIC_MODEL") or DEFAULT_MODEL
+            provider, _ = llm_proxy.parse_model_spec(model_spec)
+            env_var = llm_proxy.PROVIDERS[provider]["env_var"]
+            secrets = {
+                cfg["env_var"]: os.environ.pop(cfg["env_var"], "")
+                for cfg in llm_proxy.PROVIDERS.values()
+            }
+            api_key = secrets[env_var]
             fetch_revision(args.workspace.resolve(), task["validation_sha"])
             git("checkout", "--detach", "--force", task["base_sha"], cwd=args.workspace.resolve())
             run_candidate(task, args.workspace.resolve(), args.control.resolve(), output,
-                          api_key, os.environ["AGENTIC_CODEX_MODEL"])
+                          api_key, model_spec)
         else:
             publish(task, output, args.workspace.resolve())
 

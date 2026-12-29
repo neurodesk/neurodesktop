@@ -47,6 +47,8 @@ For a review task, verify all current actionable feedback against the supplied
 PR head, fix only valid findings within the original PR's scope, and explain
 rejected findings. Do not make a competing PR or request another review yourself.
 
-Return the required structured result. The body should explain the cause,
-resulting behavior, evidence and focused validation. The controller adds its
-independent validation result, issue link and pending image checks.
+Return ONLY a single raw JSON object as your final response (no markdown code
+fences or surrounding text) matching this exact schema:
+{"outcome": "change" | "no_change" | "blocked", "title": "<short summary>", "body": "<cause, behavior, evidence, and focused validation>", "pending_validation": ["<remaining check>", ...]}
+Do not include any extra keys. The controller adds its independent validation
+result, issue link and pending image checks.
