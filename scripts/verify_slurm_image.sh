@@ -7,7 +7,7 @@ if [ "$#" -ne 1 ] || [[ "$1" == -* ]] || [ -z "$1" ]; then
 fi
 
 image_ref=$1
-# Register only IDs returned by successful runs. A name may already be in use.
+# Register only IDs returned by docker create. A name may already be in use.
 containers=()
 cleanup() {
     local status=$? container
@@ -22,10 +22,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-slurm_container=$(docker run -d --init --user root --name "neurodesktop-slurm-test-$$" \
+slurm_container=$(docker create --init --user root --name "neurodesktop-slurm-test-$$" \
     -e NEURODESKTOP_SLURM_ENABLE=1 -e NEURODESKTOP_SLURM_MODE=local \
     --entrypoint /bin/bash "$image_ref" -c 'sleep infinity')
 containers+=("$slurm_container")
+docker start "$slurm_container"
 
 # Each container must create its own MUNGE key on first startup rather than
 # inheriting one from the image.
@@ -186,10 +187,11 @@ fi
 
 # Ask for a private writable tree with no manual preparation. A separate exec
 # after setup must reach the job and see the kernel's limit on its step.
-limits_container=$(docker run -d --init --user root --name "neurodesktop-slurm-limits-$$" --cgroupns=private \
+limits_container=$(docker create --init --user root --name "neurodesktop-slurm-limits-$$" --cgroupns=private \
     --security-opt writable-cgroups=true -e NEURODESKTOP_SLURM_USE_CGROUP=1 \
     --entrypoint sleep "$image_ref" infinity)
 containers+=("$limits_container")
+docker start "$limits_container"
 docker exec "$limits_container" /opt/neurodesktop/setup_and_start_slurm.sh
 docker exec --user jovyan "$limits_container" timeout 120 srun -n1 --mem=100 bash -ec '
     group=$(cut -d: -f3 /proc/self/cgroup)
