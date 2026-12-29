@@ -342,6 +342,20 @@ def test_host_llm_proxy_injects_key_and_rejects_disallowed_requests(
     assert other not in req_headers
 
 
+@pytest.mark.parametrize("bad_value", [
+    "",
+    "   ",
+    "application/json\r\nX-Injected: yes",
+    "application/json\nX-Injected: yes",
+    "value\x00with-nul",
+    "value\x7fdel",
+    None,
+])
+def test_host_llm_proxy_rejects_crlf_and_control_chars_in_headers(worker, bad_value):
+    assert worker.llm_proxy._sanitize_header_value(bad_value) is None
+    assert worker.llm_proxy._sanitize_header_value(" application/json ") == "application/json"
+
+
 def valid_result(**changes):
     result = {"outcome": "change", "title": "Repair behavior", "body": "A tested fix.", "pending_validation": []}
     result.update(changes)

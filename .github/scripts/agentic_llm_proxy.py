@@ -23,13 +23,20 @@ PROVIDERS = {
         "allowed_paths": frozenset({"/v1/responses", "/v1/chat/completions"}),
         "auth_header": "Authorization",
         "auth_prefix": "Bearer ",
-        "forward_request_headers": frozenset({
-            "content-type", "accept", "user-agent", "openai-beta",
-        }),
-        "forward_response_headers": frozenset({
-            "content-type", "cache-control", "openai-version", "openai-processing-ms",
-            "x-request-id", "retry-after",
-        }),
+        "forward_request_headers": {
+            "content-type": "Content-Type",
+            "accept": "Accept",
+            "user-agent": "User-Agent",
+            "openai-beta": "OpenAI-Beta",
+        },
+        "forward_response_headers": {
+            "content-type": "Content-Type",
+            "cache-control": "Cache-Control",
+            "openai-version": "OpenAI-Version",
+            "openai-processing-ms": "OpenAI-Processing-Ms",
+            "x-request-id": "X-Request-Id",
+            "retry-after": "Retry-After",
+        },
     },
     "anthropic": {
         "env_var": "ANTHROPIC_API_KEY",
@@ -39,14 +46,21 @@ PROVIDERS = {
         "allowed_paths": frozenset({"/v1/messages", "/v1/messages/count_tokens"}),
         "auth_header": "x-api-key",
         "auth_prefix": "",
-        "forward_request_headers": frozenset({
-            "content-type", "accept", "user-agent", "anthropic-version", "anthropic-beta",
-        }),
-        "forward_response_headers": frozenset({
-            "content-type", "cache-control", "request-id", "retry-after",
-            "anthropic-ratelimit-requests-remaining",
-            "anthropic-ratelimit-tokens-remaining",
-        }),
+        "forward_request_headers": {
+            "content-type": "Content-Type",
+            "accept": "Accept",
+            "user-agent": "User-Agent",
+            "anthropic-version": "Anthropic-Version",
+            "anthropic-beta": "Anthropic-Beta",
+        },
+        "forward_response_headers": {
+            "content-type": "Content-Type",
+            "cache-control": "Cache-Control",
+            "request-id": "Request-Id",
+            "retry-after": "Retry-After",
+            "anthropic-ratelimit-requests-remaining": "Anthropic-Ratelimit-Requests-Remaining",
+            "anthropic-ratelimit-tokens-remaining": "Anthropic-Ratelimit-Tokens-Remaining",
+        },
     },
 }
 
@@ -77,6 +91,17 @@ def validate_api_key(provider, api_key):
     ):
         raise ValueError(f"Worker needs a usable {provider} API key in {env_var}")
     return api_key
+
+
+def _sanitize_header_value(value):
+    if not isinstance(value, str):
+        return None
+    if "\r" in value or "\n" in value:
+        return None
+    cleaned = value.replace("\r", "").replace("\n", "").strip()
+    if not cleaned or any((ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    return cleaned
 
 
 def _is_allowed_target(path_and_query, allowed_paths):
@@ -193,9 +218,11 @@ class HostLLMProxy:
                     "Connection": "close",
                 }
                 for key, value in self.headers.items():
-                    lower = key.lower()
-                    if lower in proxy.forward_request_headers:
-                        headers[key] = value
+                    canonical = proxy.forward_request_headers.get(key.lower())
+                    if canonical is not None:
+                        safe_value = _sanitize_header_value(value)
+                        if safe_value is not None:
+                            headers[canonical] = safe_value
                 headers.setdefault("Content-Type", "application/json")
 
                 conn = None
@@ -217,17 +244,25 @@ class HostLLMProxy:
                     resp = conn.getresponse()
 
                     is_chunked = "chunked" in resp.getheader("Transfer-Encoding", "").lower()
-                    content_length = resp.getheader("Content-Length")
-                    stream_chunked = is_chunked or content_length is None
+                    raw_content_length = resp.getheader("Content-Length")
+                    parsed_length = None
+                    if raw_content_length is not None:
+                        stripped_length = raw_content_length.strip()
+                        if stripped_length.isdigit():
+                            parsed_length = int(stripped_length)
+                    stream_chunked = is_chunked or parsed_length is None
 
                     self.send_response(resp.status)
                     for key, value in resp.getheaders():
-                        if key.lower() in proxy.forward_response_headers:
-                            self.send_header(key, value)
+                        canonical = proxy.forward_response_headers.get(key.lower())
+                        if canonical is not None:
+                            safe_value = _sanitize_header_value(value)
+                            if safe_value is not None:
+                                self.send_header(canonical, safe_value)
                     if stream_chunked:
                         self.send_header("Transfer-Encoding", "chunked")
                     else:
-                        self.send_header("Content-Length", content_length)
+                        self.send_header("Content-Length", str(parsed_length))
                     self.send_header("Connection", "close")
                     self.end_headers()
 
