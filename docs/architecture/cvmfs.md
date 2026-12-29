@@ -4,7 +4,7 @@ description: CVMFS server selection and mount configuration, and the
   neurocommand CLI/module system for neuroimaging tools
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-27"
+last-reviewed: "2026-12-30"
 ---
 
 # CVMFS and Neurocommand
@@ -200,9 +200,12 @@ the versioned upstream pool path and verifies it by SHA-256, so a moving
 The scheduled [CVMFS health workflow](../../.github/workflows/test-cvmfs.yml)
 first mounts the authoritative Stratum 0 repository and compares it with
 neurocommand's desired container inventory. Only after that source is complete
-does it fan out across the advertised replicas and the fallback-list job. This
-turns a publication omission into one source failure instead of an identical
-failure from every downstream replica.
+does it upload that validated inventory snapshot as a workflow artifact and fan
+out across the advertised replicas and the fallback-list job, which download
+the snapshot and pass it via `CVMFS_INVENTORY_FILE`. This turns a publication
+omission into one source failure, keeps every replica comparing against the
+exact snapshot verified on Stratum 0, and avoids dozens of concurrent downloads
+from `raw.githubusercontent.com`.
 The replica matrix is exactly the selector's candidate pool, including direct
 Stratum 1 servers, geo-DNS names, and Cloudflare aliases. A unit test keeps
 the two lists identical, so every mirror that users can select is checked for
@@ -237,7 +240,10 @@ The seven diagnostics can take a further 105 seconds including kill grace.
 The verification budget does not include that diagnostic allowance.
 Once the mount passes, both jobs use
 [`check_cvmfs_inventory.sh`](../../.github/workflows/check_cvmfs_inventory.sh),
-which fails unavailable or empty inventory downloads and reports every missing
+which either reads a pre-fetched snapshot from `CVMFS_INVENTORY_FILE` or
+downloads the desired inventory with bounded retries and logged `wget` error
+diagnostics, fails unavailable or empty inventory inputs, saves the validated
+snapshot when `CVMFS_INVENTORY_SAVE_PATH` is set, and reports every missing
 container in the snapshot before failing. When the first comparison finds a
 mismatch, the checker synchronously asks the mounted client to remount the
 latest catalog and repeats the complete comparison against the same downloaded

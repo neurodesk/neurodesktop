@@ -20,14 +20,23 @@ def _write_fake_wget(bin_dir):
     wget.write_text(
         """#!/usr/bin/env bash
 set -eu
+printf '%s\\n' "$*" >> "$FAKE_WGET_LOG"
+attempt=$(wc -l < "$FAKE_WGET_LOG")
 output=""
 for argument in "$@"; do
     case "$argument" in
         --output-document=*) output="${argument#*=}" ;;
     esac
 done
-if [[ "${FAKE_WGET_FAIL:-false}" == "true" ]]; then
+if [[ "${FAKE_WGET_FAIL:-false}" == "true" || "$attempt" -le "${FAKE_WGET_FAIL_ATTEMPTS:-0}" ]]; then
+    if [[ -n "${FAKE_WGET_ERROR:-}" ]]; then
+        printf '%s\\n' "$FAKE_WGET_ERROR" >&2
+    fi
     exit 8
+fi
+if [[ "$attempt" -le "${FAKE_WGET_EMPTY_ATTEMPTS:-0}" ]]; then
+    : > "$output"
+    exit 0
 fi
 cp "$FAKE_INVENTORY" "$output"
 """
@@ -67,6 +76,14 @@ def _run_checker(
     disappears_after_refresh="",
     replica_retry=False,
     appears_on_refresh=1,
+    inventory_file_path=None,
+    save_path=None,
+    download_attempts=None,
+    download_retry_delay=None,
+    download_timeout=None,
+    wget_fail_attempts=0,
+    wget_empty_attempts=0,
+    wget_error="",
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     repository = tmp_path / "repository"
@@ -106,10 +123,22 @@ exec "$@"
         _add_container(repository, name)
 
     env = os.environ.copy()
+    for var in (
+        "CVMFS_INVENTORY_FILE",
+        "CVMFS_INVENTORY_SAVE_PATH",
+        "CVMFS_INVENTORY_DOWNLOAD_ATTEMPTS",
+        "CVMFS_INVENTORY_DOWNLOAD_RETRY_DELAY",
+        "CVMFS_INVENTORY_DOWNLOAD_TIMEOUT",
+    ):
+        env.pop(var, None)
     env.update(
         {
             "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
             "FAKE_INVENTORY": str(inventory_file),
+            "FAKE_WGET_LOG": str(tmp_path / "wget.log"),
+            "FAKE_WGET_FAIL_ATTEMPTS": str(wget_fail_attempts),
+            "FAKE_WGET_EMPTY_ATTEMPTS": str(wget_empty_attempts),
+            "FAKE_WGET_ERROR": wget_error,
             "CVMFS_REPOSITORY_ROOT": str(repository),
             "CVMFS_INVENTORY_URL": "https://example.invalid/cvmfs/log.txt",
             "FAKE_WGET_FAIL": "true" if download_fails else "false",
@@ -123,6 +152,16 @@ exec "$@"
             "CVMFS_INVENTORY_REPLICA_RETRY": str(replica_retry).lower(),
         }
     )
+    if inventory_file_path is not None:
+        env["CVMFS_INVENTORY_FILE"] = str(inventory_file_path)
+    if save_path is not None:
+        env["CVMFS_INVENTORY_SAVE_PATH"] = str(save_path)
+    if download_attempts is not None:
+        env["CVMFS_INVENTORY_DOWNLOAD_ATTEMPTS"] = str(download_attempts)
+    if download_retry_delay is not None:
+        env["CVMFS_INVENTORY_DOWNLOAD_RETRY_DELAY"] = str(download_retry_delay)
+    if download_timeout is not None:
+        env["CVMFS_INVENTORY_DOWNLOAD_TIMEOUT"] = str(download_timeout)
     result = subprocess.run(
         ["bash", str(CHECKER)],
         capture_output=True,
@@ -336,3 +375,157 @@ def test_replica_retry_rejects_invalid_setting(tmp_path, replica_retry):
     assert "CVMFS_INVENTORY_REPLICA_RETRY must be true or false" in result.stdout
     assert not marker.exists()
     assert not (tmp_path / "sleep.log").exists()
+
+
+def test_inventory_download_retries_transient_wget_failure_with_diagnostics(tmp_path):
+    result, _, _ = _run_checker(
+        tmp_path,
+        "present_1.0_20260101 categories:testing,\n",
+        present=("present_1.0_20260101",),
+        wget_fail_attempts=2,
+        wget_error="2026-12-28 17:13:50 ERROR 429: Too Many Requests.",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Validated 1 CVMFS inventory entries." in result.stdout
+    assert "attempt 1/3, wget exit status 8" in result.stdout
+    assert "attempt 2/3, wget exit status 8" in result.stdout
+    assert "ERROR 429: Too Many Requests." in result.stdout
+    wget_calls = (tmp_path / "wget.log").read_text().splitlines()
+    assert len(wget_calls) == 3
+    assert all("--no-verbose" in call and "--timeout=30" in call and "--tries=1" in call for call in wget_calls)
+    assert (tmp_path / "sleep.log").read_text().splitlines() == ["5", "5"]
+
+
+def test_inventory_download_retries_transient_empty_response(tmp_path):
+    result, _, _ = _run_checker(
+        tmp_path,
+        "present_1.0_20260101 categories:testing,\n",
+        present=("present_1.0_20260101",),
+        wget_empty_attempts=1,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Validated 1 CVMFS inventory entries." in result.stdout
+    assert "download was empty" in result.stdout
+    assert len((tmp_path / "wget.log").read_text().splitlines()) == 2
+    assert (tmp_path / "sleep.log").read_text().splitlines() == ["5"]
+
+
+def test_inventory_download_exhausts_retries_and_reports_wget_diagnostics(tmp_path):
+    result, _, _ = _run_checker(
+        tmp_path,
+        "present_1.0_20260101\n",
+        present=("present_1.0_20260101",),
+        download_fails=True,
+        wget_error="2026-12-28 17:13:50 ERROR 503: Service Unavailable.",
+    )
+
+    assert result.returncode == 1
+    assert "ERROR 503: Service Unavailable." in result.stdout
+    assert "could not download CVMFS inventory from https://example.invalid/cvmfs/log.txt (wget exit status 8)." in result.stdout
+    assert len((tmp_path / "wget.log").read_text().splitlines()) == 3
+    assert (tmp_path / "sleep.log").read_text().splitlines() == ["5", "5"]
+
+
+def test_local_inventory_file_skips_download_and_supports_catalog_refresh(tmp_path):
+    snapshot = tmp_path / "shared-inventory.txt"
+    snapshot.write_text(
+        "present_1.0_20260101 categories:testing,\n"
+        "late_2.0_20260202 categories:testing,\n"
+    )
+    result, _, refresh_marker = _run_checker(
+        tmp_path,
+        "unused-remote\n",
+        present=("present_1.0_20260101",),
+        download_fails=True,
+        refresh_catalog=True,
+        appears_after_refresh=("late_2.0_20260202",),
+        inventory_file_path=snapshot,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Validated 2 CVMFS inventory entries." in result.stdout
+    assert not (tmp_path / "wget.log").exists()
+    assert refresh_marker.read_text().splitlines() == ["-i repository remount sync"]
+
+
+def test_local_inventory_file_rejects_missing_directory_and_empty_inputs(tmp_path):
+    missing = tmp_path / "does-not-exist.txt"
+    result, _, _ = _run_checker(
+        tmp_path / "missing", "ignored\n", inventory_file_path=missing
+    )
+    assert result.returncode == 1
+    assert "could not read CVMFS inventory file" in result.stdout
+    assert not (tmp_path / "missing" / "wget.log").exists()
+
+    directory = tmp_path / "a-dir"
+    directory.mkdir()
+    result, _, _ = _run_checker(
+        tmp_path / "dir", "ignored\n", inventory_file_path=directory
+    )
+    assert result.returncode == 1
+    assert "could not read CVMFS inventory file" in result.stdout
+
+    empty = tmp_path / "empty.txt"
+    empty.write_text("")
+    result, _, _ = _run_checker(
+        tmp_path / "empty", "ignored\n", inventory_file_path=empty
+    )
+    assert result.returncode == 1
+    assert "CVMFS inventory file was empty" in result.stdout
+
+
+def test_inventory_save_path_writes_only_after_validation_succeeds(tmp_path):
+    inventory = (
+        "present-one_1.0_20260101 categories:testing,\n"
+        "present-two_2.0_20260202 categories:testing,\n"
+    )
+    saved = tmp_path / "nested" / "cvmfs-inventory.txt"
+    result, _, _ = _run_checker(
+        tmp_path / "pass",
+        inventory,
+        present=("present-one_1.0_20260101", "present-two_2.0_20260202"),
+        save_path=saved,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert saved.read_text() == inventory
+
+    unsaved = tmp_path / "failed-save.txt"
+    result, _, _ = _run_checker(
+        tmp_path / "fail",
+        inventory,
+        present=("present-one_1.0_20260101",),
+        save_path=unsaved,
+    )
+    assert result.returncode == 2
+    assert not unsaved.exists()
+
+    save_dir = tmp_path / "existing-dir"
+    save_dir.mkdir()
+    result, _, _ = _run_checker(
+        tmp_path / "dir-save",
+        inventory,
+        present=("present-one_1.0_20260101", "present-two_2.0_20260202"),
+        save_path=save_dir,
+    )
+    assert result.returncode == 1
+    assert "CVMFS_INVENTORY_SAVE_PATH must be a file path, not a directory" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    [
+        ({"download_attempts": "0"}, "CVMFS_INVENTORY_DOWNLOAD_ATTEMPTS must be a positive integer"),
+        ({"download_attempts": "08"}, "CVMFS_INVENTORY_DOWNLOAD_ATTEMPTS must be a positive integer"),
+        ({"download_retry_delay": "-1"}, "CVMFS_INVENTORY_DOWNLOAD_RETRY_DELAY must be a non-negative integer"),
+        ({"download_retry_delay": "08"}, "CVMFS_INVENTORY_DOWNLOAD_RETRY_DELAY must be a non-negative integer"),
+        ({"download_timeout": "0"}, "CVMFS_INVENTORY_DOWNLOAD_TIMEOUT must be a positive integer"),
+        ({"download_timeout": "abc"}, "CVMFS_INVENTORY_DOWNLOAD_TIMEOUT must be a positive integer"),
+    ],
+)
+def test_inventory_download_tuning_rejects_invalid_values(tmp_path, kwargs, expected):
+    result, _, _ = _run_checker(tmp_path, "present\n", present=("present",), **kwargs)
+    assert result.returncode == 1
+    assert expected in result.stdout
+    assert not (tmp_path / "wget.log").exists()
