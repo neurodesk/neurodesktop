@@ -289,9 +289,18 @@ compiled locks, or custom gh-aw timeout detector to regenerate.
 
 ## Recover a stopped run
 
-For authentication or quota failures, check the `OPENAI_API_KEY` repository
-secret and its project permissions, rate limits, and spend cap in the OpenAI
-dashboard, then run **Agentic runner readiness** before retrying work.
+For authentication, model-access, or quota failures, check the candidate step
+log for `Codex candidate run failed (model MODEL): REASON`. Codex's raw
+subprocess output is withheld so credentials and prompt text cannot reach the
+public log, and the controller maps the failure to a fixed allowlisted reason
+(such as HTTP 401/403, missing API scopes, quota exceeded, model access, HTTP
+400/429/5xx, startup/config failure, or container timeout/signal). Check the
+`OPENAI_API_KEY` repository secret, `AGENTIC_CODEX_MODEL`, and the key's
+project permissions, model access, rate limits, and spend cap in the OpenAI
+dashboard, then run **Agentic runner readiness** before retrying work. Note
+that **Agentic runner readiness** validates ephemeral auth setup offline
+without calling a model, so a passing readiness check does not verify live API
+quota or model entitlement.
 
 For a queued job, check the job currently holding the
 `neurodesktop-agentic-worker` concurrency slot.
