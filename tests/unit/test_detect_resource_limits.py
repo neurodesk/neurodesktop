@@ -13,13 +13,12 @@ import subprocess
 
 import pytest
 
-from testlib import repo_path
+from testlib import CGROUP_V2_CASES, GIB, repo_path, write_cgroup_v2_tree
 
 HELPER = repo_path("config/jupyter/detect_resource_limits.sh")
 BEFORE_NOTEBOOK = repo_path("config/jupyter/before_notebook.sh")
 INSTALLED_HELPER = "/opt/neurodesktop/detect_resource_limits.sh"
 
-GIB = 1024**3
 MIB = 1024**2
 
 
@@ -41,11 +40,12 @@ def clean_env(**overrides):
     return env
 
 
-def detect(cgroup_root, **env):
+def detect(cgroup_root, group="/", **env):
     """Source the helper, run detection, and report what a child inherits."""
     script = (
         f"source {shlex.quote(str(HELPER))}\n"
-        f"detect_resource_limits {shlex.quote(str(cgroup_root))}\n"
+        f"detect_resource_limits {shlex.quote(str(cgroup_root))} "
+        f"<(echo {shlex.quote('0::' + group)})\n"
         'echo "STATUS=$?"\n'
         "env | grep -E '^(MEM|CPU)_LIMIT=' | sed 's/^/CHILD_/'\n"
     )
@@ -153,6 +153,33 @@ def test_cgroup_v2_takes_precedence_over_v1_files(tmp_path):
     )
     inherited, _ = detect(root)
     assert inherited == {"MEM_LIMIT": str(GIB), "CPU_LIMIT": "1.00"}
+
+
+@pytest.mark.parametrize("case", CGROUP_V2_CASES)
+def test_cgroup_v2_limits_of_the_own_group_and_its_parents(tmp_path, case):
+    group, limits, (memory, cpus) = CGROUP_V2_CASES[case]
+    write_cgroup_v2_tree(tmp_path / "cgroup", limits)
+    inherited, output = detect(tmp_path / "cgroup", group)
+    if memory is None:
+        assert inherited == {}
+        assert output.count("limit: unlimited") == 2
+    else:
+        assert inherited == {"MEM_LIMIT": str(memory), "CPU_LIMIT": f"{cpus:.2f}"}
+
+
+def test_cgroup_v1_limits_are_exported_on_a_hybrid_host(tmp_path):
+    root = write_tree(
+        tmp_path,
+        {
+            "memory/memory.limit_in_bytes": str(2 * GIB),
+            "cpu/cpu.cfs_quota_us": "150000",
+            "cpu/cpu.cfs_period_us": "100000",
+            "system.slice/docker-abc.scope/cgroup.procs": "",
+        },
+    )
+    inherited, output = detect(root, "/system.slice/docker-abc.scope")
+    assert inherited == {"MEM_LIMIT": str(2 * GIB), "CPU_LIMIT": "1.50"}
+    assert output.count("(cgroup v1)") == 2
 
 
 # ---------------------------------------------------------------------------

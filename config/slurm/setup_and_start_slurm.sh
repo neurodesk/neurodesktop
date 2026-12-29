@@ -214,6 +214,22 @@ detect_slurm_memory_limit_mb() {
     return 1
 }
 
+# Print the cgroup v2 directories that limit this process, from its own group up
+# to the root. With a host cgroup namespace the root has no limits of its own.
+cgroup_v2_dirs() {
+    local root="$1" group
+    group="$(sed -n 's/^0:://p' "$2" 2>/dev/null || true)"
+    group="${group%/}"
+    # A path with ".." lies outside this cgroup namespace.
+    if [[ "$group" == /* && "$group/" != */../* && -d "$root$group" ]]; then
+        while [ -n "$group" ]; do
+            echo "$root$group"
+            group="${group%/*}"
+        done
+    fi
+    echo "$root"
+}
+
 detect_cpu_limit() {
     local cpu_limit
     cpu_limit="$(nproc 2>/dev/null || echo 1)"
@@ -224,18 +240,19 @@ detect_cpu_limit() {
         cpu_limit="${slurm_cpu_limit}"
     fi
 
-    if [ -f /sys/fs/cgroup/cpu.max ]; then
-        local quota period quota_limit
-        read -r quota period < /sys/fs/cgroup/cpu.max || true
+    local dir quota period quota_limit
+    while IFS= read -r dir; do
+        [ -f "${dir}/cpu.max" ] || continue
+        read -r quota period < "${dir}/cpu.max" || true
         if [ -n "${quota:-}" ] && [ "${quota}" != "max" ] && [ -n "${period:-}" ] && [ "${period}" -gt 0 ]; then
             quota_limit="$(awk -v q="$quota" -v p="$period" 'BEGIN { v=int(q/p); if (v < 1) v = 1; print v }')"
             if [ "${quota_limit}" -lt "${cpu_limit}" ]; then
                 cpu_limit="${quota_limit}"
             fi
         fi
-    fi
+    done <<< "$(cgroup_v2_dirs "/sys/fs/cgroup" "/proc/self/cgroup")"
 
-    local quota_file period_file quota period quota_limit
+    local quota_file period_file
     for quota_file in /sys/fs/cgroup/cpu/cpu.cfs_quota_us /sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us /sys/fs/cgroup/cpu.cfs_quota_us; do
         if [ ! -f "${quota_file}" ]; then
             continue
@@ -293,7 +310,7 @@ detect_cpu_limit() {
 }
 
 detect_memory_limit_mb() {
-    local mem_kb mem_mb cgroup_bytes cgroup_mb reserve_mb slurm_mem_mb cgroup_bytes_file
+    local mem_kb mem_mb cgroup_bytes cgroup_mb reserve_mb slurm_mem_mb cgroup_bytes_file dir
     mem_kb="$(awk '/MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 1048576)"
     mem_mb=$((mem_kb / 1024))
 
@@ -302,15 +319,16 @@ detect_memory_limit_mb() {
         mem_mb="${slurm_mem_mb}"
     fi
 
-    if [ -f /sys/fs/cgroup/memory.max ]; then
-        cgroup_bytes="$(cat /sys/fs/cgroup/memory.max)"
-        if [ "${cgroup_bytes}" != "max" ]; then
+    while IFS= read -r dir; do
+        [ -f "${dir}/memory.max" ] || continue
+        read -r cgroup_bytes < "${dir}/memory.max" || true
+        if [ -n "${cgroup_bytes:-}" ] && [ "${cgroup_bytes}" != "max" ]; then
             cgroup_mb=$((cgroup_bytes / 1024 / 1024))
             if [ "${cgroup_mb}" -gt 0 ] && [ "${cgroup_mb}" -lt "${mem_mb}" ]; then
                 mem_mb="${cgroup_mb}"
             fi
         fi
-    fi
+    done <<< "$(cgroup_v2_dirs "/sys/fs/cgroup" "/proc/self/cgroup")"
 
     for cgroup_bytes_file in /sys/fs/cgroup/memory/memory.limit_in_bytes /sys/fs/cgroup/memory.limit_in_bytes; do
         if [ ! -f "${cgroup_bytes_file}" ]; then
