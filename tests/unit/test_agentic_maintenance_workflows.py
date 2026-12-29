@@ -204,6 +204,39 @@ def test_readiness_and_unit_ci_exercise_the_offline_validator():
     assert 'OPENAI_API_KEY' not in str(unit_job)
 
 
+@pytest.mark.parametrize(('filename', 'job_name', 'guarded_marker'), [
+    ('agentic-worker.yml', 'candidate', 'agentic_worker.py" run'),
+    ('agentic-readiness.yml', 'readiness', 'check_agentic_sandbox.py'),
+    ('unit-tests.yml', 'worker-validation', 'check_agentic_sandbox.py'),
+])
+def test_hosted_codex_jobs_toggle_and_restore_apparmor_userns_policy(
+    filename, job_name, guarded_marker
+):
+    import yaml
+
+    steps = yaml.safe_load(source(filename))['jobs'][job_name]['steps']
+    permit_index, permit = next(
+        (index, step) for index, step in enumerate(steps)
+        if 'kernel.apparmor_restrict_unprivileged_userns=0' in step.get('run', '')
+    )
+    restore_index, restore = next(
+        (index, step) for index, step in enumerate(steps)
+        if 'kernel.apparmor_restrict_unprivileged_userns=$userns_policy' in step.get('run', '')
+    )
+    sandbox_index = next(
+        index for index, step in enumerate(steps)
+        if 'check_agentic_sandbox.py' in step.get('run', '')
+    )
+    guarded_index = next(
+        index for index, step in enumerate(steps)
+        if guarded_marker in step.get('run', '')
+    )
+    assert permit['if'] == "runner.environment == 'github-hosted'"
+    assert 'sysctl -n kernel.apparmor_restrict_unprivileged_userns' in permit['run']
+    assert restore['if'] == "always() && runner.environment == 'github-hosted'"
+    assert permit_index < sandbox_index <= guarded_index < restore_index
+
+
 def test_nested_validation_deadlines_leave_time_to_report():
     import yaml
 

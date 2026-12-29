@@ -382,8 +382,12 @@ Docker separates agent execution from unrelated host resources and the GitHub
 publisher. The Codex permissions profile supplies credential read denial for
 model tools. The outer auth container uses unconfined seccomp and AppArmor
 profiles to permit the inner Bubblewrap sandbox, while retaining capability
-dropping and `no-new-privileges`. The automatic probe verifies the inner
-boundary rather than assuming that an auth mount is inherently private.
+dropping and `no-new-privileges`. On disposable GitHub-hosted Ubuntu 24.04
+runners, jobs that run Codex's Bubblewrap sandbox capture and temporarily set
+`kernel.apparmor_restrict_unprivileged_userns=0` so Bubblewrap can configure
+its isolated loopback interface, and restore the captured value in an
+`always()` step. The automatic probe verifies the inner boundary rather than
+assuming that an auth mount is inherently private.
 
 The controller scans the patch and result for the exact API key value before
 artifact publication and removes the ephemeral auth directory before offline
