@@ -26,8 +26,27 @@ for argument in "$@"; do
         --output-document=*) output="${argument#*=}" ;;
     esac
 done
+if [[ -n "${FAKE_WGET_CALLS:-}" ]]; then
+    printf '%s\\n' "$*" >> "$FAKE_WGET_CALLS"
+    attempt=$(wc -l < "$FAKE_WGET_CALLS")
+else
+    attempt=1
+fi
 if [[ "${FAKE_WGET_FAIL:-false}" == "true" ]]; then
+    if [[ -n "${FAKE_WGET_STDERR:-}" ]]; then
+        printf '%s\\n' "$FAKE_WGET_STDERR" >&2
+    fi
     exit 8
+fi
+if [[ -n "${FAKE_WGET_FAIL_UNTIL:-}" && "$attempt" -lt "$FAKE_WGET_FAIL_UNTIL" ]]; then
+    if [[ -n "${FAKE_WGET_STDERR:-}" ]]; then
+        printf '%s\\n' "$FAKE_WGET_STDERR" >&2
+    fi
+    exit 8
+fi
+if [[ -n "${FAKE_WGET_EMPTY_UNTIL:-}" && "$attempt" -lt "$FAKE_WGET_EMPTY_UNTIL" ]]; then
+    : > "$output"
+    exit 0
 fi
 cp "$FAKE_INVENTORY" "$output"
 """
@@ -67,6 +86,7 @@ def _run_checker(
     disappears_after_refresh="",
     replica_retry=False,
     appears_on_refresh=1,
+    extra_env=None,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     repository = tmp_path / "repository"
@@ -110,6 +130,7 @@ exec "$@"
         {
             "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}",
             "FAKE_INVENTORY": str(inventory_file),
+            "FAKE_WGET_CALLS": str(tmp_path / "wget.log"),
             "CVMFS_REPOSITORY_ROOT": str(repository),
             "CVMFS_INVENTORY_URL": "https://example.invalid/cvmfs/log.txt",
             "FAKE_WGET_FAIL": "true" if download_fails else "false",
@@ -123,6 +144,8 @@ exec "$@"
             "CVMFS_INVENTORY_REPLICA_RETRY": str(replica_retry).lower(),
         }
     )
+    if extra_env:
+        env.update(extra_env)
     result = subprocess.run(
         ["bash", str(CHECKER)],
         capture_output=True,
@@ -336,3 +359,182 @@ def test_replica_retry_rejects_invalid_setting(tmp_path, replica_retry):
     assert "CVMFS_INVENTORY_REPLICA_RETRY must be true or false" in result.stdout
     assert not marker.exists()
     assert not (tmp_path / "sleep.log").exists()
+
+
+def test_inventory_download_retries_transient_http_errors_and_surfaces_stderr(tmp_path):
+    result, _, _ = _run_checker(
+        tmp_path,
+        "present_1.0_20260101 categories:testing,\n",
+        present=("present_1.0_20260101",),
+        extra_env={
+            "FAKE_WGET_FAIL_UNTIL": "3",
+            "FAKE_WGET_STDERR": "2026-12-28 17:13:50 ERROR 429: Too Many Requests.",
+        },
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ERROR 429: Too Many Requests." in result.stdout
+    assert "download attempt 1/3 failed (wget exit 8); retrying in 5s." in result.stdout
+    assert "download attempt 2/3 failed (wget exit 8); retrying in 10s." in result.stdout
+    assert "Validated 1 CVMFS inventory entries" in result.stdout
+    assert (tmp_path / "sleep.log").read_text().splitlines() == ["5", "10"]
+    assert len((tmp_path / "wget.log").read_text().splitlines()) == 3
+
+
+def test_inventory_download_retries_transient_empty_response(tmp_path):
+    result, _, _ = _run_checker(
+        tmp_path,
+        "present_1.0_20260101 categories:testing,\n",
+        present=("present_1.0_20260101",),
+        extra_env={"FAKE_WGET_EMPTY_UNTIL": "2"},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "download attempt 1/3 was empty; retrying in 5s." in result.stdout
+    assert "Validated 1 CVMFS inventory entries" in result.stdout
+    assert (tmp_path / "sleep.log").read_text().splitlines() == ["5"]
+    assert len((tmp_path / "wget.log").read_text().splitlines()) == 2
+
+
+def test_inventory_download_reports_wget_error_after_exhausting_retries(tmp_path):
+    result, _, _ = _run_checker(
+        tmp_path,
+        "ignored\n",
+        download_fails=True,
+        extra_env={
+            "FAKE_WGET_STDERR": "2026-12-28 17:13:50 ERROR 503: Service Unavailable.",
+        },
+    )
+
+    assert result.returncode == 1
+    assert "ERROR 503: Service Unavailable." in result.stdout
+    assert "could not download CVMFS inventory" in result.stdout
+    assert "(wget exit 8)" in result.stdout
+    assert (tmp_path / "sleep.log").read_text().splitlines() == ["5", "10"]
+    assert len((tmp_path / "wget.log").read_text().splitlines()) == 3
+
+
+def test_inventory_output_saves_snapshot_only_after_validation_passes(tmp_path):
+    inventory_text = "present_1.0_20260101 categories:testing,\n"
+    saved_ok = tmp_path / "ok" / "nested" / "log.txt"
+    result, _, _ = _run_checker(
+        tmp_path / "ok-run",
+        inventory_text,
+        present=("present_1.0_20260101",),
+        extra_env={"CVMFS_INVENTORY_OUTPUT": str(saved_ok)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert saved_ok.read_text() == inventory_text
+
+    saved_fail = tmp_path / "fail" / "log.txt"
+    result, _, _ = _run_checker(
+        tmp_path / "fail-run",
+        "missing_1.0_20260101 categories:testing,\n",
+        extra_env={"CVMFS_INVENTORY_OUTPUT": str(saved_fail)},
+    )
+    assert result.returncode == 2
+    assert not saved_fail.exists()
+
+
+def test_inventory_file_reuses_snapshot_without_downloading(tmp_path):
+    snapshot = tmp_path / "snapshot.txt"
+    snapshot_text = "present_1.0_20260101 categories:testing,\n"
+    snapshot.write_text(snapshot_text)
+
+    result, _, _ = _run_checker(
+        tmp_path / "run",
+        "unused\n",
+        present=("present_1.0_20260101",),
+        download_fails=True,
+        extra_env={"CVMFS_INVENTORY_FILE": str(snapshot)},
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Validated 1 CVMFS inventory entries" in result.stdout
+    assert not (tmp_path / "run" / "wget.log").exists()
+    assert snapshot.read_text() == snapshot_text
+
+
+def test_inventory_file_allows_same_path_as_output(tmp_path):
+    snapshot = tmp_path / "snapshot.txt"
+    snapshot_text = "present_1.0_20260101 categories:testing,\n"
+    snapshot.write_text(snapshot_text)
+
+    result, _, _ = _run_checker(
+        tmp_path / "run",
+        "unused\n",
+        present=("present_1.0_20260101",),
+        download_fails=True,
+        extra_env={
+            "CVMFS_INVENTORY_FILE": str(snapshot),
+            "CVMFS_INVENTORY_OUTPUT": str(snapshot),
+        },
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert snapshot.read_text() == snapshot_text
+
+
+def test_inventory_file_rejects_missing_or_empty_snapshot(tmp_path):
+    missing = tmp_path / "does-not-exist.txt"
+    result, _, _ = _run_checker(
+        tmp_path / "missing-run",
+        "present\n",
+        present=("present",),
+        extra_env={"CVMFS_INVENTORY_FILE": str(missing)},
+    )
+    assert result.returncode == 1
+    assert "could not read CVMFS inventory file" in result.stdout
+    assert not (tmp_path / "missing-run" / "wget.log").exists()
+
+    empty = tmp_path / "empty.txt"
+    empty.write_text("")
+    result, _, _ = _run_checker(
+        tmp_path / "empty-run",
+        "present\n",
+        present=("present",),
+        extra_env={"CVMFS_INVENTORY_FILE": str(empty)},
+    )
+    assert result.returncode == 1
+    assert "CVMFS inventory file was empty" in result.stdout
+    assert not (tmp_path / "empty-run" / "wget.log").exists()
+
+
+@pytest.mark.parametrize(
+    "var_name,value,expected",
+    [
+        ("CVMFS_INVENTORY_DOWNLOAD_ATTEMPTS", "0", "must be a positive integer"),
+        ("CVMFS_INVENTORY_DOWNLOAD_ATTEMPTS", "00", "must be a positive integer"),
+        ("CVMFS_INVENTORY_DOWNLOAD_ATTEMPTS", "-1", "must be a positive integer"),
+        ("CVMFS_INVENTORY_DOWNLOAD_ATTEMPTS", "abc", "must be a positive integer"),
+        ("CVMFS_INVENTORY_DOWNLOAD_RETRY_DELAY", "-1", "must be a non-negative integer"),
+        ("CVMFS_INVENTORY_DOWNLOAD_RETRY_DELAY", "abc", "must be a non-negative integer"),
+    ],
+)
+def test_inventory_download_rejects_invalid_retry_settings(
+    tmp_path, var_name, value, expected
+):
+    result, _, _ = _run_checker(
+        tmp_path,
+        "present\n",
+        present=("present",),
+        extra_env={var_name: value},
+    )
+    assert result.returncode == 1
+    assert expected in result.stdout
+    assert not (tmp_path / "wget.log").exists()
+
+
+def test_inventory_download_parses_zero_padded_decimal_retry_settings(tmp_path):
+    result, _, _ = _run_checker(
+        tmp_path,
+        "present\n",
+        present=("present",),
+        extra_env={
+            "CVMFS_INVENTORY_DOWNLOAD_ATTEMPTS": "08",
+            "CVMFS_INVENTORY_DOWNLOAD_RETRY_DELAY": "00",
+            "FAKE_WGET_FAIL_UNTIL": "2",
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "sleep.log").read_text().splitlines() == ["0"]
