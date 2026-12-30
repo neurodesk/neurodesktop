@@ -11,6 +11,23 @@ INSTRUCTIONS = re.findall(
 )
 
 
+def test_build_arguments_are_consumed():
+    """Reject inert cache knobs and version pins that cannot affect the image."""
+    arguments = re.findall(
+        r"^ARG\s+([A-Za-z_][A-Za-z0-9_]*)", DOCKERFILE, re.MULTILINE
+    )
+    unused = {
+        argument
+        for argument in arguments
+        if not re.search(
+            rf"\$(?:{re.escape(argument)}\b|\{{{re.escape(argument)}(?:\}}|[:?+\-]))",
+            DOCKERFILE,
+        )
+    }
+
+    assert unused == set()
+
+
 def instruction_containing(text):
     """Locate one Dockerfile layer without silently accepting duplicate matches."""
     matches = [instruction for instruction in INSTRUCTIONS if text in instruction]
