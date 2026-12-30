@@ -5,7 +5,7 @@ import subprocess
 import threading
 import pytest
 
-from testlib import resolve_source
+from testlib import reserved_tcp_ports, resolve_source
 
 
 def nbi_setup_script_path():
@@ -429,15 +429,14 @@ def test_nbi_refresh_tolerates_dead_server(tmp_path):
     test_script, home_dir = make_nbi_setup_sandbox(tmp_path)
     write_opencode_config(home_dir, "jetstream/gpt-oss-120b")
 
-    # Grab a free port, then close it again so nothing is listening.
-    probe = http.server.HTTPServer(("127.0.0.1", 0), _RecordingNBIHandler)
-    dead_port = probe.server_address[1]
-    probe.server_close()
-    write_jpserver_runtime_file(
-        home_dir, f"http://127.0.0.1:{dead_port}/", "secret-token"
-    )
+    # The port stays bound but never listens, so no other program can answer.
+    with reserved_tcp_ports(1) as (sock,):
+        dead_port = sock.getsockname()[1]
+        write_jpserver_runtime_file(
+            home_dir, f"http://127.0.0.1:{dead_port}/", "secret-token"
+        )
 
-    output = run_nbi_setup(test_script, home_dir)
+        output = run_nbi_setup(test_script, home_dir)
 
     assert "refreshed Notebook Intelligence" not in output
     cfg = read_nbi_config(home_dir)

@@ -107,6 +107,7 @@ def dead_server_url():
 
 def run_select(tmp_path, host_pool, extra_env=None, args=()):
     env = os.environ.copy()
+    env.pop("NEURODESKTOP_CVMFS_SELECTION_TTL_SECONDS", None)
     env.update(
         {
             "NEURODESKTOP_CVMFS_HOST_POOL": host_pool,
@@ -408,20 +409,21 @@ def test_probes_are_cache_busted(tmp_path, mock_repo):
     assert len(queries) == len(set(queries)), f"Reused cache-bust values: {queries}"
 
 
-def test_unhealthy_cached_primary_triggers_reprobe(tmp_path, mock_repo, fast_server):
-    # First run against a server that then goes away.
-    doomed, doomed_base = _start_server(mock_repo, _QuietHandler)
-    proc1, _ = run_select(tmp_path, doomed_base)
-    assert proc1.returncode == 0, proc1.stdout
-    doomed.shutdown()
-    doomed.server_close()
+def test_unhealthy_cached_primary_triggers_reprobe(tmp_path, mirrors, transfer_times):
+    primary, other = mirrors(42), mirrors(42)
+    _speeds(transfer_times, primary, other)
+    # A different pool would discard the cache before the health check runs.
+    pool = f"{primary.base} {other.base}"
+    proc, config = run_select(tmp_path, pool)
+    assert proc.returncode == 0, proc.stdout
+    assert _configured_server_urls(config) == [primary.url(), other.url()]
 
-    # Cache points at the dead server; the health check must reject it and
-    # a fresh probe must pick the live one.
-    proc2, config2 = run_select(tmp_path, fast_server)
-    assert proc2.returncode == 0, proc2.stdout
-    assert "Stage 1" in proc2.stdout
-    assert f"{fast_server}/cvmfs/@fqrn@" in config2
+    primary.fail_chunks = True
+    proc, config = run_select(tmp_path, pool)
+    assert proc.returncode == 0, proc.stdout
+    assert "Cached primary failed its transfer check" in proc.stdout
+    assert "Stage 1" in proc.stdout
+    assert _configured_server_urls(config) == [other.url()]
 
 
 def test_incomplete_http_200_never_beats_complete_server(tmp_path, mock_repo, second_server):
