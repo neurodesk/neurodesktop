@@ -179,6 +179,13 @@ CATALOG = (
     CatalogEntry("requirement:pypi:requests", "pypi:requests", "pypi"),
     CatalogEntry("requirement:pypi:litellm", "pypi:litellm", "pypi"),
     CatalogEntry("requirement:pypi:chardet", "pypi:chardet", "pypi"),
+    CatalogEntry(
+        "requirement:pypi:mdhtml",
+        "pypi:mdhtml",
+        "pypi",
+        "<0.3",
+        "aai-octavo 0.0.8 (pulled in by nbdev) imports mdhtml2dom in its pytest11 plugin, which mdhtml 0.3 removed.",
+    ),
 )
 
 

@@ -45,11 +45,15 @@ def test_tailscaled_starts_as_unprivileged_user_without_tun():
                 deadline = time.monotonic() + 15
                 while time.monotonic() < deadline and process.poll() is None:
                     if socket.exists():
-                        status = subprocess.run(
-                            [binary("tailscale"), f"--socket={socket}", "status", "--json"],
-                            capture_output=True, text=True, timeout=3,
-                        )
-                        if status.returncode == 0:
+                        try:
+                            status = subprocess.run(
+                                [binary("tailscale"), f"--socket={socket}", "status", "--json"],
+                                capture_output=True, text=True, timeout=3,
+                            )
+                        except subprocess.TimeoutExpired:
+                            # The socket can exist before LocalAPI starts answering.
+                            status = None
+                        if status is not None and status.returncode == 0:
                             state = json.loads(status.stdout)["BackendState"]
                             if state == "NeedsLogin":
                                 return
