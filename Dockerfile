@@ -723,6 +723,8 @@ RUN retry conda install --solver=libmamba -c conda-forge nb_conda_kernels \
 # ${NB_USER} via runuser so /opt/conda stays user-owned exactly as before;
 # `env PATH=` restores the conda-first PATH that runuser resets (the
 # jupyterlab-slurm source build needs jlpm and node on PATH).
+# BuildKit hashes every in-scope ARG into subsequent RUN cache keys even
+# without expanding it; bump BUST_CACHE_PIP to force a fresh pip-install layer.
 ARG BUST_CACHE_PIP=6
 ARG PIP_VERSION="26.2.2"
 ARG CERTIFI_VERSION="2026.11.20"
@@ -762,6 +764,10 @@ RUN --mount=type=bind,source=config/jupyter/patch_ipyniivue.py,target=/tmp/patch
     nipype \
     niwrap \
     nbdev \
+    # aai-octavo 0.0.8 (pulled in by nbdev) imports mdhtml.md2html.mdhtml2dom
+    # inside its pytest11 plugin, which mdhtml 0.3.0 removed. Keep mdhtml on
+    # the 0.2 line until aai-octavo supports mdhtml 0.3+.
+    "mdhtml<0.3" \
     nf-core \
     pydra==1.0a13 \
     nipoppy \
@@ -841,6 +847,7 @@ RUN --mount=type=bind,source=config/jupyter/patch_ipyniivue.py,target=/tmp/patch
     && test "$(/opt/conda/bin/python -c 'import importlib.metadata as m; print(m.version("certifi"))')" = "${CERTIFI_VERSION}" \
     && test "$(/opt/conda/bin/python -c 'import importlib.metadata as m; print(m.version("brotli"))')" = "${BROTLI_VERSION}" \
     && UV_RELEASE="$(/opt/conda/bin/uv --version)" && test "${UV_RELEASE%% (*}" = "uv ${UV_VERSION}" \
+    && runuser -u ${NB_USER} -- env "PATH=${PATH}" /opt/conda/bin/pytest --help >/dev/null \
     # Replace public API sample tokens before committing source or bytecode to a layer.
     && /opt/conda/bin/python /tmp/sanitize_ghapi_examples.py \
     && /opt/conda/bin/python /tmp/sanitize_anthropic_examples.py \
