@@ -55,6 +55,7 @@ jobs:
         echo "API URL: $API_URL"
 
     - name: Start JupyterHub Server
+      id: start_server
       run: |
         echo "=== Starting JupyterHub Server ==="
         SERVER_API_URL="${API_URL}/hub/api/users/${USER}"
@@ -143,6 +144,7 @@ jobs:
         sleep 15
 
     - name: Test Terminal and FSL Functionality
+      id: run_tests
       run: |
         # Remove set -e to prevent premature exit and add better error handling
         set +e
@@ -392,6 +394,7 @@ jobs:
         echo "Test execution completed"
 
     - name: Stop JupyterHub Server
+      id: stop_server
       if: always()
       run: |
         echo "=== Stopping JupyterHub Server ==="
@@ -431,32 +434,115 @@ jobs:
 
     - name: Generate Test Report
       if: always()
+      env:
+        START_SERVER_OUTCOME: ${{ steps.start_server.outcome }}
+        RUN_TESTS_OUTCOME: ${{ steps.run_tests.outcome }}
+        STOP_SERVER_OUTCOME: ${{ steps.stop_server.outcome }}
       run: |
         echo "=== Final Test Report ==="
 
-        BASIC_PASSED=${BASIC_TESTS_PASSED:-0}
-        BASIC_TOTAL=${TOTAL_BASIC_TESTS:-3}
-        FSL_PASSED=${FSL_TESTS_PASSED:-0}
-        FSL_TOTAL=${TOTAL_FSL_TESTS:-2}
+        format_outcome() {
+          case "${1:-}" in
+            success) echo "✅" ;;
+            failure) echo "❌ (failure)" ;;
+            cancelled) echo "⚠️ (cancelled)" ;;
+            skipped) echo "⏭️ (skipped)" ;;
+            *) echo "❓ (${1:-unknown})" ;;
+          esac
+        }
+
+        is_non_negative_int() {
+          case "${1:-}" in
+            ""|*[!0-9]*) return 1 ;;
+            *) return 0 ;;
+          esac
+        }
+
+        START_OUTCOME="${START_SERVER_OUTCOME:-unknown}"
+        TESTS_OUTCOME="${RUN_TESTS_OUTCOME:-unknown}"
+        STOP_OUTCOME="${STOP_SERVER_OUTCOME:-unknown}"
 
         echo "Test Results Summary:"
-        echo "- Server Management: ✅"
-        echo "- Basic Terminal Tests: $BASIC_PASSED/$BASIC_TOTAL $([ "$BASIC_PASSED" -eq "$BASIC_TOTAL" ] && echo "✅" || echo "❌")"
-        echo "- FSL Functionality Tests: $FSL_PASSED/$FSL_TOTAL $([ "$FSL_PASSED" -eq "$FSL_TOTAL" ] && echo "✅" || echo "❌")"
-        echo "- Server Cleanup: ✅"
+        echo "- Server Management: $(format_outcome "$START_OUTCOME")"
 
-        TOTAL_PASSED=$((BASIC_PASSED + FSL_PASSED))
-        TOTAL_TESTS=$((BASIC_TOTAL + FSL_TOTAL))
+        if [ "$TESTS_OUTCOME" = "success" ]; then
+          if ! is_non_negative_int "${BASIC_TESTS_PASSED:-}" \
+            || ! is_non_negative_int "${TOTAL_BASIC_TESTS:-}" \
+            || ! is_non_negative_int "${FSL_TESTS_PASSED:-}" \
+            || ! is_non_negative_int "${TOTAL_FSL_TESTS:-}" \
+            || [ "$((10#${TOTAL_BASIC_TESTS}))" -le 0 ] \
+            || [ "$((10#${TOTAL_FSL_TESTS}))" -le 0 ]; then
+            echo "- Basic Terminal Tests: missing or invalid results ❌"
+            echo "- FSL Functionality Tests: missing or invalid results ❌"
+            echo "- Server Cleanup: $(format_outcome "$STOP_OUTCOME")"
+            echo ""
+            echo "❌ Functional test step succeeded without valid test counts."
+            exit 1
+          fi
 
-        echo ""
-        echo "Overall: $TOTAL_PASSED/$TOTAL_TESTS tests passed"
+          BASIC_PASSED=$((10#${BASIC_TESTS_PASSED}))
+          BASIC_TOTAL=$((10#${TOTAL_BASIC_TESTS}))
+          FSL_PASSED=$((10#${FSL_TESTS_PASSED}))
+          FSL_TOTAL=$((10#${TOTAL_FSL_TESTS}))
 
-        if [ "$TOTAL_PASSED" -eq "$TOTAL_TESTS" ]; then
+          if [ "$BASIC_PASSED" -eq "$BASIC_TOTAL" ]; then
+            BASIC_STATUS="✅"
+          else
+            BASIC_STATUS="❌"
+          fi
+          if [ "$FSL_PASSED" -eq "$FSL_TOTAL" ]; then
+            FSL_STATUS="✅"
+          else
+            FSL_STATUS="❌"
+          fi
+
+          echo "- Basic Terminal Tests: $BASIC_PASSED/$BASIC_TOTAL $BASIC_STATUS"
+          echo "- FSL Functionality Tests: $FSL_PASSED/$FSL_TOTAL $FSL_STATUS"
+          echo "- Server Cleanup: $(format_outcome "$STOP_OUTCOME")"
+
+          TOTAL_PASSED=$((BASIC_PASSED + FSL_PASSED))
+          TOTAL_TESTS=$((BASIC_TOTAL + FSL_TOTAL))
+
           echo ""
-          echo "🎉 ALL TESTS PASSED!"
-          exit 0
-        else
-          echo ""
-          echo "❌ Some tests failed. Check logs above for details."
-          exit 1
+          echo "Overall: $TOTAL_PASSED/$TOTAL_TESTS tests passed"
+
+          if [ "$BASIC_PASSED" -eq "$BASIC_TOTAL" ] && [ "$FSL_PASSED" -eq "$FSL_TOTAL" ]; then
+            echo ""
+            if [ "$START_OUTCOME" = "success" ] && [ "$STOP_OUTCOME" = "success" ]; then
+              echo "🎉 ALL TESTS PASSED!"
+              exit 0
+            elif [ "$START_OUTCOME" = "failure" ] || [ "$START_OUTCOME" = "cancelled" ] \
+              || [ "$STOP_OUTCOME" = "failure" ] || [ "$STOP_OUTCOME" = "cancelled" ]; then
+              echo "⚠️ Functional tests passed, but server lifecycle ended with start=$START_OUTCOME, cleanup=$STOP_OUTCOME; earlier step outcome is authoritative."
+              exit 0
+            else
+              echo "❌ Functional tests passed, but server lifecycle reported unexpected outcome (start=$START_OUTCOME, cleanup=$STOP_OUTCOME)."
+              exit 1
+            fi
+          else
+            echo ""
+            echo "❌ Some tests failed. Check logs above for details."
+            exit 1
+          fi
         fi
+
+        echo "- Basic Terminal Tests: not completed ($TESTS_OUTCOME)"
+        echo "- FSL Functionality Tests: not completed ($TESTS_OUTCOME)"
+        echo "- Server Cleanup: $(format_outcome "$STOP_OUTCOME")"
+        echo ""
+        echo "Overall: functional tests did not complete (step outcome: $TESTS_OUTCOME)"
+
+        case "$START_OUTCOME:$TESTS_OUTCOME:$STOP_OUTCOME" in
+          *failure*|*cancelled*)
+            echo "Earlier step outcome is authoritative; see the failed or cancelled step above."
+            exit 0
+            ;;
+        esac
+
+        if [ "$TESTS_OUTCOME" = "skipped" ]; then
+          echo "Earlier step failed or was cancelled before functional tests ran; see the step above."
+          exit 0
+        fi
+
+        echo "❌ Functional tests did not complete and no earlier failure was recorded (start=$START_OUTCOME, tests=$TESTS_OUTCOME, stop=$STOP_OUTCOME)."
+        exit 1
