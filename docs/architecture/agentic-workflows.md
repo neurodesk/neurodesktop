@@ -3,7 +3,7 @@ title: Agentic CI workflows
 description: Failure reporting, issue repair, scheduled maintenance, and OpenCode execution behind a host credential-injecting API proxy through conventional Actions
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-29"
+last-reviewed: "2026-12-31"
 ---
 
 # Agentic CI workflows
@@ -172,7 +172,9 @@ test coverage, and structural refactoring. The 04:23 UTC weekday schedule select
 skips a category with an existing owned open PR.
 
 [`agentic-review.yml`](../../.github/workflows/agentic-review.yml) handles
-CodeRabbit feedback on generated PRs. It validates findings against the latest
+CodeRabbit feedback on generated PRs once a maintainer requests a review with
+`@coderabbitai review` (the publisher does not post bot review requests, which
+CodeRabbit ignores). It validates findings against the latest
 head and uses the worker to update that branch. A PR permits at most three
 automatic follow-up commits. Human review owns readiness and merging.
 
@@ -331,8 +333,9 @@ checks passed.
 Each worker run builds `neurodesktop-agentic:opencode-2.2.5` from the trusted
 [`config/agentic/Dockerfile`](../../config/agentic/Dockerfile) on
 `ubuntu-latest`. The controller's `stage` command assembles a narrow build
-context from that trusted checkout, including the JavaScript lint package
-manifest and lockfile. The preparation artifact carries these inputs separately
+context from that trusted checkout, including `requirements-quality.txt`,
+`scripts/install_quality_tools.sh`, and the locked JavaScript lint and launcher
+frontend package manifests. The preparation artifact carries these inputs separately
 from the candidate checkout. `WORKER_UID` and `WORKER_GID` build arguments
 create the runner's identity inside the image. The image pins OpenCode CLI
 `2.2.5`.
@@ -340,14 +343,20 @@ The build rejects a different installed CLI version. Renovate updates the
 installation pin and the matching version check together.
 
 The trusted image build also installs the unit-test workflow's Python, system,
-and pinned DOM dependencies, including JupyterHub, NIfTI support, and ACL tools.
+and pinned DOM dependencies, including JupyterHub, NIfTI support, and ACL tools,
+as well as the offline code-quality tools (`ruff`, `mypy`, `shellcheck`,
+`shfmt`, and `actionlint` via `requirements-quality.txt` and the checksum-verified
+`scripts/install_quality_tools.sh`). `RUFF_CACHE_DIR` and `MYPY_CACHE_DIR` point
+to `/tmp` so running Python quality checks does not leave untracked cache directories
+in `/workspace`.
 It includes the C compiler, C and X11 development headers, Xvfb, and `xrandr`
-needed by the native helper tests. Locked ESLint dependencies are installed
-with lifecycle scripts disabled under `/opt/javascript-lint`. The trusted
-validator's `--prepare-workspace` command links that image-owned dependency tree
-at the checkout's expected `tools/javascript-lint/node_modules` path before
-Codex starts. After `git clean` and patch reconstruction, the offline validator
-recreates the ignored link for both test suites. Neither setup installs packages
+needed by the native helper tests. Locked ESLint and launcher frontend dependencies
+are installed with lifecycle scripts disabled under `/opt/javascript-lint` and
+`/opt/neurodesk-launcher`. The trusted validator's `--prepare-workspace` command
+links those image-owned dependency trees at the checkout's expected
+`tools/javascript-lint/node_modules` and `extensions/neurodesk-launcher/node_modules`
+paths before OpenCode starts. After `git clean` and patch reconstruction, the offline
+validator recreates the ignored links for both test suites. Neither setup installs packages
 selected by candidate manifests or follows redirected checkout directories.
 The worker uses Python 3.15 and also exposes it at `/usr/bin/python3` for launcher
 shebangs. Checkout CI uses Python 3.15; the offline canary validates the worker's

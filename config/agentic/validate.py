@@ -18,6 +18,7 @@ import time
 
 
 LINT_NODE_MODULES = Path("/opt/javascript-lint/node_modules")
+FRONTEND_NODE_MODULES = Path("/opt/neurodesk-launcher/node_modules")
 MAX_STAGE_OUTPUT = 8 * 1024 * 1024
 STAGE_TAIL_BYTES = 8 * 1024
 STAGE_TIMEOUT = 1500
@@ -44,23 +45,24 @@ raise SystemExit(pytest.main(sys.argv[3:]))
 """
 
 
-def prepare_checkout_dependencies(workspace):
-    if not LINT_NODE_MODULES.is_dir():
+def _prepare_node_modules_link(workspace, relative_parts, baked):
+    if not baked.is_dir():
         return
-    lint = workspace / "tools" / "javascript-lint"
-    for path in (workspace / "tools", lint):
-        if path.is_symlink():
-            raise ValueError(f"Unsafe checkout dependency path: {path}")
-    if not lint.is_dir():
+    current = workspace
+    for part in relative_parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"Unsafe checkout dependency path: {current}")
+    if not current.is_dir():
         return
-    target = lint / "node_modules"
+    target = current / "node_modules"
     if target.is_symlink():
-        if target.readlink() != LINT_NODE_MODULES:
+        if target.readlink() != baked:
             raise ValueError(f"Unexpected checkout dependency path: {target}")
     elif target.exists():
         raise ValueError(f"Unexpected checkout dependency path: {target}")
     prefix = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
-    relative = "tools/javascript-lint/node_modules"
+    relative = "/".join((*relative_parts, "node_modules"))
     tracked = subprocess.run([*prefix, "ls-files", "--error-unmatch", "--", relative],
                              cwd=workspace, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     ignored = subprocess.run([*prefix, "check-ignore", "--no-index", "-q", "--", relative],
@@ -68,7 +70,12 @@ def prepare_checkout_dependencies(workspace):
     if tracked.returncode != 1 or ignored.returncode != 0:
         raise ValueError("Checkout dependency path must be untracked and ignored")
     if not target.is_symlink():
-        target.symlink_to(LINT_NODE_MODULES)
+        target.symlink_to(baked)
+
+
+def prepare_checkout_dependencies(workspace):
+    _prepare_node_modules_link(workspace, ("tools", "javascript-lint"), LINT_NODE_MODULES)
+    _prepare_node_modules_link(workspace, ("extensions", "neurodesk-launcher"), FRONTEND_NODE_MODULES)
 
 
 def run(label, argv, *, cwd, env=None, timeout=STAGE_TIMEOUT):

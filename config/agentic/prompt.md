@@ -17,8 +17,13 @@ behavior. For security, prove a weakness and fix it without weakening checks.
 For test coverage, protect important untested behavior rather than a percentage.
 
 Prefer a small locally testable fix. The controller independently runs the
-checkout suite in a separate container. Full Neurodesktop image validation can
-remain pending on a draft PR: list every required command in pending_validation.
+checkout suite in a separate container. Offline code-quality tools (`ruff`,
+`mypy`, `shellcheck`, `shfmt`, `actionlint`, and locked JavaScript/frontend
+dependencies) are installed in this container: run the applicable offline gates
+with `bash scripts/check_quality.sh <gate>` (`python`, `shell`, `workflow`,
+`javascript`, `frontend`, `format`) before finishing. `docker` quality checks
+and full Neurodesktop image validation require Docker and can remain pending on
+a draft PR: list every required command in pending_validation.
 Do not discard a useful patch only because that image is unavailable. Never
 claim a check passed unless it ran, hide failures, or weaken tests to pass.
 If there is no justified change, return no_change with evidence. If you cannot
