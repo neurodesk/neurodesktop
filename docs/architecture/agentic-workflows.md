@@ -172,9 +172,10 @@ test coverage, and structural refactoring. The 04:23 UTC weekday schedule select
 skips a category with an existing owned open PR.
 
 [`agentic-review.yml`](../../.github/workflows/agentic-review.yml) handles
-CodeRabbit feedback on generated PRs once a maintainer requests a review with
-`@coderabbitai review` (the publisher does not post bot review requests, which
-CodeRabbit ignores). It validates findings against the latest
+CodeRabbit feedback on generated PRs once a review is requested with
+`@coderabbitai review` (either by the publisher using `AGENTIC_CI_TOKEN` as a
+human user PAT or manually by a maintainer; the publisher never posts ignored
+bot review requests with `GH_TOKEN`). It validates findings against the latest
 head and uses the worker to update that branch. A PR permits at most three
 automatic follow-up commits. Human review owns readiness and merging.
 
@@ -316,7 +317,13 @@ The PR API retains `GITHUB_TOKEN` so generated PRs have the expected bot
 author. Optional `AGENTIC_PUSH_TOKEN` authenticates initial and review pushes,
 including workflow changes, with repository Contents and Workflows write
 permissions. Optional `AGENTIC_CI_TOKEN` creates a later empty commit for
-ordinary CI. Both tokens remain in the hosted publisher.
+ordinary CI and posts the `@coderabbitai review` comment as a human user account
+so CodeRabbit honors the trigger on bot-authored draft PRs; if `AGENTIC_CI_TOKEN`
+is unset or refused for authentication or permissions (HTTP 401/403/404,
+excluding rate limits), the publisher logs an allowlisted warning and skips
+posting rather than leaving an ignored bot comment, while deduplicating against
+`github-actions[bot]` and trusted repository authors (`OWNER`, `MEMBER`,
+`COLLABORATOR`). Both tokens remain in the hosted publisher.
 
 For workflow changes, the publisher seeds the branch at the trusted base
 using `GITHUB_TOKEN`, then includes `[skip ci]` in the token-authenticated
