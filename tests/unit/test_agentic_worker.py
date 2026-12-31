@@ -1370,10 +1370,12 @@ def test_request_review_uses_ci_token_via_gh_env_and_skips_when_unset(
     summary_path = tmp_path / "summary.md"
     _install_fake_gh(tmp_path, monkeypatch, f"""
 import json, os, sys
-record = {{"argv": sys.argv[1:], "gh_token": os.environ.get("GH_TOKEN"), "stdin": sys.stdin.read()}}
+argv = sys.argv[1:]
+has_stdin = any(argv[i:i + 2] == ["--input", "-"] for i in range(len(argv) - 1))
+record = {{"argv": argv, "gh_token": os.environ.get("GH_TOKEN"), "stdin": sys.stdin.read() if has_stdin else ""}}
 with open({str(log_path)!r}, "a") as fh:
     fh.write(json.dumps(record) + "\\n")
-if "--paginate" in sys.argv:
+if "--paginate" in argv:
     print("[[]]")
 else:
     print(json.dumps({{"user": {{"login": "maintainer", "type": "User"}}, "author_association": "OWNER"}}))
