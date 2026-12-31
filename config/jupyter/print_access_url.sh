@@ -37,6 +37,14 @@ emit_lines() {
     printf '%s\r\n' "$@"
 }
 
+# Keep the wait bounded even when a deployment supplies a malformed value.
+# Test's integer comparison reports an error for non-numeric or overflowing
+# operands and would otherwise leave this background watcher running forever.
+if [[ ! "${MAX_WAIT}" =~ ^[0-9]+$ ]] || [ "${#MAX_WAIT}" -gt 6 ]; then
+    emit_lines "[WARN] print_access_url.sh: NEURODESKTOP_ACCESS_URL_MAX_WAIT must be an integer from 0 to 999999; no access link printed."
+    exit 0
+fi
+
 # Newest server info file across the runtime dirs the server may use. The
 # watcher can run as root while the server runs as ${NB_USER}, so check both
 # HOME-derived locations.
