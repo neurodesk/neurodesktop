@@ -373,22 +373,28 @@ def test_failed_bounded_baseline_still_runs_candidate(tmp_path, failure, status)
         assert records[0]["elapsed_seconds"] >= 3
 
 
-@pytest.fixture
-def lint_checkout(validator, tmp_path, monkeypatch):
+@pytest.fixture(params=[
+    ("tools", "javascript-lint", "LINT_NODE_MODULES"),
+    ("extensions", "neurodesk-launcher", "FRONTEND_NODE_MODULES"),
+], ids=["javascript-lint", "neurodesk-launcher"])
+def lint_checkout(request, validator, tmp_path, monkeypatch):
+    top, pkg, attr = request.param
     workspace = tmp_path / "workspace"
-    lint = workspace / "tools" / "javascript-lint"
-    lint.mkdir(parents=True)
+    package_dir = workspace / top / pkg
+    package_dir.mkdir(parents=True)
     baked = tmp_path / "baked" / "node_modules"
     baked.mkdir(parents=True)
     (baked / "eslint-marker").write_text("trusted locked install")
-    (workspace / ".gitignore").write_text("tools/javascript-lint/node_modules\n")
+    (workspace / ".gitignore").write_text(f"{top}/{pkg}/node_modules\n")
     subprocess.run(["git", "init", str(workspace)], check=True, capture_output=True)
-    monkeypatch.setattr(validator, "LINT_NODE_MODULES", baked)
-    return workspace, lint / "node_modules", baked
+    monkeypatch.setattr(validator, "LINT_NODE_MODULES", tmp_path / "absent-lint")
+    monkeypatch.setattr(validator, "FRONTEND_NODE_MODULES", tmp_path / "absent-frontend")
+    monkeypatch.setattr(validator, attr, baked)
+    return workspace, package_dir / "node_modules", baked, top, pkg
 
 
 def test_prepare_workspace_cli_links_baked_dependencies(validator, lint_checkout):
-    workspace, target, baked = lint_checkout
+    workspace, target, baked, _, _ = lint_checkout
 
     assert validator.main(["--prepare-workspace", str(workspace)]) == 0
 
@@ -398,11 +404,11 @@ def test_prepare_workspace_cli_links_baked_dependencies(validator, lint_checkout
 
 
 def test_lint_setup_restores_ignored_baked_install_after_git_clean(validator, lint_checkout):
-    workspace, target, baked = lint_checkout
+    workspace, target, baked, top, _ = lint_checkout
 
     validator.prepare_checkout_dependencies(workspace)
     subprocess.run(["git", "-C", str(workspace), "add", ".gitignore"], check=True)
-    assert subprocess.check_output(["git", "-C", str(workspace), "ls-files", "--", "tools"]) == b""
+    assert subprocess.check_output(["git", "-C", str(workspace), "ls-files", "--", top]) == b""
     subprocess.run(["git", "-C", str(workspace), "clean", "-fdx"], check=True, capture_output=True)
     target.parent.mkdir(parents=True, exist_ok=True)
     validator.prepare_checkout_dependencies(workspace)
@@ -413,11 +419,12 @@ def test_lint_setup_restores_ignored_baked_install_after_git_clean(validator, li
     assert (target / "eslint-marker").read_text() == "trusted locked install"
 
 
-@pytest.mark.parametrize("redirect", ["tools", "tools/javascript-lint", "tools/javascript-lint/node_modules"])
-def test_lint_setup_rejects_candidate_path_redirection(validator, lint_checkout, tmp_path, redirect):
-    workspace, _, _ = lint_checkout
+@pytest.mark.parametrize("depth", ["top", "pkg", "node_modules"])
+def test_lint_setup_rejects_candidate_path_redirection(validator, lint_checkout, tmp_path, depth):
+    workspace, _, _, top, pkg = lint_checkout
     external = tmp_path / "outside"
     external.mkdir()
+    redirect = {"top": top, "pkg": f"{top}/{pkg}", "node_modules": f"{top}/{pkg}/node_modules"}[depth]
     path = workspace / redirect
     if path.exists():
         shutil.rmtree(path)
@@ -430,7 +437,7 @@ def test_lint_setup_rejects_candidate_path_redirection(validator, lint_checkout,
 
 
 def test_lint_setup_rejects_existing_candidate_dependency_directory(validator, lint_checkout):
-    workspace, target, _ = lint_checkout
+    workspace, target, _, _, _ = lint_checkout
     target.mkdir()
 
     with pytest.raises(ValueError, match="dependency path"):
@@ -438,7 +445,7 @@ def test_lint_setup_rejects_existing_candidate_dependency_directory(validator, l
 
 
 def test_lint_setup_rejects_dependency_path_without_ignore_rule(validator, lint_checkout):
-    workspace, target, _ = lint_checkout
+    workspace, target, _, _, _ = lint_checkout
     (workspace / ".gitignore").write_text("")
 
     with pytest.raises(ValueError, match="ignored"):
@@ -448,7 +455,7 @@ def test_lint_setup_rejects_dependency_path_without_ignore_rule(validator, lint_
 
 
 def test_lint_setup_rejects_tracked_link_even_when_it_targets_baked_install(validator, lint_checkout):
-    workspace, target, baked = lint_checkout
+    workspace, target, baked, _, _ = lint_checkout
     target.symlink_to(baked)
     subprocess.run(["git", "-C", str(workspace), "add", "--force", str(target)], check=True)
 
@@ -456,11 +463,45 @@ def test_lint_setup_rejects_tracked_link_even_when_it_targets_baked_install(vali
         validator.prepare_checkout_dependencies(workspace)
 
 
+@pytest.mark.parametrize("relative", [
+    "tools/javascript-lint/node_modules",
+    "extensions/neurodesk-launcher/node_modules",
+])
+def test_repo_gitignore_ignores_checkout_node_modules_symlinks(tmp_path, relative):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    shutil.copyfile(repo_path(".gitignore"), workspace / ".gitignore")
+    subprocess.run(["git", "init", str(workspace)], check=True, capture_output=True)
+    target = workspace / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    baked = tmp_path / "baked"
+    baked.mkdir()
+    target.symlink_to(baked)
+
+    ignored = subprocess.run(
+        ["git", "-C", str(workspace), "check-ignore", "--no-index", "-q", "--", relative],
+        check=False,
+    )
+    assert ignored.returncode == 0, f".gitignore must ignore symlink path {relative}"
+
+
 def test_worker_installs_trusted_locked_eslint():
     worker = repo_path("config/agentic/Dockerfile").read_text()
     assert "COPY javascript-lint/package.json javascript-lint/package-lock.json /opt/javascript-lint/" in worker
     assert "npm ci --prefix /opt/javascript-lint --ignore-scripts --no-audit --no-fund" in worker
     assert "libc6-dev" in worker
+
+
+def test_worker_provisions_offline_quality_tools():
+    worker = repo_path("config/agentic/Dockerfile").read_text()
+    assert "COPY requirements-quality.txt install_quality_tools.sh /tmp/agentic-quality/" in worker
+    assert "xz-utils" in worker
+    assert "bash /tmp/agentic-quality/install_quality_tools.sh /usr/local/bin" in worker
+    assert "-r /tmp/agentic-quality/requirements-quality.txt" in worker
+    assert "COPY neurodesk-launcher/package.json neurodesk-launcher/package-lock.json /opt/neurodesk-launcher/" in worker
+    assert "npm ci --prefix /opt/neurodesk-launcher --ignore-scripts --no-audit --no-fund" in worker
+    assert "ENV RUFF_CACHE_DIR=/tmp/ruff-cache" in worker
+    assert "ENV MYPY_CACHE_DIR=/tmp/mypy-cache" in worker
 
 
 def test_unchanged_canary_executes_frozen_baseline_and_collects_candidate(tmp_path):

@@ -1260,9 +1260,45 @@ def test_existing_pr_repairs_failed_labels_without_another_commit(worker, propos
     assert worker.publish(task, output, repo) == 91
     assert len(created) == 1
     assert worker.git("rev-parse", task["branch"], cwd=remote) == first_head
-    requests = [body for path, body in calls if path.endswith("/comments") and "@coderabbitai" in body["body"]]
-    assert len(requests) == 1
-    assert requests[0]["body"].startswith("<!-- neurodesktop-agentic-review-request:100 -->\n")
+    proposals = [
+        (path, body)
+        for path, body in calls
+        if path.endswith("/comments") and "Proposed fix:" in body["body"]
+    ]
+    assert len(proposals) == 1
+    assert proposals[0][0] == "repos/owner/repo/issues/42/comments"
+    assert proposals[0][1]["body"].startswith("<!-- neurodesktop-agentic-result:100 -->\n")
+    assert not any(
+        path.endswith("/comments") and "@coderabbitai" in body["body"]
+        for path, body in calls
+    )
+
+
+@pytest.mark.parametrize("kind", ["issue", "maintenance", "review"])
+def test_publish_does_not_post_bot_coderabbit_review_request(
+    worker, proposal, publisher_api, monkeypatch, kind,
+):
+    task, output, repo, remote = proposal
+    task["kind"] = kind
+    calls, _, original = publisher_api
+    if kind == "maintenance":
+        task["subject"] = "test-coverage"
+        task["branch"] = "agentic/maintenance-test-coverage-2026-W53"
+    elif kind == "review":
+        worker.git("push", "origin", f"HEAD:refs/heads/{task['branch']}", cwd=repo)
+        def api(path, payload=None):
+            if path == "repos/owner/repo/pulls/42":
+                return pull(head={**pull()["head"], "sha": worker.git("rev-parse", task["branch"], cwd=remote)})
+            return original(path, payload)
+        monkeypatch.setattr(worker, "api", api)
+    assert worker.publish(task, output, repo) == (42 if kind == "review" else 91)
+    comment_calls = [(path, body) for path, body in calls if path.endswith("/comments")]
+    assert not any(
+        "@coderabbitai" in body["body"] or "neurodesktop-agentic-review-request:" in body["body"]
+        for _, body in comment_calls
+    )
+    if kind == "maintenance":
+        assert comment_calls == []
 
 
 @pytest.mark.parametrize("kind", ["issue", "review"])
@@ -1295,7 +1331,7 @@ def test_ci_push_replay_does_not_duplicate_empty_commit(worker, proposal, publis
 
 def test_comment_dedup_requires_bot_and_exact_first_line(worker, monkeypatch):
     task = {"repo": "owner/repo", "subject": "42", "run_id": "100"}
-    key = "<!-- neurodesktop-agentic-review-request:100 -->"
+    key = "<!-- neurodesktop-agentic-ci-review-required:100 -->"
     comments = [
         {"user": {"login": "attacker"}, "body": key + "\nforged"},
         {"user": {"login": "github-actions[bot]"}, "body": "Quoted marker\n" + key},
@@ -1306,8 +1342,8 @@ def test_comment_dedup_requires_bot_and_exact_first_line(worker, monkeypatch):
         calls.append((path, payload))
         comments.append({"user": {"login": "github-actions[bot]"}, "body": payload["body"]})
     monkeypatch.setattr(worker, "api", api)
-    worker.comment_once(task, "@coderabbitai review", number=91, purpose="review-request")
-    worker.comment_once(task, "@coderabbitai review", number=91, purpose="review-request")
+    worker.comment_once(task, "Workflow review required", number=91, purpose="ci-review-required")
+    worker.comment_once(task, "Workflow review required", number=91, purpose="ci-review-required")
     assert len(calls) == 1
     assert calls[0][0] == "repos/owner/repo/issues/91/comments"
 
@@ -1571,9 +1607,15 @@ def test_stage_cli_copies_trusted_controller_and_locked_lint_context(tmp_path):
     for script in ("agentic_worker.py", "agentic_llm_proxy.py", "check_agentic_sandbox.py"):
         assert (destination / ".github" / "scripts" / script).read_bytes() == repo_path(f".github/scripts/{script}").read_bytes()
     assert not (destination / ".github" / "scripts" / "check_agentic_readiness.py").exists()
-    for manifest in ("package.json", "package-lock.json"):
-        assert (destination / "config" / "agentic" / "javascript-lint" / manifest).read_bytes() == repo_path(f"tools/javascript-lint/{manifest}").read_bytes()
-    assert not (destination / "config" / "agentic" / "javascript-lint" / "node_modules").exists()
+    assert (destination / "config" / "agentic" / "requirements-quality.txt").read_bytes() == repo_path("requirements-quality.txt").read_bytes()
+    assert (destination / "config" / "agentic" / "install_quality_tools.sh").read_bytes() == repo_path("scripts/install_quality_tools.sh").read_bytes()
+    for source_dir, target_name in (
+        ("tools/javascript-lint", "javascript-lint"),
+        ("extensions/neurodesk-launcher", "neurodesk-launcher"),
+    ):
+        for manifest in ("package.json", "package-lock.json"):
+            assert (destination / "config" / "agentic" / target_name / manifest).read_bytes() == repo_path(f"{source_dir}/{manifest}").read_bytes()
+        assert not (destination / "config" / "agentic" / target_name / "node_modules").exists()
     assert not (destination / ".git").exists()
     assert not (destination / "tests").exists()
 

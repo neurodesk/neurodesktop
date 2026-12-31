@@ -985,10 +985,16 @@ def stage_worker_build_context(workspace, destination):
     control = destination / "config" / "agentic"
     shutil.copytree(workspace / "config" / "agentic", control, dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    lint = control / "javascript-lint"
-    lint.mkdir(exist_ok=True)
-    for name in ("package.json", "package-lock.json"):
-        shutil.copyfile(workspace / "tools" / "javascript-lint" / name, lint / name)
+    shutil.copyfile(workspace / "requirements-quality.txt", control / "requirements-quality.txt")
+    shutil.copyfile(workspace / "scripts" / "install_quality_tools.sh", control / "install_quality_tools.sh")
+    for source_dir, target_name in (
+        (workspace / "tools" / "javascript-lint", "javascript-lint"),
+        (workspace / "extensions" / "neurodesk-launcher", "neurodesk-launcher"),
+    ):
+        staged = control / target_name
+        staged.mkdir(exist_ok=True)
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(source_dir / name, staged / name)
 
 
 def validate_candidate_patch(workspace, control, output, baseline, *, unchanged_canary=False):
@@ -1167,7 +1173,6 @@ def complete_publication(task, pr, result, workspace, validation):
         revision = git("rev-parse", "HEAD", cwd=workspace)
         comment_once(task, f"Review revision: `{revision}`\n\n{result['body']}"
                      + validation_evidence(result, validation), key=review_marker(task))
-    comment_once(task, "@coderabbitai review", number=number, purpose="review-request")
     return number
 
 

@@ -3,7 +3,7 @@ title: Agentic maintenance workflows
 description: Run OpenCode on GitHub-hosted runners behind a host credential-injecting API proxy and review its proposed fixes
 parent: index.md
 status: current
-last-reviewed: "2026-12-29"
+last-reviewed: "2026-12-31"
 ---
 
 # Agentic maintenance workflows
@@ -45,8 +45,13 @@ injects the host-only key, and shuts down before offline validation starts. Set
 a hard monthly spend limit on the API key in the provider dashboard.
 
 Each worker run builds `neurodesktop-agentic:opencode-2.2.5` from a staged trusted
-context containing [`config/agentic/Dockerfile`](../config/agentic/Dockerfile)
-and the JavaScript lint lockfile, reusing the runner's Docker cache.
+context containing [`config/agentic/Dockerfile`](../config/agentic/Dockerfile),
+`requirements-quality.txt`, `scripts/install_quality_tools.sh`, and the locked
+JavaScript lint and launcher frontend manifests, reusing the runner's Docker cache.
+This provides the offline quality tools (`ruff`, `mypy`, `shellcheck`, `shfmt`,
+`actionlint`, ESLint, and frontend TypeScript/ESLint dependencies) inside the
+`--network=none` container so agents can run every non-Docker gate of
+`scripts/check_quality.sh` locally.
 Its ASTRA and anywidget pins must match the viewer's exact
 requirements in `extensions/astra-viewer/pyproject.toml`; the validation unit
 tests guard this agreement. After changing these dependencies, rebuild the
@@ -195,8 +200,10 @@ There is no separate report-only package radar that stops before an update PR.
 
 ## Review and validation
 
-CodeRabbit does not review automatically, so the publisher requests a review
-with `@coderabbitai review` on each generated PR. Its review activity triggers
+CodeRabbit does not review automatically and ignores bot-authored review
+requests, so the publisher does not post `@coderabbitai review`. When a
+maintainer manually requests a review with `@coderabbitai review` on a
+generated PR, CodeRabbit's review activity triggers
 [`agentic-review.yml`](../.github/workflows/agentic-review.yml), which collects
 feedback for the existing PR. The worker checks each finding against the
 current head, applies accepted fixes together, validates them, and updates the
