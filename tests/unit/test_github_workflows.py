@@ -1,9 +1,10 @@
 import os
 import signal
-
-import pytest
 import subprocess
 from pathlib import Path
+
+import pytest
+import yaml
 
 from testlib import repo_path
 
@@ -12,6 +13,87 @@ JUPYTER_TEST_WORKFLOW = repo_path(".github/workflows/_jupyter_test_instance.yml"
 FSL_TERMINAL_PROBE = repo_path(".github/workflows/run_fsl_terminal_probe.sh")
 NOTEBOOK_TEST_WORKFLOW = repo_path(".github/workflows/_notebook_fsl_bet_instance.yml")
 CODESPELL_WORKFLOW = repo_path(".github/workflows/codespell.yml")
+
+
+def _jupyter_workflow_step(name):
+    workflow = yaml.safe_load(JUPYTER_TEST_WORKFLOW.read_text())
+    return next(
+        step
+        for step in workflow["jobs"]["test-jupyterhub"]["steps"]
+        if step.get("name") == name
+    )
+
+
+def _run_jupyter_report(**env_overrides):
+    env = os.environ.copy()
+    env.update(env_overrides)
+    return subprocess.run(
+        ["bash", "-e", "-c", _jupyter_workflow_step("Generate Test Report")["run"]],
+        capture_output=True,
+        check=False,
+        env=env,
+        text=True,
+    )
+
+
+def test_jupyterhub_report_does_not_fabricate_results_after_start_failure():
+    result = _run_jupyter_report(
+        START_SERVER_OUTCOME="failure",
+        FUNCTIONAL_TEST_OUTCOME="skipped",
+        STOP_SERVER_OUTCOME="success",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "- Server Start: ❌ (failure)" in result.stdout
+    assert "- Functional Tests: ⏭️ (server start did not succeed)" in result.stdout
+    assert "0/3" not in result.stdout
+    assert "0/2" not in result.stdout
+    assert "no test totals were fabricated" in result.stdout
+
+
+def test_jupyterhub_report_fails_for_completed_functional_test_failures():
+    result = _run_jupyter_report(
+        START_SERVER_OUTCOME="success",
+        FUNCTIONAL_TEST_OUTCOME="success",
+        STOP_SERVER_OUTCOME="success",
+        BASIC_TESTS_PASSED="2",
+        TOTAL_BASIC_TESTS="3",
+        FSL_TESTS_PASSED="2",
+        TOTAL_FSL_TESTS="2",
+    )
+
+    assert result.returncode == 1
+    assert "Overall: 4/5 tests passed" in result.stdout
+    assert "Some tests failed" in result.stdout
+
+
+def test_jupyterhub_report_rejects_missing_results_after_successful_test_step():
+    result = _run_jupyter_report(
+        START_SERVER_OUTCOME="success",
+        FUNCTIONAL_TEST_OUTCOME="success",
+        STOP_SERVER_OUTCOME="success",
+    )
+
+    assert result.returncode == 1
+    assert "Functional Tests: ❌ (results unavailable)" in result.stdout
+
+
+def test_jupyterhub_report_receives_each_step_outcome():
+    steps = {
+        step.get("name"): step
+        for step in yaml.safe_load(JUPYTER_TEST_WORKFLOW.read_text())["jobs"][
+            "test-jupyterhub"
+        ]["steps"]
+    }
+
+    assert steps["Start JupyterHub Server"]["id"] == "start-server"
+    assert steps["Test Terminal and FSL Functionality"]["id"] == "functional-tests"
+    assert steps["Stop JupyterHub Server"]["id"] == "stop-server"
+    assert steps["Generate Test Report"]["env"] == {
+        "START_SERVER_OUTCOME": "${{ steps.start-server.outcome }}",
+        "FUNCTIONAL_TEST_OUTCOME": "${{ steps.functional-tests.outcome }}",
+        "STOP_SERVER_OUTCOME": "${{ steps.stop-server.outcome }}",
+    }
 
 
 def test_codespell_skips_generated_dependency_locks():

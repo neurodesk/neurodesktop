@@ -413,6 +413,13 @@ brain/skull fixture under `tests/container/fixtures/fsl-bet/` is executed by
 `test_fsl_bet_image.py`; it requires known brain tissue to survive and excludes
 the surrounding shell, so a consistent but anatomically wrong mask fails.
 
+The nightly JupyterHub terminal probe's final report reads the recorded outcome
+of its server-start, functional-test, and cleanup steps. If setup fails, the
+report marks functional checks as not run and exits successfully so it does not
+fabricate `0/5` results or create a second failed step; the original failed step
+continues to fail the job. Completed functional checks still fail the report
+when their recorded totals are incomplete or unsuccessful.
+
 The weekly [`Test FSL course download`](../.github/workflows/test-fsl-course-download.yml)
 workflow covers the external archive separately. It runs
 `scripts/check_fsl_course_download.sh` on a GitHub-hosted runner every Monday at

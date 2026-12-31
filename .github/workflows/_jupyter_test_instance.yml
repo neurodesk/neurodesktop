@@ -55,6 +55,7 @@ jobs:
         echo "API URL: $API_URL"
 
     - name: Start JupyterHub Server
+      id: start-server
       run: |
         echo "=== Starting JupyterHub Server ==="
         SERVER_API_URL="${API_URL}/hub/api/users/${USER}"
@@ -143,6 +144,7 @@ jobs:
         sleep 15
 
     - name: Test Terminal and FSL Functionality
+      id: functional-tests
       run: |
         # Remove set -e to prevent premature exit and add better error handling
         set +e
@@ -392,6 +394,7 @@ jobs:
         echo "Test execution completed"
 
     - name: Stop JupyterHub Server
+      id: stop-server
       if: always()
       run: |
         echo "=== Stopping JupyterHub Server ==="
@@ -431,32 +434,66 @@ jobs:
 
     - name: Generate Test Report
       if: always()
+      env:
+        START_SERVER_OUTCOME: ${{ steps.start-server.outcome }}
+        FUNCTIONAL_TEST_OUTCOME: ${{ steps.functional-tests.outcome }}
+        STOP_SERVER_OUTCOME: ${{ steps.stop-server.outcome }}
       run: |
         echo "=== Final Test Report ==="
 
-        BASIC_PASSED=${BASIC_TESTS_PASSED:-0}
-        BASIC_TOTAL=${TOTAL_BASIC_TESTS:-3}
-        FSL_PASSED=${FSL_TESTS_PASSED:-0}
-        FSL_TOTAL=${TOTAL_FSL_TESTS:-2}
-
         echo "Test Results Summary:"
-        echo "- Server Management: ✅"
-        echo "- Basic Terminal Tests: $BASIC_PASSED/$BASIC_TOTAL $([ "$BASIC_PASSED" -eq "$BASIC_TOTAL" ] && echo "✅" || echo "❌")"
-        echo "- FSL Functionality Tests: $FSL_PASSED/$FSL_TOTAL $([ "$FSL_PASSED" -eq "$FSL_TOTAL" ] && echo "✅" || echo "❌")"
-        echo "- Server Cleanup: ✅"
-
-        TOTAL_PASSED=$((BASIC_PASSED + FSL_PASSED))
-        TOTAL_TESTS=$((BASIC_TOTAL + FSL_TOTAL))
-
-        echo ""
-        echo "Overall: $TOTAL_PASSED/$TOTAL_TESTS tests passed"
-
-        if [ "$TOTAL_PASSED" -eq "$TOTAL_TESTS" ]; then
-          echo ""
-          echo "🎉 ALL TESTS PASSED!"
-          exit 0
+        if [ "$START_SERVER_OUTCOME" = "success" ]; then
+          echo "- Server Start: ✅"
         else
+          echo "- Server Start: ❌ ($START_SERVER_OUTCOME)"
+        fi
+
+        REPORT_FAILED=false
+        if [ "$FUNCTIONAL_TEST_OUTCOME" = "success" ]; then
+          if [[ ${BASIC_TESTS_PASSED:-} =~ ^[0-9]+$ &&
+                ${TOTAL_BASIC_TESTS:-} =~ ^[0-9]+$ &&
+                ${FSL_TESTS_PASSED:-} =~ ^[0-9]+$ &&
+                ${TOTAL_FSL_TESTS:-} =~ ^[0-9]+$ ]]; then
+            BASIC_PASSED=$BASIC_TESTS_PASSED
+            BASIC_TOTAL=$TOTAL_BASIC_TESTS
+            FSL_PASSED=$FSL_TESTS_PASSED
+            FSL_TOTAL=$TOTAL_FSL_TESTS
+            echo "- Basic Terminal Tests: $BASIC_PASSED/$BASIC_TOTAL $([ "$BASIC_PASSED" -eq "$BASIC_TOTAL" ] && echo "✅" || echo "❌")"
+            echo "- FSL Functionality Tests: $FSL_PASSED/$FSL_TOTAL $([ "$FSL_PASSED" -eq "$FSL_TOTAL" ] && echo "✅" || echo "❌")"
+            TOTAL_PASSED=$((BASIC_PASSED + FSL_PASSED))
+            TOTAL_TESTS=$((BASIC_TOTAL + FSL_TOTAL))
+            echo "Overall: $TOTAL_PASSED/$TOTAL_TESTS tests passed"
+            if [ "$TOTAL_PASSED" -ne "$TOTAL_TESTS" ]; then
+              REPORT_FAILED=true
+            fi
+          else
+            echo "- Functional Tests: ❌ (results unavailable)"
+            REPORT_FAILED=true
+          fi
+        elif [ "$START_SERVER_OUTCOME" != "success" ]; then
+          echo "- Functional Tests: ⏭️ (server start did not succeed)"
+        else
+          echo "- Functional Tests: ❌ ($FUNCTIONAL_TEST_OUTCOME)"
+        fi
+
+        if [ "$STOP_SERVER_OUTCOME" = "success" ]; then
+          echo "- Server Cleanup: ✅"
+        else
+          echo "- Server Cleanup: ❌ ($STOP_SERVER_OUTCOME)"
+        fi
+
+        if [ "$REPORT_FAILED" = true ]; then
           echo ""
           echo "❌ Some tests failed. Check logs above for details."
           exit 1
         fi
+
+        if [ "$START_SERVER_OUTCOME" != "success" ] ||
+           [ "$FUNCTIONAL_TEST_OUTCOME" != "success" ] ||
+           [ "$STOP_SERVER_OUTCOME" != "success" ]; then
+          echo "Failure is reported by the step named above; no test totals were fabricated."
+          exit 0
+        fi
+
+        echo ""
+        echo "🎉 ALL TESTS PASSED!"
