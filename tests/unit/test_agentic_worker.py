@@ -5,6 +5,7 @@ from datetime import datetime, UTC
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -477,7 +478,7 @@ def publisher_api(worker, monkeypatch):
         if "/comments?" in path:
             return comments.get(path.split("?")[0], [])
         raise AssertionError(path)
-    def api(path, payload=None):
+    def api(path, payload=None, *, token=None):
         calls.append((path, payload))
         if path == "repos/owner/repo/pulls":
             pr = {"number": 91, "state": "open", "title": payload["title"], "html_url": "https://github.com/owner/repo/pull/91", "user": {"login": "github-actions[bot]"}, "head": {"ref": payload["head"], "repo": {"full_name": "owner/repo"}}, "body": payload["body"]}
@@ -486,7 +487,12 @@ def publisher_api(worker, monkeypatch):
         if path == "repos/owner/repo/pulls/91":
             return created[0]
         if path.endswith("/comments"):
-            comments.setdefault(path, []).append({"user": {"login": "github-actions[bot]"}, "body": payload["body"]})
+            comment = (
+                {"user": {"login": "maintainer", "type": "User"}, "author_association": "OWNER", "body": payload["body"]}
+                if token else {"user": {"login": "github-actions[bot]"}, "body": payload["body"]}
+            )
+            comments.setdefault(path, []).append(comment)
+            return comment
         return {}
     monkeypatch.setattr(worker, "pages", pages)
     monkeypatch.setattr(worker, "api", api)
@@ -1309,13 +1315,13 @@ def test_ci_push_replay_does_not_duplicate_empty_commit(worker, proposal, publis
     if kind == "review":
         worker.git("push", "origin", f"HEAD:refs/heads/{task['branch']}", cwd=repo)
     state = {"fail": True}
-    def api(path, payload=None):
+    def api(path, payload=None, *, token=None):
         if path == "repos/owner/repo/pulls/42":
             return pull(head={**pull()["head"], "sha": worker.git("rev-parse", task["branch"], cwd=remote)})
         if path.endswith("/comments") and state["fail"]:
             state["fail"] = False
             raise RuntimeError("Comment unavailable after CI push")
-        return original(path, payload)
+        return original(path, payload, token=token)
     monkeypatch.setattr(worker, "api", api)
     monkeypatch.setenv("AGENTIC_CI_TOKEN", "private-test-token")
     with pytest.raises(RuntimeError, match="after CI push"):
@@ -1346,6 +1352,215 @@ def test_comment_dedup_requires_bot_and_exact_first_line(worker, monkeypatch):
     worker.comment_once(task, "Workflow review required", number=91, purpose="ci-review-required")
     assert len(calls) == 1
     assert calls[0][0] == "repos/owner/repo/issues/91/comments"
+
+
+def _install_fake_gh(tmp_path, monkeypatch, script_body):
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh = bin_dir / "gh"
+    gh.write_text("#!/usr/bin/env python3\n" + script_body)
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+
+def test_request_review_uses_ci_token_via_gh_env_and_skips_when_unset(
+    worker, monkeypatch, tmp_path, capsys,
+):
+    log_path = tmp_path / "gh-calls.jsonl"
+    summary_path = tmp_path / "summary.md"
+    _install_fake_gh(tmp_path, monkeypatch, f"""
+import json, os, sys
+record = {{"argv": sys.argv[1:], "gh_token": os.environ.get("GH_TOKEN"), "stdin": sys.stdin.read()}}
+with open({str(log_path)!r}, "a") as fh:
+    fh.write(json.dumps(record) + "\\n")
+if "--paginate" in sys.argv:
+    print("[[]]")
+else:
+    print(json.dumps({{"user": {{"login": "maintainer", "type": "User"}}, "author_association": "OWNER"}}))
+""")
+    task = {"repo": "owner/repo", "subject": "42", "run_id": "100"}
+    monkeypatch.setenv("GH_TOKEN", "bot-gh-token")
+    monkeypatch.setenv("AGENTIC_CI_TOKEN", "private-ci-pat")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_path))
+    worker.request_review(task, 91)
+    records = [json.loads(line) for line in log_path.read_text().splitlines()]
+    assert len(records) == 2
+    assert records[0]["gh_token"] == "bot-gh-token"
+    assert records[1]["gh_token"] == "private-ci-pat"
+    assert "private-ci-pat" not in " ".join(records[1]["argv"])
+    assert records[1]["argv"][:2] == ["api", "repos/owner/repo/issues/91/comments"]
+    assert json.loads(records[1]["stdin"]) == {
+        "body": "<!-- neurodesktop-agentic-review-request:100 -->\n@coderabbitai review"
+    }
+    assert capsys.readouterr().err == ""
+    assert not summary_path.exists()
+
+    for blank in (None, "   \n"):
+        if log_path.exists():
+            log_path.unlink()
+        if summary_path.exists():
+            summary_path.unlink()
+        if blank is None:
+            monkeypatch.delenv("AGENTIC_CI_TOKEN", raising=False)
+        else:
+            monkeypatch.setenv("AGENTIC_CI_TOKEN", blank)
+        worker.request_review(task, 91)
+        assert not log_path.exists()
+        captured = capsys.readouterr()
+        summary = summary_path.read_text()
+        for text in (captured.err, summary):
+            assert "AGENTIC_CI_TOKEN is unset" in text
+            assert "skipping @coderabbitai review" in text
+            assert "bot-gh-token" not in text
+
+
+@pytest.mark.parametrize("association", ["OWNER", "MEMBER", "COLLABORATOR"])
+def test_request_review_deduplicates_trusted_authors_and_rejects_untrusted_or_quoted(
+    worker, monkeypatch, association,
+):
+    task = {"repo": "owner/repo", "subject": "42", "run_id": "100"}
+    key = "<!-- neurodesktop-agentic-review-request:100 -->"
+    comments = [
+        {"user": {"login": "attacker"}, "body": key + "\nforged"},
+        {"user": {"login": "attacker"}, "author_association": "NONE", "body": key + "\nforged"},
+        {"user": {"login": "contributor"}, "author_association": "CONTRIBUTOR", "body": key + "\nforged"},
+        {"user": {"login": "maintainer"}, "author_association": association, "body": "Quoted\n" + key},
+        {"user": {"login": "github-actions[bot]"}, "body": "Quoted\n" + key},
+    ]
+    calls = []
+    monkeypatch.setattr(worker, "pages", lambda path: comments)
+    def api(path, payload, *, token=None):
+        calls.append((path, payload, token))
+        created = {
+            "user": {"login": "maintainer", "type": "User"},
+            "author_association": association,
+            "body": payload["body"],
+        }
+        comments.append(created)
+        return created
+    monkeypatch.setattr(worker, "api", api)
+    monkeypatch.setenv("AGENTIC_CI_TOKEN", "private-ci-pat")
+    worker.request_review(task, 91)
+    worker.request_review(task, 91)
+    assert len(calls) == 1
+    assert calls[0] == (
+        "repos/owner/repo/issues/91/comments",
+        {"body": key + "\n@coderabbitai review"},
+        "private-ci-pat",
+    )
+
+
+@pytest.mark.parametrize(("stderr_text", "expected_reason"), [
+    ("gh: Bad credentials (HTTP 401) private-secret-detail", "HTTP 401"),
+    ("gh: Resource not accessible by personal access token (HTTP 403) private-secret-detail", "HTTP 403"),
+    ("gh: Not Found (HTTP 404) private-secret-detail", "HTTP 404"),
+])
+def test_request_review_skips_with_warning_on_ci_token_auth_refusal(
+    worker, monkeypatch, tmp_path, capsys, stderr_text, expected_reason,
+):
+    log_path = tmp_path / "gh-calls.jsonl"
+    summary_path = tmp_path / "summary.md"
+    _install_fake_gh(tmp_path, monkeypatch, f"""
+import json, os, sys
+token = os.environ.get("GH_TOKEN")
+with open({str(log_path)!r}, "a") as fh:
+    fh.write(json.dumps({{"argv": sys.argv[1:], "gh_token": token}}) + "\\n")
+if "--paginate" in sys.argv:
+    print("[[]]")
+else:
+    sys.stderr.write({stderr_text!r} + "\\n")
+    sys.exit(1)
+""")
+    task = {"repo": "owner/repo", "subject": "42", "run_id": "100"}
+    monkeypatch.setenv("GH_TOKEN", "bot-gh-token")
+    monkeypatch.setenv("AGENTIC_CI_TOKEN", "private-ci-pat")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_path))
+    worker.request_review(task, 91)
+    records = [json.loads(line) for line in log_path.read_text().splitlines()]
+    assert [record["gh_token"] for record in records] == ["bot-gh-token", "private-ci-pat"]
+    captured = capsys.readouterr()
+    summary = summary_path.read_text()
+    for text in (captured.err, summary):
+        assert "AGENTIC_CI_TOKEN" in text
+        assert expected_reason in text
+        assert "skipping review request" in text
+        assert "private-secret-detail" not in text
+        assert "private-ci-pat" not in text
+
+
+@pytest.mark.parametrize("stderr_text", [
+    "gh: Internal Server Error (HTTP 500) private-ci-pat",
+    "gh: API rate limit exceeded (HTTP 403) private-ci-pat",
+    "gh: You have exceeded a secondary rate limit (HTTP 403) private-ci-pat",
+    "gh: You have triggered an abuse detection mechanism (HTTP 403) private-ci-pat",
+])
+def test_request_review_propagates_transient_and_rate_limit_ci_token_errors(
+    worker, monkeypatch, tmp_path, stderr_text,
+):
+    log_path = tmp_path / "gh-calls.jsonl"
+    _install_fake_gh(tmp_path, monkeypatch, f"""
+import json, os, sys
+token = os.environ.get("GH_TOKEN")
+with open({str(log_path)!r}, "a") as fh:
+    fh.write(json.dumps({{"gh_token": token}}) + "\\n")
+if "--paginate" in sys.argv:
+    print("[[]]")
+else:
+    sys.stderr.write({stderr_text!r} + "\\n")
+    sys.exit(1)
+""")
+    task = {"repo": "owner/repo", "subject": "42", "run_id": "100"}
+    monkeypatch.setenv("GH_TOKEN", "bot-gh-token")
+    monkeypatch.setenv("AGENTIC_CI_TOKEN", "private-ci-pat")
+    with pytest.raises(worker.CommandFailure) as failure:
+        worker.request_review(task, 91)
+    records = [json.loads(line) for line in log_path.read_text().splitlines()]
+    assert [record["gh_token"] for record in records] == ["bot-gh-token", "private-ci-pat"]
+    assert "private-ci-pat" not in str(failure.value)
+
+
+def test_request_review_warns_when_ci_token_posts_as_bot_account(worker, monkeypatch, tmp_path, capsys):
+    summary_path = tmp_path / "summary.md"
+    calls = []
+    monkeypatch.setattr(worker, "pages", lambda path: [])
+    def api(path, payload, *, token=None):
+        calls.append((path, payload, token))
+        return {"user": {"login": "ci-app[bot]", "type": "Bot"}, "body": payload["body"]}
+    monkeypatch.setattr(worker, "api", api)
+    monkeypatch.setenv("AGENTIC_CI_TOKEN", "private-ci-pat")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_path))
+    worker.request_review({"repo": "owner/repo", "subject": "42", "run_id": "100"}, 91)
+    assert len(calls) == 1
+    assert calls[0][2] == "private-ci-pat"
+    for text in (capsys.readouterr().err, summary_path.read_text()):
+        assert "bot account" in text
+        assert "private-ci-pat" not in text
+
+
+def test_publish_uses_ci_token_only_for_review_request_and_deduplicates_replay(
+    worker, proposal, publisher_api, credential_push, monkeypatch,
+):
+    task, output, repo, _ = proposal
+    _, _, original = publisher_api
+    recorded = []
+    def api(path, payload=None, *, token=None):
+        recorded.append((path, payload, token))
+        return original(path, payload, token=token)
+    monkeypatch.setattr(worker, "api", api)
+    monkeypatch.setenv("AGENTIC_CI_TOKEN", "private-test-token")
+    assert worker.publish(task, output, repo) == 91
+    assert worker.publish(task, output, repo) == 91
+    review_calls = [
+        (path, payload, token) for path, payload, token in recorded
+        if path.endswith("/comments") and "@coderabbitai review" in payload["body"]
+    ]
+    other_calls = [
+        (path, payload, token) for path, payload, token in recorded
+        if not (path.endswith("/comments") and "@coderabbitai review" in payload["body"])
+    ]
+    assert len(review_calls) == 1
+    assert review_calls[0][2] == "private-test-token"
+    assert other_calls and all(token is None for _, _, token in other_calls)
 
 
 def test_workflow_patch_seeds_base_and_retries_scoped_push(

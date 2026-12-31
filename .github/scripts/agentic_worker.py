@@ -49,6 +49,19 @@ PUSH_REFUSALS = (
     ("could not read Username", "the remote asked for other credentials; the token is probably invalid, expired, or revoked"),
     ("returned error: 403", "the remote returned HTTP 403; the token probably lacks write access"),
 )
+COMMENT_RATE_LIMIT_MARKERS = (
+    "rate limit",
+    "abuse detection",
+)
+# GitHub CLI output can echo credentials or headers, so a refused review-request
+# comment reports only these reasons before skipping the request.
+COMMENT_REFUSALS = (
+    ("HTTP 401", "the token is invalid, expired, or revoked (HTTP 401)"),
+    ("Bad credentials", "the token is invalid, expired, or revoked (HTTP 401)"),
+    ("HTTP 403", "the token lacks Issues or Pull requests write permission (HTTP 403)"),
+    ("Resource not accessible", "the token lacks Issues or Pull requests write permission (HTTP 403)"),
+    ("HTTP 404", "the repository or pull request is not accessible to the token (HTTP 404)"),
+)
 # Codex output can echo prompt content or masked credentials, so a failed
 # candidate run reports only allowlisted reasons and never raw subprocess text.
 CODEX_EXIT_REASONS = {
@@ -291,11 +304,14 @@ def git(*args, cwd=None):
     ).rstrip("\n")
 
 
-def api(path, payload=None, *, method="POST"):
+def api(path, payload=None, *, method="POST", token=None):
     args = ["gh", "api", path]
     if payload is not None:
         args += ["--method", method, "--input", "-"]
-    return json.loads(command(args, data=json.dumps(payload) if payload is not None else None))
+    env = {"GH_TOKEN": token} if token else None
+    return json.loads(command(
+        args, data=json.dumps(payload) if payload is not None else None, env=env,
+    ))
 
 
 def pages(path, *, key=None):
@@ -1133,16 +1149,73 @@ def cleanup(output):
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
 
 
+def comment_refusal_reason(failure):
+    output = _decode_stream(getattr(failure, "output", ""))
+    lowered = output.lower()
+    if any(marker in lowered for marker in COMMENT_RATE_LIMIT_MARKERS):
+        return None
+    return next((reason for text, reason in COMMENT_REFUSALS if text in output), None)
+
+
+def _trusted_comment_author(comment, *, allow_trusted_authors=False):
+    login = (comment.get("user") or {}).get("login")
+    if login == "github-actions[bot]":
+        return True
+    return allow_trusted_authors and comment.get("author_association") in TRUSTED_AUTHOR_ASSOCIATIONS
+
+
 def comment_once(task, body, *, number=None, purpose="result", key=None):
     repo = task["repo"]
     number = task["subject"] if number is None else number
     key = key or f"<!-- neurodesktop-agentic-{purpose}:{task['run_id']} -->"
     comments = pages(f"repos/{repo}/issues/{number}/comments?per_page=100")
     if not any(
-        c["user"]["login"] == "github-actions[bot]"
+        _trusted_comment_author(c)
         and (c.get("body") or "").split("\n")[0] == key for c in comments
     ):
         api(f"repos/{repo}/issues/{number}/comments", {"body": key + "\n" + body})
+
+
+def request_review(task, number):
+    token = os.environ.get("AGENTIC_CI_TOKEN", "").strip()
+    if not token:
+        warning = (
+            "Warning: AGENTIC_CI_TOKEN is unset; skipping @coderabbitai review "
+            "(CodeRabbit ignores bot review requests; request manually or configure a human user PAT)."
+        )
+        print(warning, file=sys.stderr)
+        step_summary(warning)
+        return
+    repo = task["repo"]
+    key = f"<!-- neurodesktop-agentic-review-request:{task['run_id']} -->"
+    comments = pages(f"repos/{repo}/issues/{number}/comments?per_page=100")
+    if any(
+        _trusted_comment_author(c, allow_trusted_authors=True)
+        and (c.get("body") or "").split("\n")[0] == key
+        for c in comments
+    ):
+        return
+    payload = {"body": key + "\n@coderabbitai review"}
+    try:
+        created = api(f"repos/{repo}/issues/{number}/comments", payload, token=token)
+    except CommandFailure as failure:
+        reason = comment_refusal_reason(failure)
+        if reason is None:
+            raise
+        warning = (
+            f"Warning: Could not post @coderabbitai review with AGENTIC_CI_TOKEN: {reason}; "
+            "skipping review request (request manually after updating the token)."
+        )
+        print(warning, file=sys.stderr)
+        step_summary(warning)
+        return
+    if isinstance(created, dict) and (created.get("user") or {}).get("type") == "Bot":
+        warning = (
+            "Warning: AGENTIC_CI_TOKEN posted the @coderabbitai review comment as a bot account; "
+            "CodeRabbit ignores bot review requests. Use a human user PAT."
+        )
+        print(warning, file=sys.stderr)
+        step_summary(warning)
 
 
 def validation_evidence(result, validation):
@@ -1173,6 +1246,7 @@ def complete_publication(task, pr, result, workspace, validation):
         revision = git("rev-parse", "HEAD", cwd=workspace)
         comment_once(task, f"Review revision: `{revision}`\n\n{result['body']}"
                      + validation_evidence(result, validation), key=review_marker(task))
+    request_review(task, number)
     return number
 
 

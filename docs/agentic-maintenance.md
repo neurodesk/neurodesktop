@@ -201,9 +201,18 @@ There is no separate report-only package radar that stops before an update PR.
 ## Review and validation
 
 CodeRabbit does not review automatically and ignores bot-authored review
-requests, so the publisher does not post `@coderabbitai review`. When a
-maintainer manually requests a review with `@coderabbitai review` on a
-generated PR, CodeRabbit's review activity triggers
+requests, so the publisher never posts `@coderabbitai review` with `GH_TOKEN`.
+When `AGENTIC_CI_TOKEN` is configured as a human user's fine-grained PAT with
+`Pull requests: write` (or `Issues: write`), the publisher uses it to post
+`@coderabbitai review` on each generated PR so CodeRabbit starts a review. If
+`AGENTIC_CI_TOKEN` is unset or refused for authentication or permissions
+(HTTP 401/403/404, excluding rate limits), the publisher writes a safe warning
+to stderr and the step summary and skips posting instead of leaving a dead bot
+comment. Review-request deduplication recognizes `github-actions[bot]` and
+trusted repository authors (`OWNER`, `MEMBER`, `COLLABORATOR`) with the exact
+first-line marker. When CodeRabbit reviews a generated PR (via
+`AGENTIC_CI_TOKEN` or a maintainer's manual `@coderabbitai review` comment),
+CodeRabbit's review activity triggers
 [`agentic-review.yml`](../.github/workflows/agentic-review.yml), which collects
 feedback for the existing PR. The worker checks each finding against the
 current head, applies accepted fixes together, validates them, and updates the
@@ -268,7 +277,7 @@ roles. They are GitHub credentials, not OpenAI model API keys.
 | Secret | Repository permissions | Hosted publisher use |
 | --- | --- | --- |
 | `AGENTIC_PUSH_TOKEN` | Contents: write; Workflows: write | Push initial and review patches, including proposed workflow changes |
-| `AGENTIC_CI_TOKEN` | Contents: write | Push an empty commit after publication to trigger ordinary PR CI |
+| `AGENTIC_CI_TOKEN` | Contents: write; Pull requests: write (or Issues: write) | Push an empty commit after publication to trigger ordinary PR CI and post `@coderabbitai review` as a user account |
 
 Scope a fine-grained token to this repository and the listed permissions.
 Never pass either token into the Codex or validation container. The default
@@ -283,7 +292,12 @@ review those changes before running their checks. This prevents a proposed
 workflow from immediately executing through the more capable push token.
 
 For ordinary code changes, `AGENTIC_CI_TOKEN` triggers CI without changing the
-PR author. With only `GITHUB_TOKEN`, PR CI can wait for a maintainer to select
+PR author and also posts the `@coderabbitai review` comment from a human user
+account so CodeRabbit honors the request on `github-actions[bot]` draft PRs.
+If `AGENTIC_CI_TOKEN` is unset or lacks `Pull requests: write` (or
+`Issues: write`), the publisher writes a step-summary warning and skips posting
+rather than leaving an ignored bot comment, so draft publication still succeeds.
+With only `GITHUB_TOKEN`, PR CI can wait for a maintainer to select
 **Approve workflows to run**. GitHub suppresses other token-generated events
 such as ordinary pushes.
 [GitHub workflow triggering](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
@@ -324,7 +338,11 @@ contain credentials, so confirm the reason before you change anything:
   repository, and permissions in its owner's GitHub settings. Replace an expired
   or revoked token and update the repository secret. Check both tokens:
   `AGENTIC_CI_TOKEN` is used only after the patch is pushed, so its failure
-  appears after the PR exists.
+  appears after the PR exists. If the publisher's step summary warns that
+  `AGENTIC_CI_TOKEN` skipped the CodeRabbit review request (or posted as a bot
+  account), grant `Pull requests: write` (or `Issues: write`) on a human user's
+  fine-grained PAT for future runs, then post `@coderabbitai review` manually
+  from a human account on the affected PR.
 - `GH_TOKEN` is the job's built-in `GITHUB_TOKEN`, not a repository secret. Check
   the publish job's `permissions` and the repository's Actions and branch rules.
 
