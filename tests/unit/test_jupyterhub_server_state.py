@@ -114,10 +114,14 @@ sed -n "${calls}p" "$CURL_STUB_MODELS"
 """
 
 
-def _step_script(name):
+def _step(name):
     workflow = yaml.safe_load(WORKFLOW.read_text())
     steps = workflow["jobs"]["test-jupyterhub"]["steps"]
-    return next(step["run"] for step in steps if step.get("name") == name)
+    return next(step for step in steps if step.get("name") == name)
+
+
+def _step_script(name):
+    return _step(name)["run"]
 
 
 def _run_step(tmp_path, name, models, **env_overrides):
@@ -281,3 +285,177 @@ def test_server_steps_use_the_state_helper_instead_of_json_substrings():
         assert "bash .github/workflows/jupyterhub_server_state.sh || true" in script
         assert '\\"server\\":' not in script
         assert '\\"ready\\": true' not in script
+
+
+def _run_report_step(**env_overrides):
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {
+            "START_SERVER_OUTCOME",
+            "RUN_TESTS_OUTCOME",
+            "STOP_SERVER_OUTCOME",
+            "BASIC_TESTS_PASSED",
+            "TOTAL_BASIC_TESTS",
+            "FSL_TESTS_PASSED",
+            "TOTAL_FSL_TESTS",
+        }
+    }
+    env.update(env_overrides)
+    return subprocess.run(
+        ["bash", "-e", "-c", _step_script("Generate Test Report")],
+        cwd=repo_path("."),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def test_generate_test_report_wires_step_outcomes_through_env():
+    assert _step("Start JupyterHub Server").get("id") == "start_server"
+    assert _step("Test Terminal and FSL Functionality").get("id") == "run_tests"
+    assert _step("Stop JupyterHub Server").get("id") == "stop_server"
+
+    report_step = _step("Generate Test Report")
+    assert report_step.get("env") == {
+        "START_SERVER_OUTCOME": "${{ steps.start_server.outcome }}",
+        "RUN_TESTS_OUTCOME": "${{ steps.run_tests.outcome }}",
+        "STOP_SERVER_OUTCOME": "${{ steps.stop_server.outcome }}",
+    }
+    assert "${{" not in report_step["run"]
+
+
+def test_generate_test_report_passes_when_all_completed_tests_pass():
+    result = _run_report_step(
+        START_SERVER_OUTCOME="success",
+        RUN_TESTS_OUTCOME="success",
+        STOP_SERVER_OUTCOME="success",
+        BASIC_TESTS_PASSED="3",
+        TOTAL_BASIC_TESTS="3",
+        FSL_TESTS_PASSED="2",
+        TOTAL_FSL_TESTS="2",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "- Server Management: ✅" in result.stdout
+    assert "- Basic Terminal Tests: 3/3 ✅" in result.stdout
+    assert "- FSL Functionality Tests: 2/2 ✅" in result.stdout
+    assert "- Server Cleanup: ✅" in result.stdout
+    assert "Overall: 5/5 tests passed" in result.stdout
+    assert "ALL TESTS PASSED!" in result.stdout
+
+
+def test_generate_test_report_fails_when_completed_functional_tests_fail():
+    result = _run_report_step(
+        START_SERVER_OUTCOME="success",
+        RUN_TESTS_OUTCOME="success",
+        STOP_SERVER_OUTCOME="success",
+        BASIC_TESTS_PASSED="3",
+        TOTAL_BASIC_TESTS="3",
+        FSL_TESTS_PASSED="1",
+        TOTAL_FSL_TESTS="2",
+    )
+
+    assert result.returncode == 1
+    assert "- Server Management: ✅" in result.stdout
+    assert "- Basic Terminal Tests: 3/3 ✅" in result.stdout
+    assert "- FSL Functionality Tests: 1/2 ❌" in result.stdout
+    assert "- Server Cleanup: ✅" in result.stdout
+    assert "Overall: 4/5 tests passed" in result.stdout
+    assert "Some tests failed" in result.stdout
+
+
+def test_generate_test_report_preserves_start_failure_without_secondary_failure():
+    # Issues #1471 and #1623: when Start JupyterHub Server times out in
+    # pending:spawn, Test Terminal and FSL Functionality is skipped.
+    result = _run_report_step(
+        START_SERVER_OUTCOME="failure",
+        RUN_TESTS_OUTCOME="skipped",
+        STOP_SERVER_OUTCOME="success",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "- Server Management: ❌ (failure)" in result.stdout
+    assert "- Server Management: ✅" not in result.stdout
+    assert "- Basic Terminal Tests: not completed (skipped)" in result.stdout
+    assert "- FSL Functionality Tests: not completed (skipped)" in result.stdout
+    assert "- Server Cleanup: ✅" in result.stdout
+    assert "0/3" not in result.stdout
+    assert "0/2" not in result.stdout
+    assert "0/5" not in result.stdout
+    assert "ALL TESTS PASSED!" not in result.stdout
+
+
+def test_generate_test_report_preserves_earlier_setup_or_terminal_failure():
+    pre_start = _run_report_step(
+        START_SERVER_OUTCOME="skipped",
+        RUN_TESTS_OUTCOME="skipped",
+        STOP_SERVER_OUTCOME="success",
+    )
+    assert pre_start.returncode == 0, pre_start.stderr
+    assert "- Server Management: ⏭️ (skipped)" in pre_start.stdout
+    assert "- Basic Terminal Tests: not completed (skipped)" in pre_start.stdout
+    assert "- FSL Functionality Tests: not completed (skipped)" in pre_start.stdout
+
+    terminal_failure = _run_report_step(
+        START_SERVER_OUTCOME="success",
+        RUN_TESTS_OUTCOME="failure",
+        STOP_SERVER_OUTCOME="success",
+    )
+    assert terminal_failure.returncode == 0, terminal_failure.stderr
+    assert "- Server Management: ✅" in terminal_failure.stdout
+    assert "- Basic Terminal Tests: not completed (failure)" in terminal_failure.stdout
+    assert "- FSL Functionality Tests: not completed (failure)" in terminal_failure.stdout
+
+
+def test_generate_test_report_handles_cleanup_failure_without_claiming_all_passed():
+    result = _run_report_step(
+        START_SERVER_OUTCOME="success",
+        RUN_TESTS_OUTCOME="success",
+        STOP_SERVER_OUTCOME="failure",
+        BASIC_TESTS_PASSED="3",
+        TOTAL_BASIC_TESTS="3",
+        FSL_TESTS_PASSED="2",
+        TOTAL_FSL_TESTS="2",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "- Server Cleanup: ❌ (failure)" in result.stdout
+    assert "ALL TESTS PASSED!" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    "env_overrides",
+    [
+        {
+            "START_SERVER_OUTCOME": "success",
+            "RUN_TESTS_OUTCOME": "success",
+            "STOP_SERVER_OUTCOME": "success",
+        },
+        {
+            "START_SERVER_OUTCOME": "success",
+            "RUN_TESTS_OUTCOME": "success",
+            "STOP_SERVER_OUTCOME": "success",
+            "BASIC_TESTS_PASSED": "3",
+            "TOTAL_BASIC_TESTS": "0",
+            "FSL_TESTS_PASSED": "2",
+            "TOTAL_FSL_TESTS": "2",
+        },
+        {
+            "START_SERVER_OUTCOME": "success",
+            "RUN_TESTS_OUTCOME": "success",
+            "STOP_SERVER_OUTCOME": "success",
+            "BASIC_TESTS_PASSED": "4",
+            "TOTAL_BASIC_TESTS": "3",
+            "FSL_TESTS_PASSED": "1",
+            "TOTAL_FSL_TESTS": "2",
+        },
+        {},
+    ],
+)
+def test_generate_test_report_fails_closed_on_missing_or_invalid_inputs(env_overrides):
+    result = _run_report_step(**env_overrides)
+    assert result.returncode == 1
+    assert "ALL TESTS PASSED!" not in result.stdout

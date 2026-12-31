@@ -727,7 +727,7 @@ non-obvious tiers protect.
 | CVMFS inventory health | `pytest tests/unit/test_cvmfs_mount_check.py tests/unit/test_cvmfs_inventory_check.py` | Live mirror workflow |
 | Object-storage inventory health | `pytest tests/unit/test_objectstorage_check.py` | Live `Test Objectstorage` workflow |
 | FSL course archive download | `pytest tests/unit/test_fsl_course_download.py tests/unit/test_report_workflow_failure.py` | Live `Test FSL course download` workflow |
-| Nightly JupyterHub probe (terminal creation, FSL commands) | `pytest tests/unit/test_jupyter_terminal_creation.py tests/unit/test_github_workflows.py` | Live `JupyterHub API Testing` workflow |
+| Nightly JupyterHub probe (server lifecycle, terminal creation, FSL commands) | `pytest tests/unit/test_jupyterhub_server_state.py tests/unit/test_jupyter_terminal_creation.py tests/unit/test_github_workflows.py` | Live `JupyterHub API Testing` workflow |
 | Lmod extension listing default | `pytest tests/unit/test_lmod_extensions.py` | `pytest /opt/tests/test_lmod_avail_extensions.py` |
 | Lmod cache warm-up | `pytest tests/unit/test_warm_module_cache.py` | `pytest /opt/tests/test_lmod_cache_warmup.py` |
 | Interactive module banner | `pytest tests/unit/test_module_banner.py` | — |
@@ -1357,6 +1357,16 @@ not end the wait. Ten minutes of `pending:spawn` is the backstop for a spawn the
 Hub never resolves. Cleanup repeats the stop request while a timed-out spawn is
 still pending. The unit tier runs both workflow steps against a stubbed `curl`
 and `sleep`.
+
+`Generate Test Report` receives the step outcomes of `Start JupyterHub Server`,
+`Test Terminal and FSL Functionality`, and `Stop JupyterHub Server` through
+environment variables. When startup or another earlier step fails or is
+cancelled, it reports the actual lifecycle outcomes, marks functional tests as
+not completed instead of `0/5`, and exits zero so the earlier step stays the
+sole authoritative failure. When `Test Terminal and FSL Functionality` succeeds,
+it requires valid test counts and exits non-zero if any test failed or counts
+are missing. Checkout tests in `tests/unit/test_jupyterhub_server_state.py`
+execute the report step across these paths.
 
 The FSL notebook workflow records whether startup reached a valid Hub state
 before it can stop or spawn a server. Startup uses the shared Hub state
