@@ -151,6 +151,21 @@ def test_times_out_quietly_when_server_never_answers(tmp_path):
     assert "Neurodesktop is ready" not in output
 
 
+@pytest.mark.parametrize("bad_wait", ["invalid", "-1", "9" * 32])
+def test_invalid_max_wait_exits_instead_of_leaving_an_endless_watcher(
+    tmp_path, bad_wait
+):
+    code, output = _run_watcher(
+        tmp_path / "runtime",
+        env={"NEURODESKTOP_ACCESS_URL_MAX_WAIT": bad_wait},
+        timeout=3,
+    )
+    assert code == 0
+    assert "must be an integer from 0 to 999999" in output
+    assert "integer expression expected" not in output
+    assert "Neurodesktop is ready" not in output
+
+
 def test_before_notebook_launches_watcher_in_background():
     content = BEFORE_NOTEBOOK.read_text()
     assert "/opt/neurodesktop/print_access_url.sh &" in content

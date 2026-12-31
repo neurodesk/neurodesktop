@@ -4,7 +4,7 @@ description: Reference for runtime environment variables and Dockerfile build
   arguments supported by Neurodesktop
 parent: index.md
 status: current
-last-reviewed: "2026-12-27"
+last-reviewed: "2026-12-31"
 ---
 
 # Environment Variables
@@ -173,7 +173,9 @@ for RDP initialization and VS Code isolation.
   extension startup logs). The banner reads only numeric
   `jpserver-<pid>.json` files, excluding the MCP server's runtime file
 - `NEURODESKTOP_ACCESS_URL_MAX_WAIT`: seconds `print_access_url.sh` waits for
-  the Jupyter server to answer before giving up; defaults to `180`
+  the Jupyter server to answer before giving up; defaults to `180`. Values must
+  be integers from `0` to `999999`; an invalid value makes the watcher warn and
+  exit without printing a link rather than leaving an unbounded background task
 - `NEURODESKTOP_ACCESS_URL_SETTLE`: seconds `print_access_url.sh` waits after
   the server answers so the banner lands after the startup log burst;
   defaults to `3`
