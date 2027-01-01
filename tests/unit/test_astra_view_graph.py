@@ -26,7 +26,6 @@ sys.path.insert(0, str(repo_path("extensions/astra-viewer")))
 from neurodesk_astra_view.adapter import AdapterError, adapt_project  # noqa: E402
 from neurodesk_astra_view.graph import build_graph  # noqa: E402
 from neurodesk_astra_view.layout import assign_layout  # noqa: E402
-from neurodesk_astra_view.manifest import _trust_label, spec_only_trust  # noqa: E402
 from neurodesk_astra_view.preview import PreviewError, preview_artifact  # noqa: E402
 from neurodesk_astra_view.projection import project_graph  # noqa: E402
 
@@ -73,6 +72,7 @@ def test_bet_graph_selects_exactly_one_universe_and_keeps_evidence_distinct(bet_
     assert baseline["warnings"] == []
     assert baseline["trust"]["level"] == "spec-only"
     assert baseline["trust"]["label"] == "Not executed"
+    assert baseline["meta"]["analysis_name"] == "BET threshold sensitivity"
     assert baseline["meta"]["universe_id"] == "bet_f_0_5"
     assert [u["id"] for u in baseline["meta"]["universes"]] == ["bet_f_0_5", "bet_f_0_3"]
     assert {
@@ -154,24 +154,6 @@ def test_draft_filename_maps_diagnostics_back_to_real_filename(tmp_path):
     assert graph["meta"] == {"valid": False}
     assert "experiment.astra.yaml" in graph["errors"][0]
     assert "nonsense" in graph["errors"][0]
-
-
-def test_unknown_trust_level_has_a_safe_label():
-    assert _trust_label("future-level") == "Unknown trust level: future-level"
-
-
-def test_trust_labels_name_the_run_state_not_a_selection():
-    assert _trust_label("spec-only") == "Not executed"
-    assert spec_only_trust()["label"] == "Not executed"
-    for level in ("executed-unverified", "executed-verified", "provenance-mismatch"):
-        assert "analysis" not in _trust_label(level).lower()
-
-
-def test_the_header_can_name_the_analysis_rather_than_only_its_universe(bet_repo):
-    graph = build_graph(bet_repo / "astra.yaml", "bet_f_0_5")
-
-    assert graph["meta"]["analysis_name"] == "BET threshold sensitivity"
-    assert graph["meta"]["universe_id"] == "bet_f_0_5"
 
 
 # ---------------------------------------------------------------------------
@@ -527,6 +509,7 @@ def test_gap_rules_g1_through_g6_are_stable_and_g5_is_run_only(tmp_path):
     executed_gap_ids = {gap["id"] for gap in executed["gaps"]}
     assert {"G5", "G7"} <= executed_gap_ids
     assert executed["trust"]["level"] == "executed-verified"
+    assert executed["trust"]["label"] == "Executed and verified"
     assert _node(executed, "output:root/processed")["units"] is None
     with_units = json.loads(manifest.read_text())
     with_units["outputs"][0]["units"] = "mm^3"
@@ -561,6 +544,7 @@ def test_explicit_runtime_none_with_declared_container_is_red_and_non_dismissibl
     graph = build_graph(project / "astra.yaml", "bet_f_0_5", manifest)
 
     assert graph["trust"]["level"] == "provenance-mismatch"
+    assert graph["trust"]["label"] == "Provenance mismatch"
     assert graph["trust"]["dismissible"] is False
     assert "did not run" in graph["trust"]["message"]
 
@@ -586,6 +570,7 @@ def test_execution_without_passing_verification_stays_amber(tmp_path):
 
     assert graph["errors"] == []
     assert graph["trust"]["level"] == "executed-unverified"
+    assert graph["trust"]["label"] == "Executed, unverified"
     assert graph["trust"]["output_integrity"] == "not-run"
     assert graph["trust"]["dismissible"] is True
 

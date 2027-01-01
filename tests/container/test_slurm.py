@@ -81,11 +81,19 @@ def test_slurm_setup_when_enabled():
     )
 
 
-def test_munge_credential_generation():
-    """Verify MUNGE credential generation works for current user."""
+def test_munge_round_trip():
+    """A credential issued to the notebook user must decode to its original payload."""
     _skip_if_slurm_not_expected()
-    code, output = run_cmd("munge -n")
-    assert code == 0, f"MUNGE credential generation failed: {output}"
+    payload = b"neurodesktop job submission\n"
+    credential = subprocess.run(
+        ["munge"], input=payload, capture_output=True, timeout=10, check=True,
+    ).stdout
+    decoded = subprocess.run(
+        ["unmunge", "--metadata=/dev/null"], input=credential,
+        capture_output=True, timeout=10, check=True,
+    )
+    assert decoded.stdout == payload
+
 
 def test_node_state():
     """Verify the compute node is healthy."""
@@ -112,12 +120,19 @@ def test_node_state():
     invalid_states = ["UNKNOWN", "DOWN", "DRAIN", "FAIL", "NOT_RESPONDING"]
     assert not any(iv in state for iv in invalid_states), f"Node state is unhealthy: {state}"
 
-def test_srun_smoke_test():
-    """Verify srun can execute a basic command."""
+def test_srun_launches_one_task_as_notebook_user():
     _skip_if_slurm_not_expected()
-    partition_name = os.environ.get("NEURODESKTOP_SLURM_PARTITION", "neurodesktop")
-    code, output = run_cmd(f"srun -I20 -N1 -n1 -p {partition_name} /bin/hostname")
-    assert code == 0, f"srun smoke test failed: {output}"
+    partition = os.environ.get("NEURODESKTOP_SLURM_PARTITION", "neurodesktop")
+    result = subprocess.run(
+        ["srun", "-I20", "-N1", "-n1", "-p", partition, "/bin/bash", "-ec",
+         'echo "$SLURM_JOB_ID"; echo "$SLURM_PROCID"; id -u; hostname -s'],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    job_id, rank, uid, node = result.stdout.splitlines()
+    assert job_id.isdigit() and int(job_id) > 0
+    assert (rank, uid, node) == ("0", str(os.geteuid()), os.uname().nodename.split(".")[0])
+
 
 def test_sbatch_completes_and_writes_output(tmp_path):
     """Submission alone cannot detect a broken batch execution environment."""

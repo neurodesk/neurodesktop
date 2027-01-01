@@ -29,7 +29,7 @@ def _source_environment(home=None, apptainer_home=None):
 
     command = (
         f"source {shlex.quote(str(ENV_SCRIPT))} >/dev/null 2>&1; "
-        f'printf "%s" "${{APPTAINER_HOME-{UNSET}}}"'
+        f"""bash -c 'printf "%s" "${{APPTAINER_HOME-{UNSET}}}"'"""
     )
     result = subprocess.run(
         ["bash", "-c", command],
@@ -43,27 +43,15 @@ def _source_environment(home=None, apptainer_home=None):
     return result.stdout
 
 
-def test_existing_home_defaults_apptainer_home(tmp_path):
-    assert _source_environment(home=tmp_path) == str(tmp_path)
+@pytest.mark.parametrize("initial", [None, "", "/custom/apptainer home"])
+def test_child_receives_explicit_or_default_home(tmp_path, initial):
+    home = tmp_path / "notebook home"
+    home.mkdir()
+    assert _source_environment(home=home, apptainer_home=initial) == (initial or str(home))
 
 
-def test_explicit_apptainer_home_is_preserved(tmp_path):
-    explicit_home = "/custom/apptainer-home"
-
-    assert (
-        _source_environment(home=tmp_path, apptainer_home=explicit_home)
-        == explicit_home
-    )
-
-
-def test_empty_apptainer_home_defaults_to_home(tmp_path):
-    assert _source_environment(home=tmp_path, apptainer_home="") == str(tmp_path)
-
-
-@pytest.mark.parametrize("home", [None, ""])
-def test_missing_home_does_not_set_apptainer_home(home):
-    assert _source_environment(home=home) == UNSET
-
-
-def test_non_directory_home_does_not_set_apptainer_home(tmp_path):
-    assert _source_environment(home=tmp_path / "missing") == UNSET
+def test_child_does_not_inherit_an_unusable_home(tmp_path):
+    invalid = tmp_path / "ordinary file"
+    invalid.touch()
+    for home in (None, "", tmp_path / "missing", invalid):
+        assert _source_environment(home=home) == UNSET, home

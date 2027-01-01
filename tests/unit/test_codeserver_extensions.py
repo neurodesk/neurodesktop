@@ -1,6 +1,8 @@
 import json
 import os
+import shlex
 import subprocess
+import sys
 
 from testlib import resolve_source
 
@@ -12,25 +14,41 @@ def _startup_script_path():
     )
 
 
-def test_default_codeserver_extensions_include_expected_tools():
-    """Verify the startup script installs the expected default code-server tools."""
-    script = _startup_script_path().read_text(encoding="utf-8")
-
-    expected_extensions = [
-        "ms-python.python",
-        "ms-toolsai.jupyter",
-        "ReprEng.csv",
-    ]
-
-    for extension_id in expected_extensions:
-        assert f'ensure_codeserver_extension "{extension_id}"' in script
-
-
-def test_startup_script_prunes_extension_bloat_and_vsix_trash():
-    """Verify startup runs obsolete extension pruning and clears VSIX install trash."""
-    script = _startup_script_path().read_text(encoding="utf-8")
-    assert "code_server_ready.py --prune-extensions" in script
-    assert "code_server_ready.py --prune-vsix-trash" in script
+def test_startup_prunes_obsolete_extensions_and_installs_only_missing_tools(tmp_path):
+    script = _startup_script_path().read_text()
+    functions = script[script.index("ensure_codeserver_extension() {"):
+                       script.index("ensure_codeserver_extensions_after_jupyter() {")]
+    cleaner = resolve_source("/opt/neurodesktop/code_server_ready.py", "config/jupyter/code_server_ready.py")
+    functions = functions.replace("/opt/neurodesktop/code_server_ready.py", shlex.quote(str(cleaner)))
+    functions = functions.replace("/usr/bin/python3", shlex.quote(sys.executable))
+    data = tmp_path / ".local/share/code-server"
+    extensions = data / "extensions"
+    obsolete = extensions / "ms-python.python-0.1.0"
+    obsolete.mkdir(parents=True)
+    (extensions / ".obsolete").write_text(json.dumps({obsolete.name: True}))
+    existing = extensions / "openai.chatgpt-1.0.0"
+    existing.mkdir()
+    trash = data / "CachedExtensionVSIXs/.trash"
+    trash.mkdir(parents=True)
+    # Model a successful install including the discarded VSIX that code-server leaves.
+    installer = tmp_path / "code-server"
+    installer.write_text("""#!/bin/bash
+set -eu
+test "$1" = --install-extension
+echo "$2" >> "$HOME/installs"
+touch "$HOME/.local/share/code-server/CachedExtensionVSIXs/.trash/$2.vsix"
+mkdir "$HOME/.local/share/code-server/extensions/$2-1.0.0"
+""")
+    installer.chmod(0o755)
+    env = dict(os.environ, HOME=str(tmp_path), STARTUP_STATE_DIR=str(tmp_path),
+               PATH=f"{tmp_path}:{os.environ['PATH']}", XDG_DATA_HOME="")
+    subprocess.run(["bash", "-c", functions + "\nensure_codeserver_extensions"],
+                   env=env, check=True, timeout=30)
+    installed = (tmp_path / "installs").read_text().splitlines()
+    assert {"ms-python.python", "ms-toolsai.jupyter", "ReprEng.csv"} <= set(installed)
+    assert existing.is_dir() and "openai.chatgpt" not in installed
+    assert not obsolete.exists()
+    assert not list(trash.glob("*.vsix"))
 
 
 def test_codeserver_extension_install_waits_for_jupyter(tmp_path):
@@ -140,17 +158,6 @@ def test_codeserver_extension_install_recovers_after_interrupted_startup(tmp_pat
     assert not order_log.exists()
 
 
-def test_default_vscode_settings_disable_extension_auto_updates():
-    """Verify default code-server settings disable background extension auto-updates."""
-    settings_path = resolve_source(
-        "/opt/jovyan_defaults/.local/share/code-server/User/settings.json",
-        "config/vscode/settings.json",
-    )
-    settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    assert settings["extensions.autoUpdate"] is False
-    assert settings["extensions.autoCheckUpdates"] is False
-
-
 def test_restore_defaults_preserves_existing_codeserver_settings(tmp_path):
     """Verify restore_home_defaults.sh seeds code-server settings only when missing."""
     restore_script = resolve_source(
@@ -168,15 +175,8 @@ def test_restore_defaults_preserves_existing_codeserver_settings(tmp_path):
     seed_dest.write_text(seed_src.read_text(encoding="utf-8"), encoding="utf-8")
 
     home_dir = tmp_path / "home"
+    home_dir.mkdir()
     user_settings = home_dir / ".local" / "share" / "code-server" / "User" / "settings.json"
-    user_settings.parent.mkdir(parents=True)
-    user_settings.write_text(
-        json.dumps({"editor.fontSize": 18, "extensions.autoUpdate": True}),
-        encoding="utf-8",
-    )
-    os.utime(user_settings, (1_700_000_000, 1_700_000_000))
-    os.utime(seed_dest, (1_800_000_000, 1_800_000_000))
-
     patched = restore_script.read_text(encoding="utf-8").replace(
         'DEFAULTS_DIR="/opt/jovyan_defaults"', f'DEFAULTS_DIR="{defaults_dir}"'
     )
@@ -185,5 +185,13 @@ def test_restore_defaults_preserves_existing_codeserver_settings(tmp_path):
     env = dict(os.environ, HOME=str(home_dir), NB_USER="jovyan")
     subprocess.run(["bash", str(runner)], env=env, check=True)
 
+    seeded = json.loads(user_settings.read_text())
+    assert seeded["extensions.autoUpdate"] is False
+    assert seeded["extensions.autoCheckUpdates"] is False
+
+    user_settings.write_text(json.dumps({"editor.fontSize": 18, "extensions.autoUpdate": True}))
+    os.utime(user_settings, (1_700_000_000, 1_700_000_000))
+    os.utime(seed_dest, (1_800_000_000, 1_800_000_000))
+    subprocess.run(["bash", str(runner)], env=env, check=True)
     final = json.loads(user_settings.read_text(encoding="utf-8"))
     assert final == {"editor.fontSize": 18, "extensions.autoUpdate": True}

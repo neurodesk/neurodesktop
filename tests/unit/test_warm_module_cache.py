@@ -216,6 +216,49 @@ def test_warms_system_cache_invalidates_existing_user_cache_and_warms_terse(tmp_
     assert (existing_user_cache / "invalidated").is_file()
 
 
+def test_shell_switches_between_offline_and_mounted_modules(tmp_path):
+    """A fresh source must replace stale paths, even in an initialized shell."""
+    local = tmp_path / "local store"
+    offline = local / "modules"
+    offline.mkdir(parents=True)
+    root = tmp_path / "repo"
+    modules = root / "neurodesk-modules"
+    script = tmp_path / "environment_variables.sh"
+    script.write_text(
+        _source("environment_variables.sh").read_text()
+        .replace("/cvmfs/neurodesk.ardc.edu.au/", f"{root}/")
+    )
+
+    # Only the mount location is redirected. Each child sees the exported
+    # environment a newly launched tool would inherit.
+    result = subprocess.run(
+        ["bash", "-ec", """
+        report() {
+            source "$1" >/dev/null
+            bash -c 'printf "%s|%s\\n" "$CVMFS_DISABLE" "$MODULEPATH"'
+        }
+        report "$1"
+        mkdir -p "$2/mri" "$2/atlas"
+        report "$1"
+        rmdir "$2/mri" "$2/atlas"
+        report "$1"
+        """, "bash", str(script), str(modules)],
+        env={
+            "PATH": os.environ["PATH"], "HOME": str(tmp_path), "USER": "jovyan",
+            "NEURODESKTOP_LOCAL_CONTAINERS": str(local), "MODULEPATH": "/stale",
+            "CVMFS_DISABLE": "false", "LC_ALL": "C",
+        },
+        capture_output=True, text=True, timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        f"true|{offline}/",
+        f"false|{offline}/:{modules}/atlas:{modules}/mri",
+        f"true|{offline}/",
+    ]
+
+
 def test_environment_variables_wires_and_cleans_lmod_rc(tmp_path):
     cvmfs_root = tmp_path / "cvmfs" / "neurodesk.ardc.edu.au"
     cvmfs_modules = cvmfs_root / "neurodesk-modules"

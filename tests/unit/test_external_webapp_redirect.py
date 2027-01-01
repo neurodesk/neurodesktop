@@ -14,8 +14,8 @@ fallback into an unsafe or broken redirect response. The handler must then emit
 a ``302`` redirecting to the validated target, ignoring the request path.
 """
 
-import io
-from types import SimpleNamespace
+from http.client import HTTPConnection
+from http.server import HTTPServer
 
 import pytest
 
@@ -30,44 +30,40 @@ def _load_redirect_module():
     )
 
 
-def _make_handler(module):
-    """A RedirectHandler whose low-level ``send_*`` methods are recorded.
-
-    ``BaseHTTPRequestHandler.send_response`` logs the request line and touches
-    the socket; we only care about the status code and headers the redirect
-    path emits, so override those three methods on a subclass instance.
-    """
-
-    class _RecordingHandler(module.RedirectHandler):
-        def __init__(self):
-            self.responses = []
-            self.headers = []
-            self.ended = False
-
-        def send_response(self, code):
-            self.responses.append(code)
-
-        def send_header(self, name, value):
-            self.headers.append((name, value))
-
-        def end_headers(self):
-            self.ended = True
-
-    return _RecordingHandler()
-
-
-@pytest.mark.parametrize(
-    "url",
-    [
-        "https://calmar.neurodesk.org/",
-        "http://localhost:8080/path?q=1",
-        "HTTPS://example.org/path",
-    ],
-)
-def test_validate_url_accepts_absolute_http_urls(url):
+@pytest.mark.parametrize("method,target", [
+    ("GET", "https://calmar.neurodesk.org/?x=1&y=2"),
+    ("HEAD", "http://localhost:8080/path?q=1"),
+    ("GET", "HTTPS://example.org/path"),
+])
+def test_proxy_request_redirects_only_to_the_configured_target(monkeypatch, method, target):
     module = _load_redirect_module()
-    # Should not raise SystemExit for valid absolute http(s) URLs.
-    module.validate_url(url)
+    monkeypatch.setattr("sys.argv", ["redirect", "--url", target, "--port", "8090"])
+
+    responses = []
+
+    class OneRequest(HTTPServer):
+        def __init__(self, address, handler):
+            assert address == ("127.0.0.1", 8090)
+            # Let the OS reserve a free port instead of competing for 8090.
+            super().__init__((address[0], 0), handler)
+
+        def serve_forever(self):
+            with self:
+                self.timeout = 5
+                client = HTTPConnection(*self.server_address, timeout=5)
+                try:
+                    client.request(method, "/../../other?next=https://other.invalid/")
+                    self.handle_request()
+                    with client.getresponse() as response:
+                        responses.append(
+                            (response.status, response.headers.get_all("Location"), response.read())
+                        )
+                finally:
+                    client.close()
+
+    monkeypatch.setattr(module, "ThreadingHTTPServer", OneRequest)
+    module.main()
+    assert responses == [(302, [target], b"")]
 
 
 @pytest.mark.parametrize(
@@ -93,115 +89,13 @@ def test_validate_url_accepts_absolute_http_urls(url):
         "",
     ],
 )
-def test_validate_url_rejects_unsafe_or_schemeless_redirects(url):
+def test_invalid_target_is_rejected_before_binding(monkeypatch, url):
     module = _load_redirect_module()
-    with pytest.raises(SystemExit, match="Invalid redirect URL"):
-        module.validate_url(url)
+    monkeypatch.setattr("sys.argv", ["redirect", "--url", url, "--port", "8090"])
 
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["external_webapp_redirect.py", "--url", "https://example.com/"],
-        ["external_webapp_redirect.py", "--port", "8090"],
-    ],
-)
-def test_parse_args_requires_url_and_port(monkeypatch, argv):
-    module = _load_redirect_module()
-    monkeypatch.setattr("sys.argv", argv)
-    with pytest.raises(SystemExit):
-        module.parse_args()
-
-
-def test_parse_args_accepts_url_and_port(monkeypatch):
-    module = _load_redirect_module()
-    monkeypatch.setattr(
-        "sys.argv",
-        ["external_webapp_redirect.py", "--url", "https://example.com/", "--port", "8090"],
-    )
-    args = module.parse_args()
-    assert args.url == "https://example.com/"
-    assert args.port == 8090
-
-
-def test_main_rejects_unsafe_url_before_starting_server(monkeypatch):
-    module = _load_redirect_module()
-    monkeypatch.setattr(
-        module,
-        "parse_args",
-        lambda: SimpleNamespace(url="javascript:alert(1)", port=8090),
-    )
-
-    def unexpected_server_start(*_args, **_kwargs):
+    def unexpected_server_start(*args, **kwargs):
         pytest.fail("server must not be constructed for an unsafe redirect URL")
 
     monkeypatch.setattr(module, "ThreadingHTTPServer", unexpected_server_start)
-
     with pytest.raises(SystemExit, match="Invalid redirect URL"):
         module.main()
-
-
-def test_get_redirects_to_validated_target_url():
-    module = _load_redirect_module()
-    target = "https://calmar.neurodesk.org/?x=1"
-    module.RedirectHandler.target_url = target
-
-    handler = _make_handler(module)
-    module.RedirectHandler.do_GET(handler)
-
-    assert handler.responses == [302]
-    assert ("Location", target) in handler.headers
-    assert handler.ended is True
-
-
-def test_head_also_redirects_with_302():
-    module = _load_redirect_module()
-    target = "https://dicompare.neurodesk.org/"
-    module.RedirectHandler.target_url = target
-
-    handler = _make_handler(module)
-    module.RedirectHandler.do_HEAD(handler)
-
-    assert handler.responses == [302]
-    assert ("Location", target) in handler.headers
-    assert handler.ended is True
-
-
-def test_redirect_uses_whitelisted_target_not_request_path():
-    """A crafted request path must not influence the redirect Location."""
-    module = _load_redirect_module()
-    module.RedirectHandler.target_url = "https://calmar.neurodesk.org/"
-
-    handler = _make_handler(module)
-    # Simulate a request targeting an attacker-controlled path.
-    handler.path = "/../../../../evil"
-    module.RedirectHandler.do_GET(handler)
-
-    locations = [v for (n, v) in handler.headers if n == "Location"]
-    assert locations == ["https://calmar.neurodesk.org/"]
-
-
-@pytest.mark.parametrize(
-    "target",
-    [
-        "https://calmar.neurodesk.org/?x=1",
-        "HTTPS://example.org/path",
-    ],
-)
-def test_redirect_serializes_validated_location_header(target):
-    """Exercise BaseHTTPRequestHandler's real strict latin-1 header encoding."""
-    module = _load_redirect_module()
-    module.validate_url(target)
-
-    handler = object.__new__(module.RedirectHandler)
-    handler.request_version = "HTTP/1.1"
-    handler.requestline = "GET / HTTP/1.1"
-    handler.command = "GET"
-    handler.wfile = io.BytesIO()
-    handler.target_url = target
-
-    handler.do_GET()
-
-    raw_response = handler.wfile.getvalue()
-    assert raw_response.startswith(b"HTTP/1.0 302 Found\r\n")
-    assert f"\r\nLocation: {target}\r\n".encode("ascii") in raw_response

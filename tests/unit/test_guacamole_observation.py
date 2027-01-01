@@ -1,10 +1,22 @@
-"""Drive the desktop collector with delayed pixels and subsequent failures."""
+"""Exercise Guacamole clipboard gestures, desktop observation and cleanup."""
 import importlib.util
+from pathlib import Path
+import shlex
+import signal
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 
 from testlib import repo_path
+
+
+def test_macos_clipboard_gestures():
+    subprocess.run(
+        ["node", Path(__file__).with_name("guacamole_clipboard_cases.cjs"),
+         repo_path("config/guacamole/mac-clipboard-shim.js")],
+        check=True, timeout=30,
+    )
 
 
 @pytest.fixture
@@ -16,6 +28,47 @@ def desktop(monkeypatch):
     desktop = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(desktop)
     return desktop
+
+
+def test_cleanup_stops_only_the_session_tree_and_its_listeners(desktop, monkeypatch, tmp_path):
+    home = tmp_path / "session home"
+    home.mkdir()
+    guac = tmp_path / "guacamole"
+    guac.mkdir()
+    other = tmp_path / "other-session"
+    other.mkdir()
+    (guac / "user-mapping.xml").write_text(
+        '<protocol>vnc</protocol><param name="port">5927</param>'
+    )
+
+    # Serve the process and socket listings without ever running host cleanup
+    # commands. A global kill or a query for an unrelated port must fail.
+    displays = []
+
+    def run(command):
+        args = shlex.split(command)
+        if args[:2] == ["pgrep", "-P"]:
+            return 0, "102" if args[2] == "101" else ""
+        if args[0] == "ss":
+            listeners = {"sport = :8123": ("tomcat", 103), "sport = :5927": ("Xvnc", 104)}
+            program, pid = listeners[args[2]]
+            return 0, f"users:(({program},pid={pid},fd=4))"
+        if args[:3] == [f"HOME={home}", "vncserver", "-kill"]:
+            displays.append(args[3])
+            return 0, ""
+        pytest.fail(f"Unexpected cleanup command: {command}")
+
+    stopped = set()
+    monkeypatch.setattr(desktop, "run_cmd", run)
+    monkeypatch.setattr(desktop, "_terminate_pids", stopped.update)
+    process = SimpleNamespace(
+        pid=101, tomcat_port=8123, poll=lambda: None, terminate=lambda: None,
+        communicate=lambda timeout: ("", None), returncode=-signal.SIGTERM,
+    )
+    desktop._cleanup_guacamole_process(process, str(home), str(guac))
+    assert stopped == {101, 102, 103, 104}
+    assert displays == [":27"]
+    assert other.is_dir() and not home.exists() and not guac.exists()
 
 
 @pytest.mark.parametrize("late_error", [False, True])

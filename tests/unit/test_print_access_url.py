@@ -19,14 +19,11 @@ from testlib import reserved_tcp_ports, resolve_source, run_cmd
 PRINT_ACCESS_URL = resolve_source(
     "/opt/neurodesktop/print_access_url.sh", "config/jupyter/print_access_url.sh"
 )
-BEFORE_NOTEBOOK = resolve_source(
-    "/usr/local/bin/before-notebook.d/before_notebook.sh",
-    "config/jupyter/before_notebook.sh",
-)
 
 
 class _SilentHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        self.server.requests.append(self.path)
         self.send_response(200)
         self.end_headers()
 
@@ -34,11 +31,18 @@ class _SilentHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def _serve_on_free_port():
+@pytest.fixture
+def live_server():
     server = http.server.HTTPServer(("127.0.0.1", 0), _SilentHandler)
+    server.requests = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    return server, server.server_address[1]
+    try:
+        yield server, server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
 
 def _write_server_info(runtime_dir, port, token="", base_url="/", pid=101):
@@ -64,79 +68,59 @@ def _run_watcher(runtime_dir, env=None, timeout=60):
     return run_cmd(f"bash {PRINT_ACCESS_URL}", env=merged, timeout=timeout)
 
 
-def test_prints_token_url_once_server_answers(tmp_path):
-    server, port = _serve_on_free_port()
-    try:
-        runtime_dir = tmp_path / "runtime"
-        _write_server_info(runtime_dir, port, token="secret123")
+def test_prints_plain_url_without_token_and_honours_base_url(tmp_path, live_server):
+    _, port = live_server
+    runtime_dir = tmp_path / "runtime"
+    _write_server_info(runtime_dir, port, token="", base_url="/user/jovyan/")
 
-        code, output = _run_watcher(runtime_dir)
-        assert code == 0, output
-        assert f"http://localhost:{port}/lab?token=secret123" in output
-        assert "Neurodesktop is ready" in output
-    finally:
-        server.shutdown()
-
-
-def test_prints_plain_url_without_token_and_honours_base_url(tmp_path):
-    server, port = _serve_on_free_port()
-    try:
-        runtime_dir = tmp_path / "runtime"
-        _write_server_info(runtime_dir, port, token="", base_url="/user/jovyan/")
-
-        code, output = _run_watcher(runtime_dir)
-        assert code == 0, output
-        assert f"http://localhost:{port}/user/jovyan/lab" in output
-        assert "token=" not in output
-    finally:
-        server.shutdown()
+    code, output = _run_watcher(runtime_dir)
+    assert code == 0, output
+    assert f"http://localhost:{port}/user/jovyan/lab" in output
+    assert "token=" not in output
 
 
 @pytest.mark.parametrize("runtime_name", ["runtime", "runtime with spaces\nand newline"])
-def test_uses_newest_server_info_file(tmp_path, runtime_name):
-    server, port = _serve_on_free_port()
-    try:
-        runtime_dir = tmp_path / runtime_name
-        _write_server_info(runtime_dir, port, token="staletoken", pid=100)
-        stale = runtime_dir / "jpserver-100.json"
-        # Backdate the stale file so the fresh one wins the mtime ordering.
-        old = os.stat(stale).st_mtime - 3600
-        os.utime(stale, (old, old))
-        _write_server_info(runtime_dir, port, token="freshtoken", pid=200)
+def test_uses_newest_server_info_file(tmp_path, live_server, runtime_name):
+    _, port = live_server
+    runtime_dir = tmp_path / runtime_name
+    _write_server_info(runtime_dir, port, token="staletoken", pid=100)
+    stale = runtime_dir / "jpserver-100.json"
+    # Backdate the stale file so the fresh one wins the mtime ordering.
+    old = os.stat(stale).st_mtime - 3600
+    os.utime(stale, (old, old))
+    _write_server_info(runtime_dir, port, token="freshtoken", pid=200)
 
-        code, output = _run_watcher(runtime_dir)
-        assert code == 0, output
-        assert "token=freshtoken" in output
-        assert "staletoken" not in output
-    finally:
-        server.shutdown()
+    code, output = _run_watcher(runtime_dir)
+    assert code == 0, output
+    assert "token=freshtoken" in output
+    assert "staletoken" not in output
 
 
-def test_ignores_newer_mcp_runtime_info(tmp_path):
-    server, port = _serve_on_free_port()
-    try:
-        runtime_dir = tmp_path / "runtime"
-        _write_server_info(runtime_dir, port, token="jupytertoken")
-        jupyter_info = runtime_dir / "jpserver-101.json"
-        old = jupyter_info.stat().st_mtime - 3600
-        os.utime(jupyter_info, (old, old))
-        (runtime_dir / "jpserver-mcp-101.json").write_text(
-            json.dumps({"port": port, "url": f"http://localhost:{port}/mcp"})
-        )
-
-        code, output = _run_watcher(runtime_dir)
-        assert code == 0, output
-        assert f"http://localhost:{port}/lab?token=jupytertoken" in output
-    finally:
-        server.shutdown()
-
-
-def test_disabled_via_env_prints_nothing(tmp_path):
-    code, output = _run_watcher(
-        tmp_path / "runtime", env={"NEURODESKTOP_PRINT_ACCESS_URL": "0"}
+def test_ignores_newer_mcp_runtime_info(tmp_path, live_server):
+    _, port = live_server
+    runtime_dir = tmp_path / "runtime"
+    _write_server_info(runtime_dir, port, token="jupytertoken")
+    jupyter_info = runtime_dir / "jpserver-101.json"
+    old = jupyter_info.stat().st_mtime - 3600
+    os.utime(jupyter_info, (old, old))
+    (runtime_dir / "jpserver-mcp-101.json").write_text(
+        json.dumps({"port": port, "url": f"http://localhost:{port}/mcp"})
     )
+
+    code, output = _run_watcher(runtime_dir)
+    assert code == 0, output
+    assert "Neurodesktop is ready" in output
+    assert output.count(f"http://localhost:{port}/lab?token=jupytertoken") == 1
+
+
+def test_disabled_watcher_neither_probes_live_server_nor_exposes_its_token(tmp_path, live_server):
+    server, port = live_server
+    runtime_dir = tmp_path / "runtime"
+    _write_server_info(runtime_dir, port, token="private-token")
+    code, output = _run_watcher(runtime_dir, env={"NEURODESKTOP_PRINT_ACCESS_URL": "0"})
     assert code == 0
     assert output == ""
+    assert server.requests == []
 
 
 def test_times_out_quietly_when_server_never_answers(tmp_path):
@@ -164,8 +148,3 @@ def test_invalid_max_wait_exits_instead_of_leaving_an_endless_watcher(
     assert "must be an integer from 0 to 999999" in output
     assert "integer expression expected" not in output
     assert "Neurodesktop is ready" not in output
-
-
-def test_before_notebook_launches_watcher_in_background():
-    content = BEFORE_NOTEBOOK.read_text()
-    assert "/opt/neurodesktop/print_access_url.sh &" in content

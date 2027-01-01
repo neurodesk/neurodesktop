@@ -2219,47 +2219,29 @@ def _make_claude_wrapper_with_token(tmp_path, bashrc_contents, env_token=None):
     return test_wrapper, env, mcp_config_file
 
 
-def test_claude_adds_mcp_config_when_br_token_in_bashrc(tmp_path):
-    """Verify Claude wrapper passes --mcp-config when BR_MCP_TOKEN is set in .bashrc."""
-    test_wrapper, env, mcp_config_file = _make_claude_wrapper_with_token(
+@pytest.mark.parametrize("configured", [True, False], ids=["active", "inactive"])
+def test_claude_banner_matches_the_mcp_config_passed_to_the_cli(tmp_path, configured):
+    token = "from-bashrc-token"
+    wrapper, env, mcp_config = _make_claude_wrapper_with_token(
         tmp_path,
-        bashrc_contents="export BR_MCP_TOKEN='from-bashrc-token'\n",
+        bashrc_contents=f"export BR_MCP_TOKEN='{token}'\n" if configured else "",
     )
 
     result = subprocess.run(
-        [str(test_wrapper), "--version"],
-        cwd=tmp_path,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=10,
+        [str(wrapper), "--version"], cwd=tmp_path, env=env, capture_output=True,
+        text=True, timeout=10,
     )
-
-    assert result.returncode == 0, f"Wrapper execution failed: {result.stdout}"
-    assert "ARG:--mcp-config" in result.stdout
-    assert f"ARG:{mcp_config_file}" in result.stdout
-
-
-def test_claude_omits_mcp_config_when_no_br_token(tmp_path):
-    """Verify Claude wrapper does not pass --mcp-config without a BR_MCP_TOKEN."""
-    test_wrapper, env, mcp_config_file = _make_claude_wrapper_with_token(
-        tmp_path,
-        bashrc_contents="",
-    )
-
-    result = subprocess.run(
-        [str(test_wrapper), "--version"],
-        cwd=tmp_path,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=10,
-    )
-
-    assert result.returncode == 0, f"Wrapper execution failed: {result.stdout}"
-    assert f"ARG:{mcp_config_file}" not in result.stdout
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert token not in output
+    args = [line.removeprefix("ARG:") for line in result.stdout.splitlines() if line.startswith("ARG:")]
+    assert "--version" in args
+    if configured:
+        assert "Brain Researcher MCP server: ACTIVE" in output
+        assert args[args.index("--mcp-config") + 1] == str(mcp_config)
+    else:
+        assert "Brain Researcher MCP server: inactive" in output
+        assert "--mcp-config" not in args and str(mcp_config) not in args
 
 
 def _make_codex_wrapper(tmp_path, bashrc_contents="", preexisting_toml=None):
@@ -2432,49 +2414,8 @@ def test_codex_preserves_plugin_sections_inserted_inside_managed_mcp_markers(
     )
 
 
-def test_claude_prints_brain_researcher_banner(tmp_path):
-    """Verify the claude wrapper prints a banner when BR_MCP_TOKEN is active."""
-    test_wrapper, env, mcp_config_file = _make_claude_wrapper_with_token(
-        tmp_path,
-        bashrc_contents="export BR_MCP_TOKEN='claude-banner-token'\n",
-    )
-
-    result = subprocess.run(
-        [str(test_wrapper), "--version"],
-        cwd=tmp_path,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=10,
-    )
-
-    assert result.returncode == 0, f"Wrapper execution failed: {result.stdout}"
-    assert "Brain Researcher MCP server: ACTIVE" in result.stdout
-
-
-def test_claude_prints_brain_researcher_inactive_banner(tmp_path):
-    """Verify the claude wrapper prints an inactive banner when no token is set."""
-    test_wrapper, env, mcp_config_file = _make_claude_wrapper_with_token(
-        tmp_path,
-        bashrc_contents="",
-    )
-
-    result = subprocess.run(
-        [str(test_wrapper), "--version"],
-        cwd=tmp_path,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=10,
-    )
-
-    assert result.returncode == 0, f"Wrapper execution failed: {result.stdout}"
-    assert "Brain Researcher MCP server: inactive" in result.stdout
-
-
-def test_opencode_wrapper_refreshes_an_outdated_guidance_seed(tmp_path, monkeypatch):
+@pytest.mark.parametrize("edited", [False, True])
+def test_opencode_wrapper_refreshes_only_unedited_guidance(tmp_path, monkeypatch, edited):
     """An unedited earlier AGENTS.md seed picks up the image's current guidance."""
     import hashlib
 
@@ -2497,16 +2438,17 @@ def test_opencode_wrapper_refreshes_an_outdated_guidance_seed(tmp_path, monkeypa
     )
     helper.chmod(0o755)
     contents = test_wrapper.read_text(encoding="utf-8")
-    assert "/opt/neurodesktop/seed_agents_guidance.sh ./AGENTS.md" in contents
     test_wrapper.write_text(
-        contents.replace("/opt/neurodesktop/seed_agents_guidance.sh", str(helper)),
+        contents.replace("/opt/neurodesktop/seed_agents_guidance.sh", str(helper))
+        .replace("/opt/AGENTS.md", str(image / "AGENTS.md")),
         encoding="utf-8",
     )
-    (tmp_path / "AGENTS.md").write_text(old, encoding="utf-8")
+    initial = old + "Project notes\n" if edited else old
+    (tmp_path / "AGENTS.md").write_text(initial, encoding="utf-8")
 
     returncode, output = run_pty_command(
         [str(test_wrapper)], "neurodesk-test-key\n1\nn\n", cwd=tmp_path, env=env
     )
 
     assert returncode == 0, output
-    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == current
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == (initial if edited else current)

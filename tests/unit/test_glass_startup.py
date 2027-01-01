@@ -18,7 +18,9 @@ def test_access_url_watcher_keeps_glass_token_out_of_inherited_logs(tmp_path, ru
     commands = tmp_path / "bin"
     commands.mkdir()
     curl = commands / "curl"
-    curl.write_text("#!/bin/sh\nexit 0\n")
+    # Jupyter can only start after the startup hook returns. A foreground
+    # watcher would wait for a server that cannot answer it.
+    curl.write_text('#!/bin/sh\ntest -f "$HOME/startup-continued"\n')
     curl.chmod(0o755)
     startup = repo_path("config/jupyter/before_notebook.sh").read_text()
     branch = startup.split("# Reprint the Jupyter access URL", 1)[1].split(
@@ -31,11 +33,12 @@ def test_access_url_watcher_keeps_glass_token_out_of_inherited_logs(tmp_path, ru
     branch = branch.replace("/opt/neurodesktop/print_access_url.sh", str(watcher))
     env = {**os.environ, "PATH": f"{commands}:{os.environ['PATH']}",
            "HOME": str(tmp_path), "JUPYTER_RUNTIME_DIR": str(tmp_path),
-           "NEURODESKTOP_PRINT_ACCESS_URL": "1", "NEURODESKTOP_ACCESS_URL_SETTLE": "0"}
+           "NEURODESKTOP_PRINT_ACCESS_URL": "1", "NEURODESKTOP_ACCESS_URL_SETTLE": "0",
+           "NEURODESKTOP_ACCESS_URL_MAX_WAIT": "4"}
     env.pop("NEURODESKTOP_RUNTIME", None)
     if runtime is not None:
         env["NEURODESKTOP_RUNTIME"] = runtime
-    result = subprocess.run(["bash", "-c", branch + "\nwait"], env=env,
+    result = subprocess.run(["bash", "-c", branch + '\ntouch "$HOME/startup-continued"\nwait'], env=env,
                             capture_output=True, text=True, timeout=10, check=True)
     logs = result.stdout + result.stderr
     if runtime == "glass":

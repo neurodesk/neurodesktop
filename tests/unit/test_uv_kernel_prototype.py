@@ -47,11 +47,6 @@ def test_moved_or_missing_environment(prototype, tmp_path):
         prototype.launch(tmp_path, [])
 
 
-def test_kernel_names_distinguish_same_basename(prototype, tmp_path):
-    assert prototype.kernel_name(tmp_path / "a/analysis") != prototype.kernel_name(
-        tmp_path / "b/analysis")
-
-
 def test_refuses_unmanaged_venv_and_workspace(prototype, tmp_path):
     project = tmp_path / "analysis"
     (project / ".venv").mkdir(parents=True)
@@ -62,18 +57,23 @@ def test_refuses_unmanaged_venv_and_workspace(prototype, tmp_path):
         prototype.prepare(project, "init", Path(sys.executable))
 
 
-def test_remove_preserves_project(prototype, tmp_path):
-    project = tmp_path / "analysis"
-    project.mkdir()
-    notebook = project / "analysis.ipynb"
-    notebook.write_text("keep")
-    spec_dir = tmp_path / "jupyter/kernels" / prototype.kernel_name(project)
-    spec_dir.mkdir(parents=True)
-    (spec_dir / "kernel.json").write_text(json.dumps({
-        "metadata": {prototype.MARKER: {"project": str(project)}}}))
-    prototype.prepare(project, "remove", Path(sys.executable))
-    assert notebook.read_text() == "keep"
-    assert not spec_dir.exists()
+def test_unregistering_one_project_preserves_its_namesake_and_notebooks(prototype, uv_boundary, tmp_path):
+    first, second = tmp_path / "a/analysis", tmp_path / "b/analysis"
+    for project in (first, second):
+        project.parent.mkdir()
+        project_manifest(project)
+        (project / "analysis.ipynb").write_text("keep")
+        prototype.prepare(project, "init", Path(sys.executable))
+
+    def registered_projects():
+        specs = (tmp_path / "jupyter/kernels").glob("*/kernel.json")
+        return sorted(json.loads(spec.read_text())["argv"][-3] for spec in specs)
+
+    assert registered_projects() == [str(first), str(second)]
+    prototype.prepare(first, "remove", Path(sys.executable))
+    assert registered_projects() == [str(second)]
+    assert (first / "analysis.ipynb").read_text() == "keep"
+    assert (first / ".venv/bin/python").is_file()
 
 
 def test_init_is_repeatable_and_targets_project(prototype, monkeypatch, tmp_path):

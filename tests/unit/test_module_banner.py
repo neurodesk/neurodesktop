@@ -8,7 +8,6 @@ mangled line or failed outright.
 """
 
 import os
-import shlex
 import subprocess
 
 import pytest
@@ -30,10 +29,12 @@ def banner(tmp_path):
         repo_path(ENV_SCRIPT).read_text().replace(MODULE_INIT, str(stub))
     )
 
-    def run(interactive=True, **extra_env):
+    def run(interactive=True):
         arguments = ["bash", "--noprofile", "--norc"]
         arguments.append("-ic" if interactive else "-c")
-        arguments.append(f"source {shlex.quote(str(script))}")
+        # Both the system and user shell profiles source the same script.
+        arguments.append('source "$1" && source "$1"')
+        arguments.extend(["bash", str(script)])
         result = subprocess.run(
             arguments,
             capture_output=True,
@@ -43,7 +44,6 @@ def banner(tmp_path):
                 "HOME": str(tmp_path),
                 "USER": "test-user",
                 "NEURODESKTOP_LOCAL_CONTAINERS": str(tmp_path / "containers"),
-                **extra_env,
             },
             timeout=30,
         )
@@ -53,29 +53,17 @@ def banner(tmp_path):
     return run
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
+def test_interactive_shell_explains_module_discovery_and_citations_once(banner):
+    output = banner()
+    for command in (
         '"ml av"',
         '"ml <tool>/<version>"',
         '"ml help <tool>"',
         '"ml keyword <binary>"',
-    ],
-)
-def test_banner_advertises_module_command(banner, command):
-    assert command in banner()
-
-
-def test_banner_advertises_the_citation_command(banner):
-    assert 'run "neurodesk cite" to write CITATIONS.md' in banner()
-
-
-def test_banner_survives_its_own_quoting(banner):
-    assert "If you don't know where a certain binary is available" in banner()
-
-
-def test_banner_is_printed_once_per_shell(banner):
-    assert "Neuroimaging tools" not in banner(NEURODESKTOP_MSG_SHOWN="1")
+        'run "neurodesk cite" to write CITATIONS.md',
+    ):
+        assert output.count(command) == 1, output
+    assert "If you don't know where a certain binary is available" in output
 
 
 def test_non_interactive_shells_stay_silent(banner):

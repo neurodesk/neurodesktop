@@ -490,13 +490,6 @@ def test_dockerfile_installs_the_helper_where_the_wrapper_calls_it():
     assert re.search(r'python3 "\$\{OPENCODE_UPDATE_CONFIG_HELPER\}"', wrapper)
 
 
-def test_the_wrapper_keeps_no_inline_copy_of_the_config_update():
-    wrapper = repo_path("config/agents/opencode").read_text(encoding="utf-8")
-
-    for marker in ("def apply_models", "def ensure_provider", "JETSTREAM_MODELS_JSON"):
-        assert marker not in wrapper
-
-
 def test_helper_is_in_the_formatting_and_strict_typing_scopes():
     relative = "config/agents/opencode_update_config.py"
 

@@ -5,34 +5,32 @@ import pytest
 from testlib import assert_jupyterlab_url
 
 
-@pytest.mark.parametrize("base", ["/", "/user/workspace-test/"])
-@pytest.mark.parametrize("route", [
-    "", "/", "?token=test", "/tree/a%20report.md", "/tree/report.html#heading",
-    "/workspaces/reports/tree/a%20report.md",
+ORIGIN = "http://127.0.0.1:44739"
+HUB_LAB = "/user/workspace-test/lab"
+
+
+@pytest.mark.parametrize("app,route", [
+    ("/lab", ""),
+    ("/lab", "/"),
+    ("/lab", "?token=test"),
+    ("/lab/", "tree/a%20report.md"),
+    (HUB_LAB, "/tree/report.html#heading"),
+    (HUB_LAB, "/workspaces/reports/tree/a%20report.md"),
 ])
-def test_accepts_jupyterlab_routes(base, route):
-    lab_url = f"http://127.0.0.1:44739{base}lab"
-    assert_jupyterlab_url(lab_url + route, lab_url)
+def test_accepts_jupyterlab_routes(app, route):
+    assert_jupyterlab_url(ORIGIN + app + route, ORIGIN + app)
 
 
-@pytest.mark.parametrize("base", ["/", "/user/workspace-test/"])
-@pytest.mark.parametrize("destination", [
-    "http://127.0.0.1:44739/home/jovyan/a%20report.md",
-    "http://127.0.0.1:44739{base}files/a%20report.md",
-    "http://127.0.0.1:44739{base}lab-other/tree/a%20report.md",
-    "http://127.0.0.1:44739/user/another-user/lab/tree/a%20report.md",
-    "http://127.0.0.1:44740{base}lab/tree/a%20report.md",
-    "https://127.0.0.1:44739{base}lab/tree/a%20report.md",
-    "http://example.org:44739{base}lab/tree/a%20report.md",
+@pytest.mark.parametrize("app,destination", [
+    ("/lab", ORIGIN + "/home/jovyan/a%20report.md"),
+    ("/lab", ORIGIN + "/files/a%20report.md"),
+    ("/lab", ORIGIN + "/lab-other/tree/report.md"),
+    (HUB_LAB, ORIGIN + "/user/another-user/lab/tree/report.md"),
+    (HUB_LAB, ORIGIN + "/lab/tree/report.md"),
+    (HUB_LAB, "http://127.0.0.1:44740" + HUB_LAB),
+    (HUB_LAB, "https://127.0.0.1:44739" + HUB_LAB),
+    (HUB_LAB, "http://example.org:44739" + HUB_LAB),
 ])
-def test_rejects_navigation_outside_jupyterlab(base, destination):
+def test_rejects_navigation_outside_jupyterlab(app, destination):
     with pytest.raises(AssertionError):
-        assert_jupyterlab_url(destination.format(base=base), f"http://127.0.0.1:44739{base}lab")
-
-
-def test_rejects_leaving_user_prefix_for_root_lab():
-    with pytest.raises(AssertionError):
-        assert_jupyterlab_url(
-            "http://127.0.0.1:44739/lab/tree/a%20report.md",
-            "http://127.0.0.1:44739/user/workspace-test/lab",
-        )
+        assert_jupyterlab_url(destination, ORIGIN + app)

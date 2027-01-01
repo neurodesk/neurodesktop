@@ -8,36 +8,29 @@ from testlib import load_source_module
 
 
 @pytest.mark.parametrize("unit", ["A", "é", "😀", '"\\\n'])
-def test_context_string_uses_largest_prefix_that_fits_json_budget(unit):
+@pytest.mark.parametrize("field", ["body", "tail"])
+def test_context_keeps_the_most_evidence_that_fits_the_json_budget(unit, field):
     worker = load_source_module(
         "agentic_context_test", "/opt/agentic_worker.py", ".github/scripts/agentic_worker.py"
     )
-    original = unit * 65000
-    context = worker.bounded_context({"issue": {"number": 42, "title": "Bug", "body": original}})
-    body = context["issue"]["body"]
-    suffix = "\n[Evidence truncated]"
-    assert body.endswith(suffix)
-    prefix = body[:-len(suffix)]
-    assert original.startswith(prefix)
-    assert len(json.dumps(body)) <= 20000
-    assert len(json.dumps(prefix + original[len(prefix)] + suffix)) > 20000
-    if unit == "A":
-        assert len(prefix) > 19000
+    original = "BEGIN" + unit * 65000 + "END"
+    context = worker.bounded_context({"issue": {"number": 42, "title": "Bug", field: original}})
+    retained = context["issue"][field]
+    # Independent boundary check: keeping even one more code point must
+    # exceed the serialized budget, including escaping and the notice.
+    if field == "tail":
+        notice = "\n[Earlier evidence truncated]\n"
+        assert retained.startswith(notice)
+        suffix = retained[len(notice):]
+        assert suffix and original.endswith(suffix)
+        longer = notice + original[-len(suffix) - 1:]
+    else:
+        notice = "\n[Evidence truncated]"
+        assert retained.endswith(notice)
+        prefix = retained[:-len(notice)]
+        assert prefix and original.startswith(prefix)
+        longer = original[:len(prefix) + 1] + notice
+
+    assert len(json.dumps(retained)) <= 20000 < len(json.dumps(longer))
     assert context["issue"]["number"] == 42
-    assert "issue" in context["truncation_notice"]
-
-
-@pytest.mark.parametrize("unit", ["A", "é", "😀", '"\\\n'])
-@pytest.mark.parametrize("keep_end", [False, True])
-def test_context_and_evidence_trimming_keep_the_same_bounded_text(unit, keep_end):
-    worker = load_source_module(
-        "agentic_context_test", "/opt/agentic_worker.py", ".github/scripts/agentic_worker.py"
-    )
-    text = "BEGIN" + unit * 65000 + "END"
-    field = "tail" if keep_end else "body"
-    bounded = worker.bounded_context({"issue": {field: text}})
-    retained = bounded["issue"][field]
-    assert retained == worker.fit_evidence_text(text, 20000, keep_end=keep_end)
-    assert len(json.dumps(retained)) <= 20000
-    assert retained.endswith("END") if keep_end else retained.startswith("BEGIN")
-    assert f"issue.{field}" in bounded["truncation_notice"]
+    assert f"issue.{field}" in context["truncation_notice"]

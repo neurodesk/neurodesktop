@@ -165,7 +165,10 @@ def _run_step(tmp_path, name, models, **env_overrides):
 def test_cleanup_stops_waiting_once_the_hub_reports_server_null(tmp_path):
     # Issue #990: the old loop waited for the "server" key to vanish, which the
     # Hub never does, so every run sat out the full 120 seconds.
-    result, calls = _run_step(tmp_path, "Stop JupyterHub Server", [STOPPED])
+    # A named server may still be active after the default server stops.
+    stopped = _model()
+    stopped["servers"]["analysis"] = {"name": "analysis", "ready": True}
+    result, calls = _run_step(tmp_path, "Stop JupyterHub Server", [stopped])
 
     assert result.returncode == 0, result.stderr
     assert "✅ Server stopped successfully" in result.stdout
@@ -185,29 +188,17 @@ def test_cleanup_retries_stop_while_spawn_is_still_pending(tmp_path):
     assert calls == ["DELETE", "GET", "DELETE", "GET", "GET"]
 
 
-def test_start_waits_through_pending_spawn_until_ready(tmp_path):
-    result, calls = _run_step(
-        tmp_path,
-        "Start JupyterHub Server",
-        [STOPPED, SPAWNING, SPAWNING, READY],
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert "Server is still starting... (20s elapsed)" in result.stdout
-    assert "✅ Server started successfully (30s elapsed)" in result.stdout
-    assert calls == ["STATUS", "GET", "POST", "GET", "GET", "GET"]
-
-
 def test_start_allows_a_slow_spawn_to_finish(tmp_path):
     # The probe's cap must not cut off a spawn the Hub is still pursuing;
     # run 41257003887 failed while play-eu still reported pending:spawn.
     result, calls = _run_step(
         tmp_path,
         "Start JupyterHub Server",
-        [STOPPED, *([SPAWNING] * 24), READY],
+        [STOPPED, *([SPAWNING] * 24), json.dumps(READY, separators=(",", ":"))],
     )
 
     assert result.returncode == 0, result.stderr
+    assert "Server is still starting... (20s elapsed)" in result.stdout
     assert "Server is still starting... (240s elapsed)" in result.stdout
     assert "✅ Server started successfully (250s elapsed)" in result.stdout
     assert calls == ["STATUS", "GET", "POST", *(["GET"] * 25)]
@@ -277,14 +268,6 @@ def test_start_rejects_an_invalid_token(tmp_path):
     assert result.returncode == 1
     assert "403 Forbidden" in result.stdout
     assert calls == ["STATUS"]
-
-
-def test_server_steps_use_the_state_helper_instead_of_json_substrings():
-    for name in ("Start JupyterHub Server", "Stop JupyterHub Server"):
-        script = _step_script(name)
-        assert "bash .github/workflows/jupyterhub_server_state.sh || true" in script
-        assert '\\"server\\":' not in script
-        assert '\\"ready\\": true' not in script
 
 
 def _run_report_step(**env_overrides):

@@ -238,7 +238,8 @@ def test_helper_never_fails_its_caller(image, tmp_path):
     assert not (empty / "AGENTS.md").exists()
 
 
-def test_t3_codex_probe_refreshes_an_outdated_seed(image, tmp_path):
+@pytest.mark.parametrize("initial,expected", [(OLD_SEED, CURRENT), ("Project notes", "Project notes")])
+def test_t3_codex_probe_refreshes_only_unedited_seeds(image, tmp_path, initial, expected):
     """T3's provider probe left today's stale ~/AGENTS.md; it must now heal it."""
     paths, install = image
     quiet = tmp_path / "quiet-codex"
@@ -252,7 +253,7 @@ def test_t3_codex_probe_refreshes_an_outdated_seed(image, tmp_path):
     launcher = install("config/agents/t3-provider-bin/codex", tmp_path / "codex")
     home = tmp_path / "home"
     home.mkdir()
-    (home / "AGENTS.md").write_text(OLD_SEED)
+    (home / "AGENTS.md").write_text(initial)
 
     result = subprocess.run(
         [str(launcher), "app-server"], cwd=home, env={**os.environ, "HOME": str(home)},
@@ -260,14 +261,17 @@ def test_t3_codex_probe_refreshes_an_outdated_seed(image, tmp_path):
     )
 
     assert (result.returncode, result.stderr) == (0, "")
-    assert (home / "AGENTS.md").read_text() == CURRENT
+    assert (home / "AGENTS.md").read_text() == expected
 
 
 @pytest.mark.parametrize("wrapper,selector,destination", [
     ("config/agents/codex", "/opt/neurodesktop/codex-exec", "AGENTS.md"),
     ("config/agents/claude", "/opt/neurodesktop/claude-exec", "CLAUDE.md"),
 ])
-def test_interactive_wrappers_refresh_an_outdated_seed(image, tmp_path, wrapper, selector, destination):
+@pytest.mark.parametrize("initial,expected", [(OLD_SEED, CURRENT), ("Project notes", "Project notes")])
+def test_interactive_wrappers_refresh_only_unedited_seeds(
+    image, tmp_path, wrapper, selector, destination, initial, expected,
+):
     """The OpenCode wrapper's run is covered in test_coding_agents.py."""
     paths, install = image
     agent = tmp_path / "agent"
@@ -278,7 +282,7 @@ def test_interactive_wrappers_refresh_an_outdated_seed(image, tmp_path, wrapper,
     home, workspace = tmp_path / "home", tmp_path / "project"
     home.mkdir()
     workspace.mkdir()
-    (workspace / destination).write_text(OLD_SEED)
+    (workspace / destination).write_text(initial)
     env = {**os.environ, "HOME": str(home)}
     for name in ("BR_MCP_TOKEN", "CODEX_HOME"):
         env.pop(name, None)
@@ -289,12 +293,7 @@ def test_interactive_wrappers_refresh_an_outdated_seed(image, tmp_path, wrapper,
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (workspace / destination).read_text() == CURRENT
-
-
-def test_no_launcher_copies_guidance_without_the_helper():
-    for wrapper in ("codex", "opencode", "claude", "t3-provider-bin/codex"):
-        assert "cp /opt/AGENTS.md" not in repo_path(f"config/agents/{wrapper}").read_text()
+    assert (workspace / destination).read_text() == expected
 
 
 def test_helper_and_digests_ship_in_image():

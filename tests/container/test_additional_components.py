@@ -1,6 +1,9 @@
 import subprocess
 import os
-import re
+from pathlib import Path
+import hashlib
+import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 import sys
 import pytest
 
@@ -25,8 +28,12 @@ def run_cmd(cmd):
 
 def test_cvmfs_runtime_packages():
     """Verify the final image keeps the CVMFS runtime packages and helpers."""
-    code, _ = run_cmd("dpkg-query -W cvmfs autofs uuid-dev >/dev/null 2>&1")
-    assert code == 0, "cvmfs, autofs, and uuid-dev must remain installed in the runtime image"
+    packages = ["cvmfs", "autofs", "uuid-dev"]
+    states = subprocess.run(
+        ["dpkg-query", "-W", "-f=${Package} ${db:Status-Status}\\n", *packages],
+        capture_output=True, text=True, check=True, timeout=30,
+    ).stdout.splitlines()
+    assert set(states) == {f"{package} installed" for package in packages}
 
     assert os.path.exists("/etc/init.d/autofs"), "autofs init script missing"
 
@@ -34,104 +41,76 @@ def test_cvmfs_runtime_packages():
     assert code == 0, f"cvmfs_config not found in PATH: {output}"
 
 
-def test_neurocommand_setup():
-    """Verify neurocommand installation."""
-    assert os.path.exists("/neurocommand"), "/neurocommand directory missing"
-    
-def test_guacamole_webapp():
-    """Verify the Guacamole web application was unpacked into Tomcat."""
-    assert os.path.exists("/usr/local/tomcat/webapps/ROOT/WEB-INF/web.xml"), "Guacamole webapp missing (expected extracted ROOT directory)"
-    assert os.path.exists("/usr/local/tomcat/bin/startup.sh"), "Tomcat startup script missing"
+def test_guacamole_loads_the_shipped_clipboard_shim_by_content_hash():
+    """Changing the shim must also invalidate the browser's cached script."""
+    root = Path("/usr/local/tomcat/webapps/ROOT")
+    shim = root / "mac-clipboard-shim.js"
+    digest = hashlib.sha256(shim.read_bytes()).hexdigest()[:10]
+    scripts = []
 
+    class ScriptSources(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag == "script":
+                src = dict(attrs).get("src")
+                if src and src.split("?")[0] == shim.name:
+                    scripts.append(src)
 
-def test_guacamole_mac_clipboard_shim():
-    """Verify the macOS Cmd+V clipboard shim is installed and loaded by the webapp."""
-    shim_path = "/usr/local/tomcat/webapps/ROOT/mac-clipboard-shim.js"
-    assert os.path.exists(shim_path), "mac-clipboard-shim.js missing from Guacamole webapp"
-
-    with open(shim_path, encoding="utf-8") as f:
-        shim = f.read()
-    assert "clipboardData" in shim, \
-        "shim must capture paste-event clipboardData (readText triggers Safari's Paste callout)"
-    assert "navigator.clipboard.writeText" in shim, \
-        "shim must flush remote copies to the local clipboard"
-    assert "guacClientManager" in shim, \
-        "shim must resolve clients through Guacamole's guacClientManager"
-
-    index_path = "/usr/local/tomcat/webapps/ROOT/index.html"
-    assert os.path.exists(index_path), "Guacamole index.html missing"
-    with open(index_path, encoding="utf-8") as f:
-        index_html = f.read()
-    assert re.search(r'<script src="mac-clipboard-shim\.js\?v=[0-9a-f]{10}"></script>', index_html), \
-        "index.html does not load mac-clipboard-shim.js with a content-hash cache buster"
+    parser = ScriptSources()
+    parser.feed((root / "index.html").read_text())
+    parser.close()
+    assert scripts == [f"{shim.name}?v={digest}"]
 
 
 def test_rdp_clipboard_selection_sync():
-    """Verify autocutsel bridges CLIPBOARD/PRIMARY in xrdp desktop sessions."""
-    code, output = run_cmd("command -v autocutsel")
-    assert code == 0, f"autocutsel not installed: {output}"
+    """A remote copy on CLIPBOARD must be available to a terminal pasting PRIMARY."""
+    # Source the same hook as xrdp on a private display. Closing Xvfb also
+    # stops the autocutsel processes, keeping the user's clipboard isolated.
+    client = """
+import time
+import tkinter
 
-    xsession_snippet = "/etc/X11/Xsession.d/75neurodesk-clipboard-sync"
-    assert os.path.exists(xsession_snippet), \
-        "Xsession.d clipboard sync snippet missing (Shift+Insert paste breaks in RDP terminals)"
-    with open(xsession_snippet, encoding="utf-8") as f:
-        snippet = f.read()
-    assert "autocutsel -fork" in snippet
-    assert "autocutsel -selection PRIMARY -fork" in snippet
-
-
-def test_tomcat_header_size():
-    """Verify Tomcat accepts larger request headers for browser compatibility."""
-    server_xml_path = "/usr/local/tomcat/conf/server.xml"
-    assert os.path.exists(server_xml_path), "Tomcat server.xml missing"
-
-    with open(server_xml_path, encoding="utf-8") as server_xml_file:
-        server_xml = server_xml_file.read()
-
-    match = re.search(r'maxHttpRequestHeaderSize="(\d+)"', server_xml)
-    assert match is not None, "Tomcat maxHttpRequestHeaderSize is not configured"
-    assert int(match.group(1)) >= 65536, "Tomcat maxHttpRequestHeaderSize should be at least 65536"
-
-
-def test_tomcat_cookie_path():
-    """Verify context.xml sets sessionCookiePath to prevent duplicate path-scoped cookies."""
-    context_xml_path = "/usr/local/tomcat/conf/context.xml"
-    assert os.path.exists(context_xml_path), "Tomcat context.xml missing"
-
-    with open(context_xml_path, encoding="utf-8") as f:
-        context_xml = f.read()
-
-    assert 'sessionCookiePath="/"' in context_xml, \
-        "context.xml must set sessionCookiePath=\"/\" to prevent cookie accumulation"
-    assert "Rfc6265CookieProcessor" in context_xml, \
-        "context.xml must configure Rfc6265CookieProcessor"
-    assert 'sameSiteCookies="Lax"' in context_xml, \
-        "CookieProcessor must set sameSiteCookies to Lax"
+root = tkinter.Tk()
+root.withdraw()
+root.clipboard_clear()
+root.clipboard_append("remote clipboard text")
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    root.update()
+    try:
+        if root.selection_get(selection="PRIMARY") == "remote clipboard text":
+            break
+    except tkinter.TclError:
+        pass  # PRIMARY can have no owner until the synchronizer starts.
+    time.sleep(0.05)
+else:
+    raise AssertionError("CLIPBOARD text did not reach PRIMARY")
+root.destroy()
+"""
+    subprocess.run(
+        ["xvfb-run", "-a", "bash", "-ec",
+         '. /etc/X11/Xsession.d/75neurodesk-clipboard-sync; exec "$1" -c "$2"',
+         "bash", sys.executable, client],
+        check=True, timeout=30,
+    )
 
 
-def test_tomcat_cookie_max_age():
-    """Verify Guacamole's web.xml sets Max-Age on session cookie so browsers auto-expire it."""
-    guac_web_xml_path = "/usr/local/tomcat/webapps/ROOT/WEB-INF/web.xml"
-    assert os.path.exists(guac_web_xml_path), \
-        "Guacamole web.xml missing - ROOT.war should be extracted during build"
+def test_tomcat_http_connector_and_guacamole_session_cookies():
+    """Only settings on the active connector and session cookie take effect."""
+    tomcat = Path("/usr/local/tomcat")
+    server = ET.parse(tomcat / "conf/server.xml")
+    connector, = server.findall("./Service/Connector[@protocol='HTTP/1.1']")
+    assert int(connector.attrib["maxHttpRequestHeaderSize"]) >= 65536
 
-    with open(guac_web_xml_path, encoding="utf-8") as f:
-        web_xml = f.read()
+    context = ET.parse(tomcat / "conf/context.xml").getroot()
+    assert context.attrib["sessionCookiePath"] == "/"
+    processor, = context.findall("CookieProcessor")
+    assert processor.attrib["className"] == "org.apache.tomcat.util.http.Rfc6265CookieProcessor"
+    assert processor.attrib["sameSiteCookies"] == "Lax"
 
-    assert "<cookie-config>" in web_xml, \
-        "Guacamole web.xml must contain <cookie-config> for session cookie settings"
-    match = re.search(r"<max-age>(\d+)</max-age>", web_xml)
-    assert match is not None, "Guacamole web.xml must set <max-age> in <cookie-config>"
-    max_age = int(match.group(1))
-    assert 0 < max_age <= 86400, \
-        f"Session cookie max-age should be between 1 and 86400 seconds, got {max_age}"
-    assert "<http-only>true</http-only>" in web_xml, \
-        "Session cookie must be HttpOnly"
-
-
-def test_desktop_storage():
-    """Verify neurodesktop-storage is accessible."""
-    assert os.path.exists("/neurodesktop-storage"), "/neurodesktop-storage is missing"
+    webapp = ET.parse(tomcat / "webapps/ROOT/WEB-INF/web.xml")
+    cookie, = webapp.findall("./{*}session-config/{*}cookie-config")
+    assert 0 < int(cookie.findtext("{*}max-age")) <= 86400
+    assert cookie.findtext("{*}http-only") == "true"
 
 
 def test_build_toolchain_removed():

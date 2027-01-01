@@ -6,11 +6,8 @@ also in the original ``session`` table. Per-session rows cascade from either,
 while ``event_sequence`` and ``job`` key off a session id with no foreign key.
 """
 
-import os
-from pathlib import Path
 import sqlite3
 import subprocess
-import sys
 
 import pytest
 
@@ -97,16 +94,18 @@ def test_prune_removes_sessions_whose_directory_was_deleted(tmp_path, upgraded):
     db = tmp_path / "opencode.db"
     _make_db(db, [
         ("ses_live", str(live)),
-        ("ses_gone", str(tmp_path / "deleted")),
+        ("ses_gone", str(tmp_path / "deleted") + "/"),
+        ("ses_unmounted", str(tmp_path / "unmounted" / "project")),
+        ("ses_unknown", ""),
     ], upgraded=upgraded)
 
     removed = ocp.prune(str(db), apply=True, log=lambda *a: None)
 
     assert removed == 1
-    con = sqlite3.connect(db)
+    # Missing storage and sessions with no directory are not evidence of
+    # deletion. Keep them alongside the live project, in both schemas.
     for table in ("session_v2", "session") if upgraded else ("session_v2",):
-        assert [r[0] for r in con.execute(f"select id from {table}")] == ["ses_live"]
-    con.close()
+        assert _ids(db, table) == ["ses_live", "ses_unknown", "ses_unmounted"]
 
 
 def test_prune_cascades_to_every_row_of_the_session(tmp_path):
@@ -130,23 +129,6 @@ def test_prune_cascades_to_every_row_of_the_session(tmp_path):
     assert counts["event_sequence"] == 1, "only the session's sequence goes"
     assert counts["credential"] == 1, "unrelated tables must be untouched"
     assert counts["project"] == 1
-
-
-def test_prune_keeps_sessions_under_an_unmounted_volume(tmp_path):
-    """A whole missing subtree means "not mounted", not "deleted".
-
-    This runs at container start, where a bind mount may not be in place yet.
-    Treating a not-yet-mounted path as deleted would destroy the history of
-    work that is perfectly alive, so the parent must still exist to prove the
-    directory itself was removed.
-    """
-    db = tmp_path / "opencode.db"
-    _make_db(db, [("ses_unmounted", str(tmp_path / "not-mounted" / "project"))])
-
-    removed = ocp.prune(str(db), apply=True, log=lambda *a: None)
-
-    assert removed == 0
-    assert _counts(db)["session_v2"] == 1
 
 
 def _add_project(db, project_id, worktree, sessions=(), directories=()):
@@ -213,58 +195,40 @@ def test_dry_run_reports_stale_projects_without_deleting(tmp_path):
     assert lines[-1].startswith("[INFO] 0 stale session(s) and 1 stale project(s)")
 
 
-def test_directory_is_stale_requires_a_missing_dir_with_a_live_parent():
-    """The staleness rule itself, independent of any database."""
-    existing = {"/home/jovyan", "/home/jovyan/live", "/tmp"}
-    isdir = existing.__contains__
-
-    assert ocp.directory_is_stale("/home/jovyan/gone", isdir)
-    assert ocp.directory_is_stale("/home/jovyan/gone/", isdir)
-    assert not ocp.directory_is_stale("/home/jovyan/live", isdir)
-    assert not ocp.directory_is_stale("/mnt/unmounted/project", isdir)
-    assert not ocp.directory_is_stale("", isdir)
-    assert not ocp.directory_is_stale(None, isdir)
-
-
-def test_dry_run_is_the_default_and_deletes_nothing(tmp_path):
-    """Running without --apply reports but never removes."""
+def test_prune_replaces_the_backup_with_each_pre_deletion_snapshot(tmp_path):
     db = tmp_path / "opencode.db"
-    _make_db(db, [("ses_gone", str(tmp_path / "deleted"))])
-    before = _counts(db)
-
-    removed = ocp.prune(str(db), apply=False, log=lambda *a: None)
-
-    assert removed == 0
-    assert _counts(db) == before
-
-
-def test_prune_writes_a_single_rolling_backup(tmp_path):
-    """Unattended startup runs must not grow the home directory unbounded."""
-    db = tmp_path / "opencode.db"
+    project = tmp_path / "project"
+    project.mkdir()
     _make_db(db, [
-        ("ses_a", str(tmp_path / "deleted_a")),
-        ("ses_b", str(tmp_path / "deleted_b")),
+        ("ses_a", str(tmp_path / "deleted")),
+        ("ses_b", str(project)),
     ])
 
-    ocp.prune(str(db), apply=True, log=lambda *a: None)
-    backup = Path(str(db) + ocp.BACKUP_SUFFIX)
-    assert backup.is_file()
-    assert sqlite3.connect(backup).execute(
-        "select count(*) from session_v2"
-    ).fetchone()[0] == 2
+    ocp.prune(str(db), apply=True)
+    backup = tmp_path / "opencode.db.prune-backup"
+    assert _ids(backup, "session_v2") == ["ses_a", "ses_b"]
+    assert _ids(db, "session_v2") == ["ses_b"]
 
-    _make_db(tmp_path / "second.db", [("ses_c", str(tmp_path / "deleted_c"))])
-    ocp.prune(str(db), apply=True, log=lambda *a: None)
-    assert len(list(tmp_path.glob("*" + ocp.BACKUP_SUFFIX))) == 1
+    project.rmdir()
+    ocp.prune(str(db), apply=True)
+    assert _ids(backup, "session_v2") == ["ses_b"]
+    assert _ids(backup, "session_message", "session_id") == ["ses_b"]
+    assert _ids(db, "session_v2") == []
+    assert list(tmp_path.glob("*.prune-backup*")) == [backup]
 
 
-def test_missing_or_unreadable_database_is_a_quiet_no_op(tmp_path):
-    """Startup must not fail because OpenCode has never run."""
-    assert ocp.prune(str(tmp_path / "absent.db"), apply=True, log=lambda *a: None) == 0
+def test_prune_never_creates_or_replaces_an_unusable_database(tmp_path):
+    path = tmp_path / "opencode.db"
+    ocp.prune(str(path), apply=True)
+    assert not path.exists()
 
-    not_a_db = tmp_path / "garbage.db"
-    not_a_db.write_text("not a database", encoding="utf-8")
-    assert ocp.prune(str(not_a_db), apply=True, log=lambda *a: None) == 0
+    original = b"not a database"
+    path.write_bytes(original)
+    messages = []
+    ocp.prune(str(path), apply=True, log=messages.append)
+    assert any("WARN" in message and str(path) in message for message in messages)
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_disable_env_var_skips_the_prune_entirely(tmp_path, monkeypatch):
@@ -287,21 +251,21 @@ def test_script_runs_standalone_as_a_dry_run(tmp_path):
     db = tmp_path / "opencode.db"
     _make_db(db, [("ses_gone", str(tmp_path / "deleted"))])
 
+    before = _counts(db)
     result = subprocess.run(
-        [sys.executable, str(ocp.SOURCE_PATH), "--db", str(db)],
-        capture_output=True, text=True, check=True,
+        [str(ocp.SOURCE_PATH), "--db", str(db)],
+        capture_output=True, text=True, check=True, timeout=15,
     )
 
+    assert str(tmp_path / "deleted") in result.stdout
     assert "pass --apply" in result.stdout
-    assert _counts(db)["session_v2"] == 1
-    assert os.access(ocp.SOURCE_PATH, os.X_OK)
+    assert _counts(db) == before
+    assert not (tmp_path / "opencode.db.prune-backup").exists()
 
 
 def test_startup_script_does_not_run_the_manual_prune():
     """Database maintenance must not delay startup or race a live OpenCode."""
     startup = repo_path("config/jupyter/jupyterlab_startup.sh")
-    if not startup.is_file():
-        pytest.skip("repository checkout not available")
     text = startup.read_text(encoding="utf-8")
     assert "opencode_prune_sessions.py" not in text
 

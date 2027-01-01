@@ -14,7 +14,9 @@ fallback to the modelinfo's *.context_length key.
 
 import json
 import subprocess
-import textwrap
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -89,41 +91,25 @@ CLAUDE_FIXTURE = (
 )
 
 
-def test_settings_patch_rewrites_settings_command():
-    patcher = load_patcher_module()
-
-    patched, changed = patcher.patch_settings_bundle_text(BUNDLE_FIXTURE)
-
-    assert changed
-    assert patcher.SETTINGS_MARKER in patched
-    # The panel is rebuilt after awaiting fresh capabilities.
-    assert "execute:async t=>{" in patched
-    assert "await T.fetchCapabilities()" in patched
-    assert "U.isDisposed||U.dispose();" in patched
-    # The stale-cache fast path is gone.
-    assert "U.isDisposed&&(U=O())" not in patched
-    # Everything around the command registration is untouched.
-    assert patched.startswith("class T{static async initialize()")
-    assert patched.endswith("e.shell.activateById(U.id)}})")
-
-
-def test_settings_patch_is_idempotent():
-    patcher = load_patcher_module()
-
-    patched, _ = patcher.patch_settings_bundle_text(BUNDLE_FIXTURE)
-    repatched, changed = patcher.patch_settings_bundle_text(patched)
-
-    assert not changed
-    assert repatched == patched
+def _patch_file(tmp_path, target, name, source):
+    """Exercise each explicit CLI selector and return the shipped transformation."""
+    path = tmp_path / name
+    path.write_text(source)
+    subprocess.run(
+        [sys.executable, repo_path("config/agents/patch_nbi.py"), target, path],
+        check=True, capture_output=True, text=True, timeout=15,
+    )
+    return path.read_text()
 
 
 @pytest.mark.parametrize("arguments,selected_tab", [({}, None), ({"tab": "mcp"}, "mcp")])
-def test_settings_open_uses_fresh_capabilities_and_preserves_requested_tab(arguments, selected_tab):
-    patcher = load_patcher_module()
-    patched, _ = patcher.patch_settings_bundle_text(BUNDLE_FIXTURE)
+def test_settings_open_uses_fresh_capabilities_and_preserves_requested_tab(
+    tmp_path, arguments, selected_tab,
+):
+    patched = _patch_file(tmp_path, "--bundles", "chunk.js", BUNDLE_FIXTURE)
     command = patched[patched.index("e.commands.addCommand("):]
     program = r'''
-let execute, capabilities = "old", disposed = false, shown;
+let execute, label, capabilities = "old", disposed = false, shown;
 const T = {async fetchCapabilities() {
     await Promise.resolve();
     capabilities = "fresh";
@@ -134,35 +120,20 @@ const O = () => ({
 });
 let U = {isDisposed: false, dispose() {disposed = true;}};
 const pe = {openConfigurationDialog: "settings"};
-const x = {__: (label) => label};
+const x = {__: (text) => "localized " + text};
 const e = {
-    commands: {addCommand(id, options) {execute = options.execute;}},
+    commands: {addCommand(id, options) {({execute, label} = options);}},
     shell: {add(panel) {shown = panel;}, activateById() {}}
 };
 '''
     program += command + ";\n"
     program += "execute(" + json.dumps(arguments) + ").then(() => console.log(JSON.stringify({"
-    program += "disposed, model: shown.content.model, tab: shown.content.tab ?? null})));"
+    program += "label, disposed, model: shown.content.model, tab: shown.content.tab ?? null})));"
     result = subprocess.run(["node", "-e", program], capture_output=True, text=True, check=True)
-    assert json.loads(result.stdout) == {"disposed": True, "model": "fresh", "tab": selected_tab}
-
-
-def test_settings_patch_keeps_the_translated_command_label():
-    patcher = load_patcher_module()
-
-    patched, _ = patcher.patch_settings_bundle_text(BUNDLE_FIXTURE)
-
-    assert '{label:x.__("Notebook Intelligence Settings"),execute:async t=>' in patched
-
-
-def test_settings_patch_leaves_unrelated_text_alone():
-    patcher = load_patcher_module()
-
-    text = "console.log('no settings command here')"
-    patched, changed = patcher.patch_settings_bundle_text(text)
-
-    assert not changed
-    assert patched == text
+    assert json.loads(result.stdout) == {
+        "label": "localized Notebook Intelligence Settings",
+        "disposed": True, "model": "fresh", "tab": selected_tab,
+    }
 
 
 def test_settings_patch_refuses_partial_match():
@@ -178,31 +149,6 @@ def test_settings_patch_refuses_partial_match():
         patcher.patch_settings_bundle_text(command_only)
 
 
-def test_ollama_patch_replaces_context_lookup():
-    patcher = load_patcher_module()
-
-    patched, changed = patcher.patch_ollama_provider_text(OLLAMA_FIXTURE)
-
-    assert changed
-    assert patcher.OLLAMA_MARKER in patched
-    assert patcher.OLLAMA_ANCHOR not in patched
-    # The patched module must still be valid Python.
-    compile(patched, "ollama_llm_provider.py", "exec")
-    # Everything around the lookup is untouched.
-    assert patched.startswith("class OllamaLLMProvider:")
-    assert patched.endswith('log.warning(f"Failed to update supported Ollama models: {e}")\n')
-
-
-def test_ollama_patch_is_idempotent():
-    patcher = load_patcher_module()
-
-    patched, _ = patcher.patch_ollama_provider_text(OLLAMA_FIXTURE)
-    repatched, changed = patcher.patch_ollama_provider_text(patched)
-
-    assert not changed
-    assert repatched == patched
-
-
 @pytest.mark.parametrize("replacement", ["", "    "])
 def test_ollama_patch_rejects_changed_nesting(replacement):
     patcher = load_patcher_module()
@@ -216,122 +162,57 @@ def test_ollama_patch_rejects_changed_nesting(replacement):
         patcher.patch_ollama_provider_text(changed)
 
 
-def test_ollama_patch_refuses_when_anchor_missing():
-    """A notebook_intelligence upgrade that rewrites the provider must fail
-    the image build instead of silently reintroducing the dropped models."""
-    patcher = load_patcher_module()
+def test_patched_ollama_provider_lists_supported_models_after_a_bad_entry(tmp_path, monkeypatch):
+    """Run the patched provider's loop with an offline Ollama client."""
+    client = MagicMock()
+    client.list.return_value.models = [
+        SimpleNamespace(model=name, details=SimpleNamespace(family=family))
+        for name, family in [("incomplete", ""), ("imported", ""), ("native", "llama")]
+    ]
+    metadata = {
+        "incomplete": {"general.architecture": "mystery"},
+        "imported": {"general.architecture": "gemma4", "gemma4.context_length": 262144},
+        # Put the unrelated key first so taking the first match is wrong.
+        "native": {"other.context_length": 1, "llama.context_length": 4096},
+    }
+    client.show.side_effect = lambda name: SimpleNamespace(modelinfo=metadata[name])
+    ollama = MagicMock()
+    ollama.Client.return_value.__enter__.return_value = client
+    monkeypatch.setitem(sys.modules, "ollama", ollama)
+    namespace = {
+        "OLLAMA_EMBEDDING_FAMILIES": set(),
+        "OllamaChatModel": lambda provider, name, label, context: (name, context),
+        "log": MagicMock(),
+    }
+    patched = _patch_file(tmp_path, "--ollama", "ollama.py", OLLAMA_FIXTURE)
+    exec(patched, namespace)
+    provider = namespace["OllamaLLMProvider"]()
+    provider.update_chat_model_list()
+    assert provider._chat_models == [("imported", 262144), ("native", 4096)]
+    assert "incomplete" in str(namespace["log"].error.call_args)
 
-    with pytest.raises(ValueError):
-        patcher.patch_ollama_provider_text("def update_chat_model_list(): pass\n")
 
-
-def run_replacement(patcher, model_family, model_info):
-    namespace = {"model_family": model_family, "model_info": model_info}
-    exec(textwrap.dedent(patcher.OLLAMA_REPLACEMENT), namespace)
-    return namespace["context_window"]
-
-
-def test_ollama_fallback_registers_empty_family_models():
-    """The mlx/safetensors case: empty family from `ollama list`, real
-    context length only under the architecture-prefixed modelinfo key."""
-    patcher = load_patcher_module()
-
-    context_window = run_replacement(
-        patcher,
-        "",
-        {"general.architecture": "gemma4", "gemma4.context_length": 262144},
+@pytest.mark.parametrize("target,source", [
+    ("--bundles", "var unrelated=1;"),
+    ("--ollama", "def update_chat_model_list(): pass"),
+    ("--claude", "class ClaudeCodeClient:\n    pass\n"),
+    ("--ollama", None),
+    ("--claude", None),
+])
+def test_cli_rejects_incompatible_or_missing_targets_without_writing(tmp_path, target, source):
+    path = tmp_path / ("chunk.js" if target == "--bundles" else "provider.py")
+    if source is not None:
+        path.write_text(source)
+    result = subprocess.run(
+        [sys.executable, repo_path("config/agents/patch_nbi.py"), target, path],
+        capture_output=True, text=True, timeout=15,
     )
-
-    assert context_window == 262144
-
-
-def test_ollama_fallback_keeps_exact_family_lookup():
-    patcher = load_patcher_module()
-
-    context_window = run_replacement(
-        patcher,
-        "llama",
-        {"llama.context_length": 4096, "other.context_length": 1},
-    )
-
-    assert context_window == 4096
-
-
-def test_ollama_fallback_still_skips_models_without_context_length():
-    """No *.context_length key must keep upstream's behavior: raise, log,
-    and skip the model."""
-    patcher = load_patcher_module()
-
-    with pytest.raises(KeyError):
-        run_replacement(patcher, "", {"general.architecture": "mystery"})
-
-
-def test_main_fails_when_bundle_anchor_missing(tmp_path):
-    """A notebook_intelligence upgrade that changes the bundle must fail the
-    image build instead of silently reintroducing the stale-save bug."""
-    patcher = load_patcher_module()
-
-    bundle = tmp_path / "chunk.js"
-    bundle.write_text("var unrelated=1;", encoding="utf-8")
-
-    assert patcher.main(["--bundles", str(tmp_path / "*.js")]) == 1
-
-
-def test_main_patches_and_reruns_cleanly(tmp_path):
-    patcher = load_patcher_module()
-
-    bundle = tmp_path / "chunk.js"
-    bundle.write_text(BUNDLE_FIXTURE, encoding="utf-8")
-
-    assert patcher.main(["--bundles", str(tmp_path / "*.js")]) == 0
-    assert patcher.SETTINGS_MARKER in bundle.read_text(encoding="utf-8")
-    # Second run: already patched, still success.
-    assert patcher.main(["--bundles", str(tmp_path / "*.js")]) == 0
-
-
-def test_main_patches_ollama_provider(tmp_path):
-    patcher = load_patcher_module()
-
-    provider = tmp_path / "ollama_llm_provider.py"
-    provider.write_text(OLLAMA_FIXTURE, encoding="utf-8")
-
-    assert patcher.main(["--ollama", str(provider)]) == 0
-    assert patcher.OLLAMA_MARKER in provider.read_text(encoding="utf-8")
-    assert patcher.main(["--ollama", str(provider)]) == 0
-
-
-def test_main_fails_when_ollama_provider_missing(tmp_path):
-    patcher = load_patcher_module()
-
-    assert patcher.main(["--ollama", str(tmp_path / "missing.py")]) == 1
-
-
-def test_claude_patch_gates_background_connect():
-    patcher = load_patcher_module()
-
-    patched, changed = patcher.patch_claude_module_text(CLAUDE_FIXTURE)
-
-    assert changed
-    assert patcher.CLAUDE_MARKER in patched
-    assert patcher.CLAUDE_ANCHOR not in patched
-    compile(patched, "claude.py", "exec")
-
-
-def test_claude_patch_is_idempotent():
-    patcher = load_patcher_module()
-
-    patched, _ = patcher.patch_claude_module_text(CLAUDE_FIXTURE)
-    repatched, changed = patcher.patch_claude_module_text(patched)
-
-    assert not changed
-    assert repatched == patched
-
-
-def test_claude_patch_refuses_when_anchor_missing():
-    patcher = load_patcher_module()
-
-    with pytest.raises(ValueError, match="anchor no longer matches"):
-        patcher.patch_claude_module_text("class ClaudeCodeClient:\n    pass\n")
+    assert result.returncode == 1
+    assert "ERROR:" in result.stderr
+    if source is None:
+        assert not path.exists()
+    else:
+        assert path.read_text() == source
 
 
 @pytest.mark.parametrize("claude_settings,expected_connects", [
@@ -339,33 +220,13 @@ def test_claude_patch_refuses_when_anchor_missing():
     ({"enabled": False}, 0),
     ({"enabled": True}, 1),
 ])
-def test_claude_patch_skips_startup_connect_when_disabled(claude_settings, expected_connects):
-    from types import SimpleNamespace
-
-    patcher = load_patcher_module()
-    patched, _ = patcher.patch_claude_module_text(CLAUDE_FIXTURE)
+def test_claude_patch_skips_startup_connect_when_disabled(tmp_path, claude_settings, expected_connects):
+    patched = _patch_file(tmp_path, "--claude", "claude.py", CLAUDE_FIXTURE)
     namespace = {}
     exec(patched, namespace)
     host = SimpleNamespace(nbi_config=SimpleNamespace(claude_settings=claude_settings))
     client = namespace["ClaudeCodeClient"](host, None)
     assert getattr(client, "connected_count", 0) == expected_connects
-
-
-def test_main_patches_claude_module(tmp_path):
-    patcher = load_patcher_module()
-
-    claude_mod = tmp_path / "claude.py"
-    claude_mod.write_text(CLAUDE_FIXTURE, encoding="utf-8")
-
-    assert patcher.main(["--claude", str(claude_mod)]) == 0
-    assert patcher.CLAUDE_MARKER in claude_mod.read_text(encoding="utf-8")
-    assert patcher.main(["--claude", str(claude_mod)]) == 0
-
-
-def test_main_fails_when_claude_module_missing(tmp_path):
-    patcher = load_patcher_module()
-
-    assert patcher.main(["--claude", str(tmp_path / "missing.py")]) == 1
 
 
 def test_main_without_args_patches_all_targets(tmp_path, monkeypatch):
@@ -383,10 +244,17 @@ def test_main_without_args_patches_all_targets(tmp_path, monkeypatch):
     monkeypatch.setattr(patcher, "DEFAULT_OLLAMA_PROVIDER_GLOB", str(provider))
     monkeypatch.setattr(patcher, "DEFAULT_CLAUDE_MODULE_GLOB", str(claude_mod))
 
+    unrelated = tmp_path / "unrelated.js"
+    unrelated.write_text("console.log('other extension')\n")
+    targets = [bundle, provider, claude_mod]
+    originals = [path.read_bytes() for path in targets]
     assert patcher.main([]) == 0
-    assert patcher.SETTINGS_MARKER in bundle.read_text(encoding="utf-8")
-    assert patcher.OLLAMA_MARKER in provider.read_text(encoding="utf-8")
-    assert patcher.CLAUDE_MARKER in claude_mod.read_text(encoding="utf-8")
+    patched = [path.read_bytes() for path in targets]
+    for path, before, after in zip(targets, originals, patched, strict=True):
+        assert before != after, path
+    assert patcher.main([]) == 0
+    assert [path.read_bytes() for path in targets] == patched
+    assert unrelated.read_text() == "console.log('other extension')\n"
 
 
 def test_dockerfile_patches_the_compatible_published_nbi_frontend():

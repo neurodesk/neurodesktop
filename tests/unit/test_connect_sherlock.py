@@ -25,14 +25,6 @@ def run_bash(command: str, *, env: dict[str, str] | None = None):
     )
 
 
-def test_connect_sherlock_is_valid_bash():
-    result = subprocess.run(
-        ["bash", "-n", SCRIPT], check=False, capture_output=True, text=True
-    )
-
-    assert result.returncode == 0, result.stderr
-
-
 def test_sherlock_disables_container_ssh_in_the_apptainer_invocation(tmp_path):
     setup = SCRIPT.read_text(encoding="utf-8").split(
         "unset APPTAINERENV_HOME\n", 1
@@ -55,6 +47,8 @@ NEURODESKTOP_DISABLE_SSH=false
     assert "NEURODESKTOP_DISABLE_SSH=true" in settings
     assert "CVMFS_DISABLE=true" in settings
     assert "--ServerApp.ip=127.0.0.1" in argv
+    assert not any(arg.startswith("--ServerApp.jpserver_extensions") for arg in argv)
+    assert not any(s.startswith("NEURODESKTOP_DISABLE_JPSERVER_EXTENSIONS=") for s in settings)
 
 
 @pytest.mark.parametrize("allocation,expected_limits", [
@@ -86,6 +80,7 @@ export PROBE_HOME={shlex.quote(str(tmp_path))}
 run_foreground_neurodesk_session() {{ shift 3; "$@"; }}
 ssh() {{
     local remote="${{!#}}"
+    printf '%s\\n' "${{@:1:$#-1}}" >> "$PROBE_HOME/ssh-options"
     if [[ "$remote" == salloc* ]]; then
         bash -c "$remote"
     else
@@ -110,38 +105,30 @@ export -f ssh salloc
     values = dict(item.split("=", 1) for item in inherited.read_text().split("\0") if item)
     assert (values.get("MEM_LIMIT"), values.get("CPU_LIMIT")) == expected_limits
     assert {key: values.get(key) for key in allocation} == allocation
+    options = (tmp_path / "ssh-options").read_text().splitlines()
+    assert options.count("-T") == options.count("ExitOnForwardFailure=yes") == 2
+    assert "-t" not in options
+    assert options.count("32338:localhost:32338") == 2
 
 
-def test_connect_sherlock_keeps_image_server_extensions_enabled():
-    source = SCRIPT.read_text(encoding="utf-8")
-
-    assert "--ServerApp.jpserver_extensions" not in source
-    assert "NEURODESKTOP_DISABLE_JPSERVER_EXTENSIONS" not in source
-    assert "'jupyter_server_fileid': False" not in source
-
-
-def test_connect_sherlock_updates_from_neurodesktop_repository():
-    source = SCRIPT.read_text(encoding="utf-8")
-
-    assert (
-        "https://raw.githubusercontent.com/neurodesk/neurodesktop/"
-        "refs/heads/main/scripts/connectSherlock.sh"
-    ) in source
-
-
-def test_sherlock_tunnels_do_not_request_ttys_for_fixed_commands():
-    source = SCRIPT.read_text(encoding="utf-8")
-
-    assert "ExitOnForwardFailure=yes -t" not in source
-    assert 'ssh -S "$SSH_SOCKET" -o ExitOnForwardFailure=yes -T \\' in source
-    assert (
-        'ssh -S "$CTRL_SOCKET" -o ExitOnForwardFailure=yes -T -L '
-        '"${TUNNEL_PORT}:localhost:${TUNNEL_PORT}"'
-    ) in source
-    assert (
-        "ssh -o ExitOnForwardFailure=yes -T -L "
-        "${TUNNEL_PORT}:localhost:${NOTEBOOK_PORT}"
-    ) in source
+def test_attach_forwards_to_the_allocated_node_without_a_tty():
+    result = run_bash(f"""
+source {shlex.quote(str(SCRIPT))}
+port_is_free_local() {{ return 0; }}
+port_is_free_remote() {{ return 0; }}
+ssh() {{ printf '%s\\n' "$@"; }}
+hold_neurodesk_tunnel socket login compute-7 32338 8888
+""")
+    assert result.returncode == 0, result.stderr
+    *outer, nested = result.stdout.splitlines()
+    assert outer[-1] == "login"
+    assert "-T" in outer and "-t" not in outer
+    assert outer[outer.index("-L") + 1] == "32338:localhost:32338"
+    inner = shlex.split(nested)
+    assert inner[0] == "ssh" and inner[-1] == "compute-7"
+    assert "-N" in inner and "-t" not in inner
+    assert inner[inner.index("-L") + 1] == "32338:localhost:8888"
+    assert "ExitOnForwardFailure=yes" in outer and "ExitOnForwardFailure=yes" in inner
 
 
 def test_notebook_url_is_printed_in_a_separate_access_banner():
@@ -245,16 +232,27 @@ fi
 
     env = os.environ.copy()
     env.pop("CONNECT_SHERLOCK_SKIP_UPDATE_REEXEC", None)
+    env.pop("CONNECT_SHERLOCK_UPDATE_SOURCE_URL", None)
     env["CONNECT_SHERLOCK_TEST_CANDIDATE"] = str(candidate)
     command = f"""
 source {shlex.quote(str(SCRIPT))}
-download_connect_sherlock_update() {{ cp "$CONNECT_SHERLOCK_TEST_CANDIDATE" "$1"; }}
+curl() {{
+    while (( $# )); do
+        case "$1" in
+            https://*) printf '%s\\n' "$1" ;;
+            -o) cp "$CONNECT_SHERLOCK_TEST_CANDIDATE" "$2"; shift ;;
+        esac
+        shift
+    done
+}}
 self_update_connect_sherlock {shlex.quote(str(old_script))} sentinel <<<'y'
 """
     result = run_bash(command, env=env)
 
     assert result.returncode == 0, result.stderr
     assert "Updated connectSherlock.sh" in result.stdout
+    assert ("https://raw.githubusercontent.com/neurodesk/neurodesktop/"
+            "refs/heads/main/scripts/connectSherlock.sh") in result.stdout
     assert "updated copy ran with sentinel" in result.stdout
     assert old_script.read_text(encoding="utf-8") == candidate.read_text(
         encoding="utf-8"
@@ -355,17 +353,6 @@ def extract_binds(argv: list[str]) -> list[str]:
         for index, arg in enumerate(argv)
         if arg == "--bind" and index + 1 < len(argv)
     ]
-
-
-def test_neurodesk_setup_script_is_valid_bash(tmp_path):
-    setup_script = tmp_path / "neurodesk_setup.sh"
-    setup_script.write_text(extract_neurodesk_setup_script(), encoding="utf-8")
-
-    result = subprocess.run(
-        ["bash", "-n", setup_script], check=False, capture_output=True, text=True
-    )
-
-    assert result.returncode == 0, result.stderr
 
 
 def test_sherlock_setup_binds_scontrol_plugindir_and_stages_plugin_deps(tmp_path):

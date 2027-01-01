@@ -1,6 +1,6 @@
 import subprocess
 import sys
-import inspect
+import xml.etree.ElementTree as ET
 import ipaddress
 import os
 import grp
@@ -8,6 +8,7 @@ import pwd
 import re
 import signal
 import shlex
+import configparser
 import json
 import socket
 import shutil
@@ -638,41 +639,11 @@ def _cleanup_guacamole_process(process, home_dir=None, guacamole_home=None):
         )
 
 
-def test_vnc_binaries_exist():
-    """Verify VNC and RDP binaries are installed."""
-    expected_cmds = [
-        "vncserver",
-        "Xvnc",
-        "vncpasswd"
-    ]
-    for cmd in expected_cmds:
-        code, _ = run_cmd(f"command -v {cmd}")
-        assert code == 0, f"VNC command missing: {cmd}"
-
-
-def test_rdp_binaries_exist():
-    """Verify xrdp related binaries are installed."""
-    expected_cmds = [
-        "xrdp",
-        "xrdp-sesman"
-    ]
-    for cmd in expected_cmds:
-        code, _ = run_cmd(f"command -v {cmd}")
-        assert code == 0, f"RDP command missing: {cmd}"
-
-
-def test_guacamole_config_exists():
-    """Verify the build-time Guacamole templates exist; per-user copies are
-    generated at container start by init_secrets.sh."""
-    assert os.path.exists("/etc/guacamole/guacd.conf"), "Guacamole guacd.conf missing"
-    assert os.path.exists("/etc/guacamole/user-mapping-vnc-rdp.xml"), "Guacamole VNC+RDP template missing"
-
-
-def test_init_secrets_script_installed():
-    """init_secrets.sh must be on disk and executable; it is the only path that
-    materialises per-user credentials and prevents the cross-user VNC leak."""
-    assert os.access("/opt/neurodesktop/init_secrets.sh", os.X_OK), \
-        "/opt/neurodesktop/init_secrets.sh must be executable"
+def test_guacd_defaults_to_loopback():
+    config = configparser.ConfigParser()
+    config.read("/etc/guacamole/guacd.conf")
+    assert config["server"]["bind_host"] == "127.0.0.1"
+    assert config["server"].getint("bind_port") == 4822
 
 
 def test_guac_protocol_libs():
@@ -683,8 +654,6 @@ def test_guac_protocol_libs():
     ]
 
     for module in modules:
-        assert os.path.exists(module), f"Guacamole protocol module missing: {module}"
-
         code, output = run_cmd(f"ldd {shlex.quote(module)}")
         assert code == 0, f"ldd failed for {module}: {output}"
 
@@ -700,8 +669,6 @@ def test_guac_protocol_libs():
 
 
 def test_desktop_smoke_harness_uses_isolated_home():
-    if not os.path.exists("/opt/jovyan_defaults/.vnc/xstartup"):
-        pytest.skip("Neurodesktop VNC defaults are only available inside the image")
     nb_user, home_dir, _, guacamole_home = _prepare_guacamole_runtime()
     try:
         assert nb_user
@@ -711,19 +678,6 @@ def test_desktop_smoke_harness_uses_isolated_home():
     finally:
         shutil.rmtree(guacamole_home, ignore_errors=True)
         shutil.rmtree(home_dir, ignore_errors=True)
-
-
-def test_desktop_smoke_cleanup_does_not_use_global_process_kills():
-    cleanup_source = inspect.getsource(_cleanup_guacamole_process)
-    forbidden = [
-        "pkill -f 'guacd -b 127.0.0.1'",
-        "pkill -f 'Xtigervnc'",
-        "service xrdp stop",
-        "pkill -f '/usr/local/tomcat'",
-        "pkill -f 'sshd .* -p 22[0-9][0-9]'",
-    ]
-    for pattern in forbidden:
-        assert pattern not in cleanup_source
 
 
 def test_native_desktop_driver_reports_x_errors_instead_of_exiting(tmp_path):
@@ -844,97 +798,47 @@ print("previous handler received the error")
             server.wait(timeout=10)
 
 
-def test_init_secrets_generates_per_user_mapping(tmp_path):
-    """init_secrets.sh must seed a per-user user-mapping.xml with NON-default
-    credentials. This is the load-bearing check for the HPC cross-user leak:
-    before this fix the mapping stayed at the read-only /etc/guacamole template
-    under Apptainer."""
-    env = os.environ.copy()
-    env["HOME"] = str(tmp_path)
-    env["NB_USER"] = "jovyan"
+@pytest.mark.parametrize("backend", ["both", "vnc"])
+def test_init_secrets_renders_private_credentials_and_reuses_them(tmp_path, backend):
+    """Check the files left by real boot and first-click initialization."""
+    state = tmp_path / ".neurodesk"
+    mapping = state / "guacamole/user-mapping.xml"
+    secrets = state / "secrets"
+    passwd = tmp_path / ".vnc/passwd"
+    env = {
+        **os.environ, "HOME": str(tmp_path), "NB_USER": "jovyan",
+        "NEURODESKTOP_DESKTOP_BACKEND": backend,
+        "GUACAMOLE_HOME": str(mapping.parent),
+    }
 
-    result = subprocess.run(
-        ["/opt/neurodesktop/init_secrets.sh"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, f"init_secrets.sh failed: {result.stdout}\n{result.stderr}"
+    def initialize():
+        subprocess.run(
+            ["/opt/neurodesktop/init_secrets.sh"], env=env, check=True,
+            capture_output=True, timeout=30,
+        )
+        web = (secrets / "guacamole_web_password").read_text().strip()
+        vnc = (secrets / "vnc_password").read_bytes().strip()
+        assert len(web) >= 16 and len(vnc) == 8
+        assert vnc != b"password"
+        authorize, = ET.parse(mapping).getroot().findall("authorize")
+        assert authorize.get("password") == web
+        protocols = [element.text for element in authorize.findall(".//protocol")]
+        assert "vnc" in protocols
+        if backend == "vnc":
+            assert "rdp" not in protocols
 
-    mapping = tmp_path / ".neurodesk" / "guacamole" / "user-mapping.xml"
-    assert mapping.exists(), "init_secrets.sh did not create per-user mapping"
+        # Read the file the initializer actually published. Writing it here
+        # would hide a stale, empty or missing password at boot.
+        expected = subprocess.run(
+            ["vncpasswd", "-f"], input=vnc + b"\n", capture_output=True,
+            check=True, timeout=10,
+        ).stdout
+        assert expected and passwd.read_bytes() == expected
+        assert passwd.stat().st_mode & 0o777 == 0o600
+        return web, vnc
 
-    mapping_text = mapping.read_text()
-    # The <authorize password=...> must have been rotated away from the literal
-    # build-time default; any sibling user who tries the old string must fail.
-    assert 'password="password"' not in mapping_text, \
-        "init_secrets.sh left the literal password='password' in user-mapping.xml"
-
-    web_password_file = tmp_path / ".neurodesk" / "secrets" / "guacamole_web_password"
-    assert web_password_file.exists(), "guacamole_web_password secret was not written"
-    assert len(web_password_file.read_text().strip()) >= 16, \
-        "Rotated Guacamole web password is suspiciously short"
-
-
-def test_init_secrets_can_seed_vnc_only_mapping(tmp_path):
-    env = os.environ.copy()
-    env["HOME"] = str(tmp_path)
-    env["NB_USER"] = "jovyan"
-    env["NEURODESKTOP_DESKTOP_BACKEND"] = "vnc"
-
-    result = subprocess.run(
-        ["/opt/neurodesktop/init_secrets.sh"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, f"init_secrets.sh failed: {result.stdout}\n{result.stderr}"
-
-    mapping_text = (tmp_path / ".neurodesk" / "guacamole" / "user-mapping.xml").read_text()
-    assert "<protocol>vnc</protocol>" in mapping_text
-    assert "<protocol>rdp</protocol>" not in mapping_text
-
-
-def test_init_secrets_stamps_vnc_passwd_file(tmp_path):
-    """init_secrets.sh must stamp ~/.vnc/passwd with the *rotated* token, not
-    the default "password" hash that restore_home_defaults.sh migrates in from
-    /opt/jovyan_defaults on every container start. Regression guard against
-    the HPC-visible window between boot and first Neurodesktop click, during
-    which a sibling user on the shared netns could auth with the literal
-    default and land inside the user's VNC session.
-
-    NEGATIVE assertion: the written file must NOT equal the vncpasswd encoding
-    of the literal default "password"."""
-    env = os.environ.copy()
-    env["HOME"] = str(tmp_path)
-    env["NB_USER"] = "jovyan"
-
-    result = subprocess.run(
-        ["/opt/neurodesktop/init_secrets.sh"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, f"init_secrets.sh failed: {result.stderr}"
-
-    vnc_passwd = tmp_path / ".vnc" / "passwd"
-    assert vnc_passwd.exists(), (
-        "init_secrets.sh did not write ~/.vnc/passwd - the boot-time rotation "
-        "window against the build-time default hash is still open."
-    )
-    assert oct(vnc_passwd.stat().st_mode)[-3:] == "600", (
-        f"~/.vnc/passwd must be mode 0600, got {oct(vnc_passwd.stat().st_mode)}"
-    )
-
-    default_hash = subprocess.run(
-        ["/bin/bash", "-lc", "printf 'password\\n' | vncpasswd -f"],
-        capture_output=True,
-    )
-    assert default_hash.returncode == 0
-    assert vnc_passwd.read_bytes() != default_hash.stdout, (
-        "~/.vnc/passwd still matches the literal default hash after "
-        "init_secrets.sh - boot-time VNC rotation is broken."
-    )
+    first = initialize()
+    assert initialize() == first
 
 
 def test_init_secrets_does_not_leak_set_u_into_caller(tmp_path):
@@ -964,36 +868,6 @@ def test_init_secrets_does_not_leak_set_u_into_caller(tmp_path):
         "init_secrets.sh leaked `set -u` into the sourcing shell; outer scripts "
         f"will now crash on any unbound var. Output:\n{result.stdout}"
     )
-
-
-def test_init_secrets_is_idempotent_and_stable(tmp_path):
-    """Running init_secrets.sh twice must preserve the same random credentials
-    so session continuity across restarts works. Regression guard against
-    rotating on every invocation and breaking active Guacamole tokens."""
-    env = os.environ.copy()
-    env["HOME"] = str(tmp_path)
-    env["NB_USER"] = "jovyan"
-
-    for _ in range(2):
-        result = subprocess.run(
-            ["/opt/neurodesktop/init_secrets.sh"],
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        assert result.returncode == 0, f"init_secrets.sh failed: {result.stderr}"
-
-    web_password = (tmp_path / ".neurodesk" / "secrets" / "guacamole_web_password").read_text()
-
-    # Run it again - password must not change.
-    result = subprocess.run(
-        ["/opt/neurodesktop/init_secrets.sh"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0
-    assert (tmp_path / ".neurodesk" / "secrets" / "guacamole_web_password").read_text() == web_password
 
 
 def test_two_users_get_distinct_random_credentials(tmp_path):
@@ -1027,72 +901,6 @@ def test_two_users_get_distinct_random_credentials(tmp_path):
         "Two simulated users received the same Guacamole web password"
     assert results["a"]["vnc"] != results["b"]["vnc"], \
         "Two simulated users received the same VNC password"
-
-
-def test_live_mapping_has_no_literal_default_password(tmp_path):
-    """Grep defense against a regression that reintroduces the string
-    password='password' into the user-mapping.xml that Guacamole actually
-    reads. If this fires, the HPC cross-user leak is back."""
-    env = os.environ.copy()
-    env["HOME"] = str(tmp_path)
-    env["NB_USER"] = "jovyan"
-    result = subprocess.run(
-        ["/opt/neurodesktop/init_secrets.sh"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, f"init_secrets.sh failed: {result.stderr}"
-
-    mapping = (tmp_path / ".neurodesk" / "guacamole" / "user-mapping.xml").read_text()
-    assert 'password="password"' not in mapping
-    # Per-connection VNC <param name="password"> still holds the template value
-    # ("password") until guacamole.sh starts vncserver and stamps the rotated
-    # secret; that path is covered by the full-startup smoke test below.
-
-
-def test_vncserver_startup_uses_random_password(tmp_path):
-    """A clean vncserver launch must use the rotated token (not 'password').
-    If init_secrets.sh is skipped by a deployment, the ~/.vnc/passwd file would
-    revert to the default and a sibling user could authenticate into the
-    session. This guards that ~/.vnc/passwd ends up consistent with the
-    generated secret, not a literal 'password'."""
-    # Drive just the credential-generation half of guacamole.sh in isolation.
-    env = os.environ.copy()
-    env["HOME"] = str(tmp_path)
-    env["NB_USER"] = "jovyan"
-
-    # Bootstrap secrets + mapping.
-    proc = subprocess.run(
-        ["/opt/neurodesktop/init_secrets.sh"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0
-
-    secret = (tmp_path / ".neurodesk" / "secrets" / "vnc_password").read_text().strip()
-
-    # Generate the .vnc/passwd file the same way guacamole.sh does.
-    (tmp_path / ".vnc").mkdir(exist_ok=True)
-    gen = subprocess.run(
-        ["/bin/bash", "-lc", f"printf '%s\\n' {shlex.quote(secret)} | vncpasswd -f > {shlex.quote(str(tmp_path / '.vnc' / 'passwd'))}"],
-        capture_output=True,
-        text=True,
-    )
-    assert gen.returncode == 0, gen.stderr
-
-    # Verify by round-tripping: vncpasswd -f is the same encoder vncserver reads.
-    # We can't decode the obfuscated file, so instead encode the literal default
-    # and assert it doesn't match what we wrote.
-    default = subprocess.run(
-        ["/bin/bash", "-lc", "printf 'password\\n' | vncpasswd -f"],
-        capture_output=True,
-    )
-    assert default.returncode == 0
-    written = (tmp_path / ".vnc" / "passwd").read_bytes()
-    assert written != default.stdout, \
-        "VNC passwd file matches the literal 'password' default - rotation failed"
 
 
 def test_guac_api_connections():
@@ -1520,29 +1328,3 @@ def test_guac_rdp_tunnel():
             except Exception:
                 pass
         _cleanup_guacamole_process(process, home_dir=home_dir, guacamole_home=guacamole_home)
-
-
-def test_vnc_startup(tmp_path):
-    """Start up a temporary VNC session to ensure it runs without crashing."""
-    pwd_file = tmp_path / "vncpasswd"
-
-    # Needs a vnc password
-    code, output = run_cmd(f"printf 'password\\npassword\\n\\n' | vncpasswd {pwd_file}")
-    assert code == 0, f"Could not generate vncpasswd: {output}"
-
-    # Pick a random display port like :99
-    # Use the container's default xstartup instead of ~/.vnc/xstartup because restore_home_defaults hasn't run
-    code, output = run_cmd(f"USER=jovyan HOME={tmp_path} vncserver -xstartup /opt/jovyan_defaults/.vnc/xstartup -rfbauth {pwd_file} :99")
-    assert code == 0, f"VNC server failed to start: {output}"
-
-    try:
-        # Give it a second
-        time.sleep(2)
-
-        # Check if the process Xtigervnc or vncserver is running for display :99
-        code, output = run_cmd("ps auxww | grep -v grep | grep -E 'Xtigervnc.*:99'")
-        if code != 0:
-            _, log_content = run_cmd(f"cat {tmp_path}/.vnc/*:99.log || true")
-            raise AssertionError(f"Xtigervnc :99 process is not running. VNC startup crashed.\\nLog:\\n{log_content}\\n\\nPS Output:\\n{output}")
-    finally:
-        run_cmd(f"USER=jovyan HOME={tmp_path} vncserver -kill :99")

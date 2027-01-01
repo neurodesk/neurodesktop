@@ -2,7 +2,9 @@
 
 import asyncio
 import importlib
+import logging
 import re
+import runpy
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -16,7 +18,7 @@ CLIENT_SOURCE = '''class DefaultAcpClient:
         persona = self._personas_by_session.get(session_id)
         if persona is None:
             return
-        message_id = self._tool_call_manager.get_or_create_text_message(session_id, persona)
+        text = content.text
         persona.log.info(f"agent_message_chunk: {len(text)} chars")
 
     async def session_update(self, session_id, update, **kwargs):
@@ -27,6 +29,7 @@ CLIENT_SOURCE = '''class DefaultAcpClient:
 
 MANAGER_SOURCE = '''class ToolCallManager:
     def handle_start(self, session_id, update, persona):
+        kind_str, locations_paths, diffs = update.kind, update.locations, update.diffs
         persona.log.info(
             f"tool_call_start: id={update.tool_call_id} title={update.title!r}"
             f" kind={kind_str} locations={locations_paths}"
@@ -34,6 +37,7 @@ MANAGER_SOURCE = '''class ToolCallManager:
         )
 
     def handle_progress(self, session_id, update, persona):
+        status_str, locations_paths, diffs = update.status, update.locations, update.diffs
         persona.log.info(
             f"tool_call_progress: id={update.tool_call_id} title={update.title!r}"
             f" status={status_str} locations={locations_paths}"
@@ -123,24 +127,38 @@ def opencode_guard(package_dir):
     return check
 
 
-def test_patch_demotes_all_per_event_logging_and_is_idempotent(tmp_path):
+def test_patch_demotes_all_per_event_logging_and_is_idempotent(tmp_path, caplog):
     patcher = load_patcher_module()
     write_upstream_fixture(tmp_path)
-
     assert patcher.patch_package(tmp_path)
-
-    client = (tmp_path / "default_acp_client.py").read_text(encoding="utf-8")
-    manager = (tmp_path / "tool_call_manager.py").read_text(encoding="utf-8")
-    for text in (client, manager):
-        assert patcher.MARKER in text
-        assert "log.info" not in text
-    assert 'persona.log.debug(f"agent_message_chunk' in client
-    assert 'persona.log.debug(f"session_update' in client
-    assert 'f"tool_call_start' in manager
-    assert 'f"tool_call_progress' in manager
-    assert manager.count("persona.log.debug(") == 2
-
+    patched = {path: path.read_bytes() for path in tmp_path.rglob("*.py")}
     assert not patcher.patch_package(tmp_path)
+    assert {path: path.read_bytes() for path in patched} == patched
+
+    client = runpy.run_path(str(tmp_path / "default_acp_client.py"))["DefaultAcpClient"]()
+    manager = runpy.run_path(str(tmp_path / "tool_call_manager.py"))["ToolCallManager"]()
+    persona = SimpleNamespace(log=logging.getLogger("test.acp"))
+    client._personas_by_session = {"s1": persona}
+    update = SimpleNamespace(
+        tool_call_id="t1", title="Read", kind="read", status="done", locations=[], diffs=[]
+    )
+
+    with caplog.at_level(logging.DEBUG, logger=persona.log.name):
+        asyncio.run(client.session_update("s1", update))
+        asyncio.run(client._handle_agent_message_chunk("s1", SimpleNamespace(text="abc")))
+        manager.handle_start("s1", update, persona)
+        manager.handle_progress("s1", update, persona)
+
+    assert [
+        (record.levelno, record.getMessage().split(":", 1)[0])
+        for record in caplog.records
+        if record.name == persona.log.name
+    ] == [
+        (logging.DEBUG, "session_update"),
+        (logging.DEBUG, "agent_message_chunk"),
+        (logging.DEBUG, "tool_call_start"),
+        (logging.DEBUG, "tool_call_progress"),
+    ]
 
 
 def test_patch_admits_opencode_2_and_still_rejects_other_majors(tmp_path):
@@ -166,17 +184,11 @@ def test_patch_defers_base_acp_persona_import_until_permission_lookup(
     write_upstream_fixture(pkg_dir)
     (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
     (pkg_dir / "base_acp_persona.py").write_text(
-        "IMPORT_COUNT = 1\n"
-        "class BaseAcpPersona:\n"
-        "    pass\n",
+        "class BaseAcpPersona:\n    pass\n",
         encoding="utf-8",
     )
 
     assert patcher.patch_package(pkg_dir)
-    routes_text = (pkg_dir / "routes.py").read_text(encoding="utf-8")
-    assert patcher.LAZY_IMPORT_MARKER in routes_text
-    assert "\nfrom .base_acp_persona import BaseAcpPersona\n" not in routes_text
-    compile(routes_text, "routes.py", "exec")
 
     # Provide lightweight stubs for jupyter_server and tornado so we can execute
     # the patched routes module without needing the full server stack.
@@ -201,9 +213,15 @@ def test_patch_defers_base_acp_persona_import_until_permission_lookup(
         routes_mod = importlib.import_module("fake_acp_pkg.routes")
         assert "fake_acp_pkg.base_acp_persona" not in sys.modules
 
-        # First permission lookup imports BaseAcpPersona lazily and matches.
-        fake_persona_mod = importlib.import_module("fake_acp_pkg.base_acp_persona")
-        assert fake_persona_mod.IMPORT_COUNT == 1
+        # Let the permission handler trigger the import on its first lookup.
+        personas = {"other": object()}
+        managers = {"chat-1": SimpleNamespace(personas=personas)}
+        handler = routes_mod.PermissionHandler()
+        handler.serverapp = SimpleNamespace(
+            web_app=SimpleNamespace(settings={"jupyter-ai": {"persona-managers": managers}})
+        )
+        assert asyncio.run(handler._find_client_for_session("sess-1")) is None
+        fake_persona_mod = sys.modules["fake_acp_pkg.base_acp_persona"]
 
         class StubClient:
             def includes_session(self, session_id: str) -> bool:
@@ -216,20 +234,7 @@ def test_patch_defers_base_acp_persona_import_until_permission_lookup(
             async def get_client(self):
                 return StubClient()
 
-        handler = routes_mod.PermissionHandler()
-        handler.serverapp = SimpleNamespace(
-            web_app=SimpleNamespace(
-                settings={
-                    "jupyter-ai": {
-                        "persona-managers": {
-                            "chat-1": SimpleNamespace(
-                                personas={"other": object(), "acp": StubPersona()}
-                            )
-                        }
-                    }
-                }
-            )
-        )
+        personas["acp"] = StubPersona()
         found = asyncio.run(handler._find_client_for_session("sess-1"))
         assert isinstance(found, StubClient)
         assert asyncio.run(handler._find_client_for_session("missing")) is None

@@ -236,25 +236,29 @@ def code_server_ready():
     )
 
 
-def test_launcher_requires_exactly_one_socket_argument(code_server_ready):
+def test_invalid_socket_arguments_leave_user_files_and_server_untouched(
+    code_server_ready, tmp_path, monkeypatch,
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    target = tmp_path / "existing"
+    target.write_text("another session")
+    server = tmp_path / "server"
+    server.write_text("#!/bin/sh\ntouch launched\n")
+    server.chmod(0o755)
     for command in (
-        ["code-server"],
-        ["code-server", "--socket"],
-        ["--socket", "/tmp/socket"],
-        ["", "--socket", "/tmp/socket"],
-        ["code-server", "--socket", "a", "--socket", "b"],
-        ["code-server", "--socket", ""],
-        ["code-server", "--socket", "/"],
-        ["code-server", "--socket", "."],
-        ["code-server", "--socket", ".."],
-        ["code-server", "--socket", "entry/."],
-        ["code-server", "--socket", "entry/.."],
-        ["code-server", "--socket", "/tmp/dir/"],
+        [str(server)],
+        [str(server), "--socket"],
+        ["--socket", str(target)],
+        ["", "--socket", str(target)],
+        [str(server), "--socket", str(target), "--socket", "second"],
+        *([str(server), "--socket", path] for path in ("", ".", "..", "entry/.", "entry/..", "entry/")),
     ):
-        with pytest.raises(ValueError):
-            code_server_ready.SocketPublication.from_command(command)
-        with pytest.raises(ValueError):
-            code_server_ready.staging_command(command)
+        with pytest.raises(ValueError, match="--socket"):
+            code_server_ready.main(command)
+    assert target.read_text() == "another session"
+    assert set(tmp_path.iterdir()) == {target, server}
 
 
 def test_staging_command_preserves_tuple_contract(code_server_ready, tmp_path):
