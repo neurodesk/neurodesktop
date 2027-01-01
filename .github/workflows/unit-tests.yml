@@ -129,6 +129,7 @@ jobs:
     needs: [unit-tests, worker-validation]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Require both checkout and offline worker validation
         env:
