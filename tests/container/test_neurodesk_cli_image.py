@@ -37,15 +37,17 @@ def test_dispatcher_is_root_owned_and_on_path():
 
 
 @pytest.mark.parametrize("words", DISPATCHED, ids=" ".join)
-def test_command_help_names_the_new_command(words):
+def test_old_and_new_commands_show_the_same_help(words):
     result = neurodesk(*words, "--help")
     assert result.returncode == 0, result.stderr
     assert result.stdout.lower().startswith(f"usage: neurodesk {' '.join(words)}"), result.stdout
-
-
-@pytest.mark.parametrize("name", sorted(set(DISPATCHED.values())))
-def test_previous_command_names_still_run(name):
-    assert os.access(shutil.which(name) or "", os.X_OK), name
+    # An executable on PATH can still have a stale interpreter or point to
+    # the wrong helper. Exercise the invocation used by existing scripts.
+    legacy = subprocess.run(
+        [DISPATCHED[words], "--help"], capture_output=True, text=True, timeout=120,
+    )
+    assert legacy.returncode == 0, legacy.stderr
+    assert legacy.stdout == result.stdout
 
 
 @pytest.mark.parametrize("name", ["check", "test", "info"])

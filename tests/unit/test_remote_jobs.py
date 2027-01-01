@@ -622,15 +622,6 @@ def test_connect_does_not_require_confirmation_for_each_reused_session(jobs, sho
     assert "controlpersist 14400\n" in configurations[0]
 
 
-def test_cli_help_runs_without_site_or_connection():
-    result = subprocess.run([sys.executable, "-m", "neurodesk_jobs.cli", "--help"],
-                            env=dict(os.environ, PYTHONPATH=str(PACKAGE)),
-                            capture_output=True, text=True, check=False)
-    assert result.returncode == 0
-    assert "prepare" in result.stdout and "archive" in result.stdout
-    assert "connect HOST" in result.stdout
-
-
 def test_image_packages_cli_without_site_templates():
     dockerfile = repo_path("Dockerfile").read_text()
     assert "source=config/remote_jobs,target=/tmp/remote_jobs,ro" in dockerfile
@@ -640,9 +631,13 @@ def test_image_packages_cli_without_site_templates():
     assert not (PACKAGE / "profiles").exists()
 
 
-def test_help_describes_public_commands_and_hides_private_entry_points():
-    result = subprocess.run([sys.executable, "-m", "neurodesk_jobs.cli", "--help"],
-                            cwd=PACKAGE, capture_output=True, text=True, check=True)
+def test_help_lists_only_public_commands_without_a_site_or_connection(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-m", "neurodesk_jobs.cli", "--help"],
+        env=dict(os.environ, HOME=str(tmp_path), PYTHONPATH=str(PACKAGE)),
+        cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30,
+    )
+    assert "connect HOST" in result.stdout
     assert result.stdout.startswith("usage: neurodesk jobs ")
     for private in ("_rpc", "_worker", "_put", "_get"):
         assert private not in result.stdout

@@ -1,6 +1,7 @@
 import json
-import shutil
 import subprocess
+
+from pypdf import PdfReader
 
 
 def test_nbconvert_can_export_pdf(tmp_path):
@@ -39,8 +40,6 @@ def test_nbconvert_can_export_pdf(tmp_path):
     }
     notebook_path.write_text(json.dumps(notebook_payload), encoding="utf-8")
 
-    assert shutil.which("xelatex"), "xelatex must be installed for nbconvert PDF export"
-
     process = subprocess.run(
         [
             "jupyter",
@@ -59,5 +58,7 @@ def test_nbconvert_can_export_pdf(tmp_path):
     )
 
     assert process.returncode == 0, process.stdout
-    assert pdf_path.exists(), process.stdout
-    assert pdf_path.stat().st_size > 0, "Generated PDF is empty"
+    pdf = PdfReader(pdf_path)
+    text = " ".join(" ".join(page.extract_text() for page in pdf.pages).split())
+    assert "Neurodesktop PDF export" in text
+    assert "hello from neurodesktop" in text

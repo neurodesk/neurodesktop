@@ -4,7 +4,7 @@ description: The `neurodesk` dispatcher for the Neurodesktop helper commands,
   its built-in check, test and info commands, and the older command names
 parent: ../architecture.md
 status: current
-last-reviewed: "2026-12-25"
+last-reviewed: "2027-01-01"
 ---
 
 # Neurodesk command
@@ -88,6 +88,7 @@ memory limits, free space in `/neurodesktop-storage`, GPUs reported by
 
 `pytest tests/unit/test_neurodesk_cli.py` runs the dispatcher, including its
 `execv`, against stand-in helpers, a fake CVMFS repository and fake `sinfo`.
-In a built image, `pytest /opt/tests/test_neurodesk_cli_image.py` checks that
-each dispatched command's help names the new command, that the older names
-still run, and that `check cvmfs` agrees with the startup mode.
+In a built image, `pytest /opt/tests/test_neurodesk_cli_image.py` runs each
+helper through both its older name and the dispatcher. Both invocations must
+print the same help naming the new command. The suite also checks that
+`check cvmfs` agrees with the startup mode.

@@ -15,6 +15,7 @@ import socket
 
 import importlib.util
 import os
+import signal
 import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -160,6 +161,20 @@ def reload_browsing_context(bidi, context):
         "browsingContext.reload",
         {"context": context, "wait": "none"},
     )
+
+
+def run_workflow(args, *, cwd=None, timeout=180):
+    """Bound the whole pipeline, including child processes, on timeout."""
+    with subprocess.Popen(
+        args, cwd=cwd, start_new_session=True, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    ) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            raise
+        return process.returncode, output.strip()
 
 
 def run_cmd(cmd, cwd=None, env=None, timeout=None):

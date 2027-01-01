@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from testlib import load_source_module
+from testlib import load_source_module, process_running
 
 
 @pytest.fixture
@@ -40,19 +40,18 @@ def test_command_rejects_a_fast_success_that_exceeds_the_output_limit(worker, mo
 
 
 def test_command_timeout_kills_descendants(worker, tmp_path):
-    marker = tmp_path / "descendant-finished"
-    child = f"import time; from pathlib import Path; time.sleep(0.25); Path({str(marker)!r}).write_text('alive')"
-    parent = (
-        "import subprocess, sys, time; "
-        f"subprocess.Popen([sys.executable, '-c', {child!r}]); "
-        "time.sleep(5)"
-    )
-
+    pid_file = tmp_path / "child.pid"
+    # Prove the child started before checking its fate. A slow interpreter
+    # startup used to make the absence of a delayed marker look like cleanup.
+    command = ["bash", "-c", 'sleep 10 & echo "$!" > "$1"; wait', "parent", str(pid_file)]
     with pytest.raises(subprocess.TimeoutExpired):
-        worker.command([sys.executable, "-c", parent], timeout=0.05)
+        worker.command(command, timeout=1)
 
-    time.sleep(0.4)
-    assert not marker.exists()
+    child = int(pid_file.read_text())
+    deadline = time.monotonic() + 1
+    while process_running(child) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not process_running(child)
 
 
 def test_command_failure_preserves_output_without_putting_it_in_the_exception(worker):

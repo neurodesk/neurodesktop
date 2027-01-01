@@ -7,13 +7,9 @@ import subprocess
 import pytest
 import yaml
 
-from testlib import repo_path, resolve_source
+from testlib import repo_path
 
 
-IHEP_HOST = "cvmfs-stratum-one.ihep.ac.cn"
-IHEP_ENDPOINT = f"{IHEP_HOST}:8000"
-BNL_CDN_HOST = "s1bnl-cvmfs.openhtc.io"
-BNL_CDN_ENDPOINT = f"{BNL_CDN_HOST}:8080"
 ORIGIN = "stratum0.neurodesk.cloud.edu.au"
 WORKFLOW_PATH = repo_path(".github/workflows/test-cvmfs.yml")
 
@@ -25,36 +21,6 @@ def test_health_workflow_uses_only_checkout_credentials():
 
     assert workflow["permissions"] == {"contents": "read"}
     assert "secrets." not in source
-
-
-def test_ihep_stratum_one_uses_its_published_service_port_everywhere():
-    """Clients and monitoring must not silently probe IHEP on HTTP port 80."""
-    selector = resolve_source(
-        "/opt/neurodesktop/cvmfs_server_select.sh",
-        "config/jupyter/cvmfs_server_select.sh",
-    ).read_text(encoding="utf-8")
-    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-
-    assert f"http://{IHEP_ENDPOINT}" in selector
-    assert f'"{IHEP_ENDPOINT}"' in workflow
-
-    assert f"http://{IHEP_HOST}\n" not in selector
-    assert f'"{IHEP_HOST}"' not in workflow
-
-
-def test_bnl_cdn_uses_its_published_service_port_everywhere():
-    """Clients and monitoring must probe BNL openhtc.io on its published port 8080."""
-    selector = resolve_source(
-        "/opt/neurodesktop/cvmfs_server_select.sh",
-        "config/jupyter/cvmfs_server_select.sh",
-    ).read_text(encoding="utf-8")
-    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-
-    assert f"http://{BNL_CDN_ENDPOINT}" in selector
-    assert f'"{BNL_CDN_ENDPOINT}"' in workflow
-
-    assert f"http://{BNL_CDN_HOST}\n" not in selector
-    assert f'"{BNL_CDN_HOST}"' not in workflow
 
 
 def test_replica_checks_wait_for_a_complete_authoritative_repository():
@@ -169,11 +135,3 @@ def test_planned_outages_name_checked_mirrors_and_real_dates():
 def test_selector_helper_is_installed_beside_shell_entry_point():
     dockerfile = repo_path("Dockerfile").read_text(encoding="utf-8")
     assert "install -m 0644 /tmp/jupyter/cvmfs_server_select.py /opt/neurodesktop/cvmfs_server_select.py" in dockerfile
-
-
-def test_fnal_is_in_the_default_candidate_pool():
-    selector = resolve_source(
-        "/opt/neurodesktop/cvmfs_server_select.sh",
-        "config/jupyter/cvmfs_server_select.sh",
-    ).read_text(encoding="utf-8")
-    assert any(line == "http://s1fnal-cvmfs.openhtc.io:8080" for line in selector.splitlines())

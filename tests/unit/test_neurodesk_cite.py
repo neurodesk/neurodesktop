@@ -234,20 +234,18 @@ def test_malformed_log_lines_are_ignored(cite):
     ]
 
 
-def test_empty_log_reports_and_writes_nothing(cite):
-    result = cite.run()
-
-    assert result.returncode == 1
-    assert "No Neurodesk module loads are recorded" in result.stderr
-    assert not cite.output.exists()
-
-
-def test_clear_empties_the_log(cite):
+def test_clearing_usage_preserves_the_last_citation_file(cite):
     cite.record("ants\t2.6.5\t2026-11-01T09:00:00Z")
+    assert cite.run().returncode == 0
+    citations = cite.text()
+    assert "ants (v2.6.5" in citations
 
     assert cite.run("--clear", output=False).returncode == 0
     assert cite.log.read_text() == ""
-    assert cite.run().returncode == 1
+    result = cite.run()
+    assert result.returncode == 1
+    assert "No Neurodesk module loads are recorded" in result.stderr
+    assert cite.text() == citations
 
 
 def test_default_output_is_the_storage_folder(cite):

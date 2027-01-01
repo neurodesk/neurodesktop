@@ -657,17 +657,21 @@ def _default_pool(tmp_path):
     return set(arguments[arguments.index("--host-pool") + 1].split())
 
 
-def test_default_pool_benchmarks_the_fnal_stratum_one_directly(tmp_path):
-    # Geo-DNS only occasionally resolves to FNAL, which was the fastest
-    # mirror from GitHub-hosted runners, so it must be a candidate by name.
-    fnal = {"http://cvmfs-s1fnal.opensciencegrid.org:8000", "http://s1fnal-cvmfs.openhtc.io:8080"}
-    assert fnal <= _default_pool(tmp_path)
-
-
-def test_health_workflow_checks_exactly_the_mirrors_users_can_select(tmp_path):
+def test_health_workflow_checks_the_actual_selector_pool_on_published_ports(tmp_path):
     workflow = yaml.safe_load(repo_path(".github/workflows/test-cvmfs.yml").read_text())
     monitored = workflow["jobs"]["test_cvmfs"]["strategy"]["matrix"]["cvmfs-servers"]
-    assert {f"http://{server}" for server in monitored} == _default_pool(tmp_path)
+    pool = _default_pool(tmp_path)
+    assert {f"http://{server}" for server in monitored} == pool
+
+    # A matching typo in the selector and matrix would still satisfy parity.
+    # FNAL must be probed directly as well as through its CDN.
+    for host, port in {
+        "cvmfs-stratum-one.ihep.ac.cn": 8000,
+        "s1bnl-cvmfs.openhtc.io": 8080,
+        "cvmfs-s1fnal.opensciencegrid.org": 8000,
+        "s1fnal-cvmfs.openhtc.io": 8080,
+    }.items():
+        assert {url for url in pool if urlparse(url).hostname == host} == {f"http://{host}:{port}"}
 
 
 def test_default_pool_selects_toronto_when_its_network_path_is_faster(

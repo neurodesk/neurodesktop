@@ -51,19 +51,3 @@ def test_guacamole_war_download_is_resumable_and_retried():
             f"{url} must use `curl --continue-at -` so a timed-out attempt "
             "resumes from the partial file instead of restarting from byte 0"
         )
-
-
-def test_guacamole_war_download_does_not_use_bare_curl_retry():
-    """The original non-resumable pattern must not be re-introduced.
-
-    A bare ``curl`` (without the `retry` wrapper and ``--continue-at``) restarts
-    from byte 0 on every timeout and cannot recover from a slow archive mirror.
-    """
-    dockerfile = repo_path("Dockerfile").read_text(encoding="utf-8")
-
-    for url in (GUACAMOLE_WAR_URL, MIGRATION_JAR_URL):
-        command = _download_command(dockerfile, url)
-        assert "retry curl" in command, (
-            f"{url} must not be fetched with a bare `curl`; use the `retry` "
-            "wrapper with `--continue-at -` so the download resumes after a timeout"
-        )

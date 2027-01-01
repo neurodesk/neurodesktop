@@ -1,78 +1,37 @@
-import subprocess
-import signal
+"""Verify the installed Nextflow toolchain and run the FSL workflow."""
+
 import os
+from pathlib import Path
+import re
+
 import pytest
 
-_ENV_PREAMBLE = (
-    "source /opt/neurodesktop/environment_variables.sh && "
-    "source /usr/share/lmod/lmod/init/bash && "
-)
+from testlib import run_workflow
 
-def run_cmd(cmd, timeout=180):
-    """Run a shell command and return (exit_code, output). Kills process group on timeout."""
-    process = subprocess.Popen(
-        cmd, shell=True, executable='/bin/bash',
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        start_new_session=True,
-    )
-    try:
-        stdout, _ = process.communicate(timeout=timeout)
-        return process.returncode, stdout.strip()
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
-        raise
 
-def _fsl_available():
-    """Check if FSL module loads and fslmaths is on PATH (30s timeout)."""
-    try:
-        code, _ = run_cmd(
-            _ENV_PREAMBLE +
-            "module load fsl && command -v fslmaths",
-            timeout=120,
-        )
-        return code == 0
-    except subprocess.TimeoutExpired:
-        return False
+@pytest.mark.parametrize("command", [
+    ["nextflow", "-version"],
+    ["nf-core", "--version"],
+    ["nf-test", "version"],
+])
+def test_nextflow_tool_versions(command, tmp_path):
+    # These entry points must work even on deployments without a CVMFS mount.
+    code, output = run_workflow(command, cwd=tmp_path)
+    assert code == 0, output
+    assert re.search(r"\b\d+\.\d+\.\d+\b", output), output
 
-def test_nextflow_version():
-    """Verify nextflow is installed and functioning."""
-    code, output = run_cmd("nextflow -version")
-    assert code == 0, f"Nextflow version check failed: {output}"
-    assert "n e x t f l o w" in output.lower() or "nextflow" in output.lower(), f"Unexpected Nextflow output: {output}"
-
-def test_nf_core_version():
-    """Verify nf-core is installed and functioning."""
-    code, output = run_cmd("nf-core --version")
-    assert code == 0, f"nf-core version check failed: {output}"
-    assert "nf-core" in output.lower(), f"Unexpected nf-core output: {output}"
-
-def test_nf_test_version():
-    """Verify nf-test is installed and functioning."""
-    code, output = run_cmd("nf-test --version")
-    if code != 0:
-        code, output = run_cmd("nf-test version")
-
-    assert code == 0, f"nf-test version check failed: {output}"
 
 def test_nf_neuro_modules():
-    """Verify nf-neuro modules are present."""
-    modules_dir = os.environ.get("NF_NEURO_MODULES_DIR", "/opt/nf-neuro/modules")
-    is_valid = os.path.exists(os.path.join(modules_dir, ".git")) or os.path.exists(os.path.join(modules_dir, "README.md"))
-    assert is_valid, f"nf-neuro modules checkout not found at {modules_dir}"
+    root = Path(os.environ.get("NF_NEURO_MODULES_DIR", "/opt/nf-neuro/modules"))
+    # An empty Git checkout with a README cannot supply any workflow modules.
+    modules = list((root / "modules/nf-neuro").glob("**/main.nf"))
+    assert modules and all(path.stat().st_size for path in modules), root
 
 
-def test_nextflow_fslmaths(tmp_path, image_math_case):
-    """Verify nextflow can run a minimal workflow using fslmaths."""
+@pytest.mark.parametrize("tool", ["fsl", "funny-name-tool"])
+def test_nextflow_fslmaths(fsl_environment, tmp_path, image_math_case, tool):
     source, check_output = image_math_case
-    cvmfs_disable = os.environ.get("CVMFS_DISABLE", "false").lower()
-    if cvmfs_disable in ["true", "1"]:
-        pytest.skip("CVMFS is disabled (CVMFS_DISABLE=true)")
-    if not os.path.isdir("/cvmfs/neurodesk.ardc.edu.au/neurodesk-modules"):
-        pytest.fail("CVMFS is enabled but neurodesk-modules not mounted — startup scripts failed")
-    if not _fsl_available():
-        pytest.fail("module load fsl failed — fslmaths not available")
-    workflow = """
+    (tmp_path / "main.nf").write_text('''
 process RUN_FSLMATHS {
     publishDir 'results', mode: 'copy'
     input:
@@ -80,83 +39,39 @@ process RUN_FSLMATHS {
     output:
     path 'output.nii.gz'
     script:
-    '''
+    """
     set +u
     set -eo pipefail
     source /opt/neurodesktop/environment_variables.sh
     source /usr/share/lmod/lmod/init/bash
-    module load fsl
-    if ! command -v fslmaths >/dev/null 2>&1; then
-        echo "fslmaths not found in PATH"
-        echo "MODULEPATH=$MODULEPATH"
-        exit 1
-    fi
+    module load ${params.tool}
+    touch entered
     fslmaths input.nii.gz -mul 2 output.nii.gz
-    '''
+    """
 }
 
 workflow {
     RUN_FSLMATHS(file(params.input))
 }
-"""
-    workflow_file = tmp_path / "main.nf"
-    workflow_file.write_text(workflow)
-
-    cmd = f"cd {tmp_path} && nextflow run main.nf -ansi-log false --input '{source}'"
-    code, output = run_cmd(cmd, timeout=600)
-
-    assert code == 0, f"Nextflow FSLMaths workflow failed: {output}"
-    check_output(tmp_path / "results" / "output.nii.gz")
-
-
-def test_nextflow_nonexistent_module_fails(tmp_path):
-    """Verify nextflow workflow fails when loading a non-existent module."""
-    cvmfs_disable = os.environ.get("CVMFS_DISABLE", "false").lower()
-    if cvmfs_disable in ["true", "1"]:
-        pytest.skip("CVMFS is disabled (CVMFS_DISABLE=true)")
-    if not os.path.isdir("/cvmfs/neurodesk.ardc.edu.au/neurodesk-modules"):
-        pytest.fail("CVMFS is enabled but neurodesk-modules not mounted")
-
-    assert _fsl_available(), "Working Lmod/FSL prerequisites required"
-    code, output = run_cmd("nextflow -version")
-    assert code == 0, output
-
-    workflow = """
-process RUN_FSLMATHS {
-    publishDir 'results', mode: 'copy'
-    output:
-    path 'output.nii.gz'
-    script:
-    '''
-    set +u
-    set -eo pipefail
-    source /opt/neurodesktop/environment_variables.sh
-    source /usr/share/lmod/lmod/init/bash
-    if module load funny-name-tool; then
-        touch output.nii.gz
-    else
-        echo EXPECTED_MISSING_MODULE:funny-name-tool >&2
-        exit 42
-    fi
-    '''
-}
-
-workflow {
-    RUN_FSLMATHS()
-}
-"""
-    workflow_file = tmp_path / "main.nf"
-    workflow_file.write_text(workflow)
-
-    cmd = f"cd {tmp_path} && nextflow run main.nf -ansi-log false"
-    code, output = run_cmd(cmd)
-
-    assert code != 0, (
-        f"Workflow should have failed with non-existent module but succeeded: {output}"
+''')
+    code, output = run_workflow(
+        ["nextflow", "run", "main.nf", "-ansi-log", "false", "--input", str(source),
+         "--tool", tool],
+        cwd=tmp_path, timeout=600 if tool == "fsl" else 180,
     )
-    task_errors = list(tmp_path.glob("work/*/*/.command.err"))
-    assert len(task_errors) == 1, output
-    assert "EXPECTED_MISSING_MODULE:funny-name-tool" in task_errors[0].read_text(), output
-    assert not (tmp_path / "results" / "output.nii.gz").exists(), (
-        "Output should not exist when module load fails"
-    )
+    result = tmp_path / "results/output.nii.gz"
+    if tool == "fsl":
+        assert code == 0, output
+        check_output(result)
+    else:
+        assert code != 0, output
+        # Nextflow quotes the script on any failure. Check the actual task's
+        # input and stderr, and make sure it never reached fslmaths.
+        errors = list(tmp_path.glob("work/*/*/.command.err"))
+        assert len(errors) == 1, output
+        task = errors[0].parent
+        assert (task / "input.nii.gz").read_bytes() == source.read_bytes()
+        assert tool in errors[0].read_text(), output
+        assert not (task / "entered").exists()
+        assert not (task / "output.nii.gz").exists()
+        assert not result.exists()

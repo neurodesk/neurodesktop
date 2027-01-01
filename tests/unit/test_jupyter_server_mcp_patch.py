@@ -2,8 +2,11 @@
 
 import asyncio
 import importlib
+import runpy
 import sys
 import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -139,28 +142,34 @@ def write_upstream_fixture(package_dir):
     (package_dir / "extension.py").write_text(EXTENSION_SOURCE, encoding="utf-8")
 
 
-def test_patch_gates_banner_and_defers_startup_idempotently(tmp_path):
+def test_patch_honors_banner_setting_without_skipping_http_setup(tmp_path, monkeypatch):
     patcher = load_patcher_module()
     write_upstream_fixture(tmp_path)
-
     assert patcher.patch_package(tmp_path)
-
-    server_text = (tmp_path / "mcp_server.py").read_text(encoding="utf-8")
-    assert patcher.MARKER in server_text
-    assert (
-        "        if fastmcp_settings.show_server_banner:\n"
-        "            log_server_banner(server=self.mcp)\n"
-    ) in server_text
-    assert "\n        log_server_banner(server=self.mcp)\n" not in server_text
-    compile(server_text, "mcp_server.py", "exec")
-
-    ext_text = (tmp_path / "extension.py").read_text(encoding="utf-8")
-    assert patcher.LAZY_START_MARKER in ext_text
-    assert "\nfrom .mcp_server import MCPServer\n" not in ext_text
-    assert 'importlib.import_module, "jupyter_server_mcp.mcp_server"' in ext_text
-    compile(ext_text, "extension.py", "exec")
-
+    patched = {path: path.read_bytes() for path in tmp_path.glob("*.py")}
     assert not patcher.patch_package(tmp_path)
+    assert {path: path.read_bytes() for path in patched} == patched
+
+    settings = SimpleNamespace(log_level="INFO", show_server_banner=False)
+    banner, config = Mock(), Mock()
+    monkeypatch.setitem(sys.modules, "uvicorn", SimpleNamespace(Config=config))
+    monkeypatch.setitem(sys.modules, "fastmcp", SimpleNamespace(settings=settings))
+    monkeypatch.setitem(
+        sys.modules, "fastmcp.utilities.cli", SimpleNamespace(log_server_banner=banner)
+    )
+    server = runpy.run_path(str(tmp_path / "mcp_server.py"))["MCPServer"]()
+    server.mcp = Mock()
+    for enabled in (False, True):
+        settings.show_server_banner = enabled
+        config.reset_mock()
+        asyncio.run(server._run_http_async_without_signals("127.0.0.1", 3001))
+        config.assert_called_once_with(
+            server.mcp.http_app.return_value, host="127.0.0.1", port=3001, log_level="info"
+        )
+        if enabled:
+            banner.assert_called_once_with(server=server.mcp)
+        else:
+            banner.assert_not_called()
 
 
 def test_patched_extension_lifecycle_idempotency_cancellation_and_errors(

@@ -169,27 +169,6 @@ def test_context_window_needs_a_positive_number(limit, expected):
     assert select(cfg).context_window == expected
 
 
-@pytest.mark.parametrize(
-    "cfg",
-    [
-        None,
-        [],
-        {"provider": {}},
-        opencode(model=7),
-        opencode(model="no-slash"),
-        opencode(model="jetstream/"),
-        opencode(model="missing/m"),
-        {"model": "jetstream/gpt-oss-120b", "provider": []},
-        opencode(jetstream="not-an-object"),
-        opencode(jetstream={"npm": "ollama-ai-provider", "options": {"baseURL": "x"}}),
-        opencode(jetstream={"npm": "@ai-sdk/openai-compatible"}),
-        opencode(jetstream={"npm": "@ai-sdk/openai-compatible", "options": "x"}),
-    ],
-)
-def test_unusable_selections_are_none(cfg):
-    assert select(cfg) is None
-
-
 # --- apply_selection ---------------------------------------------------------
 
 
@@ -212,12 +191,6 @@ def test_managed_sections_follow_the_selection_without_mutating_input():
             "base_url": NEURODESK_URL,
             "context_window": "131000",
         }
-
-
-def test_unchanged_config_returns_none():
-    nbi = {"chat_model": section(JETSTREAM_URL, "gpt-oss-120b", "")}
-
-    assert mirror.apply_selection(nbi, select(opencode())) is None
 
 
 @pytest.mark.parametrize(
@@ -308,8 +281,11 @@ def test_cli_writes_a_private_file_and_reports_on_stderr_only(tmp_path):
     assert props(json.loads(path.read_text()), "chat_model")["api_key"] == "secret-nd-key"
     assert not (tmp_path / "config.json.tmp").exists()
 
+    written = path.stat()
     again, _ = run_cli(tmp_path, None, None, {"NEURODESK_API_KEY_VALUE": "secret-nd-key"})
     assert (again.returncode, again.stdout, again.stderr) == (0, "", "")
+    assert path.stat().st_ino == written.st_ino
+    assert path.stat().st_mtime_ns == written.st_mtime_ns
 
 
 def test_cli_replaces_a_stale_temp_file(tmp_path):
@@ -422,13 +398,6 @@ def test_dockerfile_installs_the_helper_beside_nbi_setup():
         in wrapper
     )
     assert re.search(r'python3 "\$\{NBI_MIRROR_OPENCODE_HELPER\}"', wrapper)
-
-
-def test_nbi_setup_keeps_no_inline_copy_of_the_mirror():
-    wrapper = repo_path("config/agents/nbi_setup.sh").read_text(encoding="utf-8")
-
-    for marker in ("def resolve_api_key", "managed_urls", "def set_prop"):
-        assert marker not in wrapper
 
 
 def test_helper_is_in_the_formatting_and_strict_typing_scopes():

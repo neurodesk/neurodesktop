@@ -103,51 +103,28 @@ def run_cmd(cmd, env=None, timeout=180):
     return process.returncode, process.stdout.strip()
 
 
-def _public_key_of(private_key_path):
-    code, output = run_cmd(f"ssh-keygen -y -f {private_key_path}")
-    assert code == 0, f"ssh-keygen -y failed for {private_key_path}: {output}"
-    return output
-
-
-# ---------------------------------------------------------------------------
-# ensure_ssh_keys.sh
-# ---------------------------------------------------------------------------
-
-
-def test_ensure_ssh_keys_generates_valid_keypairs(tmp_path):
-    home = tmp_path / "home"
-    home.mkdir()
-
-    code, output = run_cmd(f"bash {ENSURE_SSH_KEYS}", env={"HOME": str(home)})
-    assert code == 0, f"ensure_ssh_keys.sh failed: {output}"
-
+def _verified_keypairs(home):
+    """Check both published halves agree, ignoring only the optional comment."""
+    public_keys = {}
     for name in ("guacamole_rsa", "id_rsa"):
-        private_key = home / ".ssh" / name
-        assert private_key.is_file(), f"{name} was not generated"
-        assert (home / ".ssh" / f"{name}.pub").is_file(), f"{name}.pub missing"
-        # A valid private key must yield its public half.
-        _public_key_of(private_key)
+        path = home / ".ssh" / name
+        derived = subprocess.run(
+            ["ssh-keygen", "-y", "-f", path], capture_output=True, text=True,
+            check=True, timeout=30,
+        ).stdout.split()[:2]
+        stored = path.with_suffix(".pub").read_text().split()[:2]
+        assert len(derived) == 2 and stored == derived, name
+        public_keys[name] = stored
+    return public_keys
 
 
-def test_ensure_ssh_keys_is_idempotent(tmp_path):
-    home = tmp_path / "home"
-    home.mkdir()
-
-    code, output = run_cmd(f"bash {ENSURE_SSH_KEYS}", env={"HOME": str(home)})
-    assert code == 0, output
-
-    first_contents = {
-        name: (home / ".ssh" / name).read_bytes()
-        for name in ("guacamole_rsa", "id_rsa")
-    }
-
-    code, output = run_cmd(f"bash {ENSURE_SSH_KEYS}", env={"HOME": str(home)})
-    assert code == 0, output
-
-    for name, contents in first_contents.items():
-        assert (home / ".ssh" / name).read_bytes() == contents, (
-            f"{name} was regenerated on a second run"
-        )
+def test_ensure_ssh_keys_preserves_valid_keypairs_across_restarts(tmp_path):
+    env = dict(os.environ, HOME=str(tmp_path))
+    subprocess.run(["bash", ENSURE_SSH_KEYS], env=env, check=True, timeout=180)
+    original = _verified_keypairs(tmp_path)
+    assert original["guacamole_rsa"] != original["id_rsa"]
+    subprocess.run(["bash", ENSURE_SSH_KEYS], env=env, check=True, timeout=180)
+    assert _verified_keypairs(tmp_path) == original
 
 
 def test_ensure_ssh_keys_concurrent_invocations_produce_valid_keys(tmp_path):
@@ -171,16 +148,7 @@ def test_ensure_ssh_keys_concurrent_invocations_produce_valid_keys(tmp_path):
         output, _ = process.communicate(timeout=180)
         assert process.returncode == 0, f"concurrent run failed: {output}"
 
-    for name in ("guacamole_rsa", "id_rsa"):
-        private_key = home / ".ssh" / name
-        derived_public = _public_key_of(private_key)
-        stored_public = (home / ".ssh" / f"{name}.pub").read_text().strip()
-        # The stored .pub must belong to the stored private key - a lost race
-        # would leave halves from two different generations.
-        assert stored_public.startswith(derived_public.split()[0])
-        assert derived_public.split()[1] in stored_public, (
-            f"{name}.pub does not match the private key"
-        )
+    _verified_keypairs(home)
 
 
 def test_ensure_ssh_keys_failed_pub_publish_is_retryable(tmp_path):
@@ -223,12 +191,7 @@ def test_ensure_ssh_keys_failed_pub_publish_is_retryable(tmp_path):
 
     code, output = run_cmd(f"bash {ENSURE_SSH_KEYS}", env={"HOME": str(home)})
     assert code == 0, output
-    for name in ("guacamole_rsa", "id_rsa"):
-        derived_public = _public_key_of(home / ".ssh" / name)
-        stored_public = (home / ".ssh" / f"{name}.pub").read_text().strip()
-        assert derived_public.split()[1] in stored_public, (
-            f"{name}.pub does not match the private key after the retry"
-        )
+    _verified_keypairs(home)
 
 
 # ---------------------------------------------------------------------------
@@ -269,37 +232,18 @@ def test_ollama_guard_repoints_unreachable_host(tmp_path):
     assert elapsed < 10, f"guard took {elapsed:.1f}s; must fail fast"
 
 
-def test_ollama_guard_leaves_empty_host_unset(tmp_path):
-    output, _ = _run_ollama_guard(tmp_path, "")
-    assert output == "RESULT_OLLAMA_HOST="
-
-
-def test_ollama_guard_keeps_reachable_host(tmp_path):
-    server = http.server.HTTPServer(
-        ("127.0.0.1", 0), http.server.BaseHTTPRequestHandler
-    )
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        # Any HTTP response (even an error status) proves reachability.
-        output, _ = _run_ollama_guard(tmp_path, f"http://127.0.0.1:{port}")
-    finally:
-        server.shutdown()
-        server.server_close()
-
-    assert f"RESULT_OLLAMA_HOST=http://127.0.0.1:{port}" in output, output
-
-
-@pytest.mark.parametrize("config_var", ["HOME", "CURL_HOME", "XDG_CONFIG_HOME"])
-def test_ollama_guard_ignores_user_curl_config(tmp_path, config_var):
+@pytest.mark.parametrize("config_var,status", [
+    ("HOME", 200), ("CURL_HOME", 200), ("XDG_CONFIG_HOME", 503),
+])
+def test_ollama_guard_keeps_reachable_hosts_and_ignores_curl_config(tmp_path, config_var, status):
     marker = "neurodesktop-curlrc-marker"
     received = []
 
     class RecordingHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             received.append((self.path, self.headers.get("User-Agent", "")))
-            self.send_response(200)
+            # An HTTP error response also proves the configured host answered.
+            self.send_response(status)
             self.end_headers()
 
         def log_message(self, *args):

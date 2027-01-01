@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import http.server
 import json
 import os
@@ -78,14 +78,21 @@ def test_discovery_normalizes_endpoint_and_never_sends_provider_tokens(
     assert "private" not in json.dumps(calls)
 
 
-@pytest.mark.parametrize(
-    "tags", [{}, {"models": None}, {"models": [{"name": "bad\nmodel"}]}, []]
-)
-def test_failed_listing_differs_from_a_successful_empty_catalog(tags):
-    with ollama_server(tags=tags) as (host, _):
+@pytest.mark.parametrize("tags", [
+    pytest.param({}, id="missing-models"),
+    pytest.param({"models": None}, id="null-models"),
+    pytest.param([], id="wrong-envelope"),
+    pytest.param({"models": [{"name": "bad\nmodel"}]}, id="control-character"),
+    pytest.param({"models": [{"name": "x" * 513}]}, id="long-model-id"),
+    pytest.param({"models": [{"name": f"model-{i}"} for i in range(257)]}, id="too-many-models"),
+    pytest.param({"models": [], "oversized": "x" * 2097152}, id="oversized-response"),
+    pytest.param({"models": [{"name": "probe-{env:NEURODESK_API_KEY}"}]}, id="env-reference"),
+    pytest.param({"models": [{"name": "probe-{file:/private}"}]}, id="file-reference"),
+])
+def test_invalid_catalog_stops_before_requesting_model_details(tags):
+    with ollama_server(tags=tags) as (host, calls):
         assert ouc.discover_ollama(host) is None
-    with ollama_server(tags={"models": []}) as (host, _):
-        assert ouc.discover_ollama(host).contexts == {}
+    assert [path for path, _ in calls] == ["/api/tags"]
 
 
 @pytest.mark.parametrize(
@@ -132,8 +139,20 @@ def test_deadline_covers_all_model_metadata_requests():
         "http://example.org/{file:/tmp/private}",
     ],
 )
-def test_discovery_rejects_credentialed_and_invalid_endpoints(endpoint):
-    assert ouc.discover_ollama(endpoint) is None
+def test_discovery_rejects_unsafe_endpoints_before_sending_a_request(
+    endpoint, tmp_path, monkeypatch, capsys
+):
+    # A failed transfer also returns no snapshot. Record any attempt, even
+    # if the endpoint would have been unreachable from the test machine.
+    curl = tmp_path / "curl"
+    curl.write_text('#!/bin/sh\n: > "$HOME/requested"\nexit 1\n')
+    curl.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OLLAMA_HOST", endpoint)
+    assert ouc.main(["--discover-ollama"]) == 1
+    assert not (tmp_path / "requested").exists()
+    assert capsys.readouterr() == ("", "")
 
 
 # Drives the plugin the way OpenCode 2 does: setup registers a model transform,
@@ -294,13 +313,27 @@ def test_offline_preserves_saved_configs_and_inline_settings(quiet_launcher):
     assert config.read_text() == '{"model":"ollama/saved"}'
 
 
+def test_empty_catalog_hides_the_image_seed_without_fetching_metadata(quiet_launcher):
+    launcher, home = quiet_launcher
+    with ollama_server(tags={"models": []}) as (host, calls):
+        result = run_quiet(launcher, home, OLLAMA_HOST=host)
+    assert result["resolved"] == {}
+    assert [path for path, _ in calls] == ["/api/tags"]
+
+
 def test_concurrent_quiet_launches_have_independent_observations(quiet_launcher):
     launcher, home = quiet_launcher
-    with ollama_server() as (host, _), ThreadPoolExecutor() as pool:
-        results = list(
-            pool.map(lambda _: run_quiet(launcher, home, OLLAMA_HOST=host), range(4))
-        )
-    assert len({json.dumps(result["resolved"]) for result in results}) == 1
+    with ExitStack() as stack, ThreadPoolExecutor(max_workers=4) as pool:
+        launches = []
+        for index in range(4):
+            name = f"session-{index}"
+            tags = {"models": [{"name": name}]}
+            host, _ = stack.enter_context(ollama_server(tags=tags))
+            launches.append((name, host, pool.submit(run_quiet, launcher, home, OLLAMA_HOST=host)))
+        for name, host, future in launches:
+            models = future.result()["resolved"]
+            assert models and set(models) == {name}
+            assert models[name]["settings"]["baseURL"] == host + "/v1"
     assert not list(home.iterdir())
 
 
@@ -388,28 +421,6 @@ def test_interactive_refresh_preserves_custom_ollama_provider():
     )
     assert updated["provider"]["ollama"] == provider
     assert updated["model"] == "ollama/chosen"
-
-
-@pytest.mark.parametrize(
-    "tags",
-    [
-        {"models": [{"name": "x" * 513}]},
-        {"models": [{"name": f"model-{i}"} for i in range(257)]},
-        {"models": [], "oversized": "x" * 2097152},
-    ],
-)
-def test_discovery_bounds_model_ids_catalog_and_response_size(tags):
-    with ollama_server(tags=tags) as (host, _):
-        assert ouc.discover_ollama(host) is None
-
-
-@pytest.mark.parametrize(
-    "name", ["probe-{env:NEURODESK_API_KEY}", "probe-{file:/private}"]
-)
-def test_discovered_interpolation_is_rejected_before_show_and_config(name):
-    with ollama_server(tags={"models": [{"name": name}]}) as (host, calls):
-        assert ouc.discover_ollama(host) is None
-    assert [path for path, _ in calls] == ["/api/tags"]
 
 
 @pytest.mark.parametrize("field", ["model", "endpoint"])

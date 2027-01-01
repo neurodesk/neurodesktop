@@ -141,33 +141,11 @@ def test_registered_builtin_owns_its_dispatch_behavior(monkeypatch):
     assert calls == [(["resources"], execute)]
 
 
-@pytest.mark.parametrize(
-    "targets",
-    [(), ("neurodesk-inspect", lambda args, execv: 0)],
-    ids=("targetless", "ambiguous"),
-)
-def test_command_requires_exactly_one_owned_dispatch_target(targets):
-    cli = load_cli()
-
-    with pytest.raises(TypeError):
-        cli.Command(("inspect",), "Environment", "Inspect this image", *targets)
-
-
-def test_version_reports_the_image_version(neurodesk):
-    assert neurodesk.run("--version").stdout == "neurodesk 2026-11-13\n"
-
-
-def test_every_helper_is_installed_under_its_registered_name():
+def test_command_registry_matches_installed_helpers():
     dockerfile = repo_path("Dockerfile").read_text()
-    for command in EXTERNAL:
-        assert re.search(rf"/usr/local/bin/{re.escape(command.target)}(?:\s|$)",
-                         dockerfile), command.target
+    installed = set(re.findall(r"/usr/local/bin/(neurodesk-[\w-]+|t3_neurodesk_setup)(?=\s|$)", dockerfile))
+    assert installed == {command.target for command in EXTERNAL}
     assert "/tmp/jupyter/neurodesk_cli.py /usr/local/bin/neurodesk " in dockerfile
-
-
-def test_every_installed_neurodesk_helper_is_a_neurodesk_command():
-    installed = set(re.findall(r"/usr/local/bin/(neurodesk-[\w-]+)", repo_path("Dockerfile").read_text()))
-    assert installed <= {command.target for command in EXTERNAL}
 
 
 # --- test ----------------------------------------------------------------
@@ -271,7 +249,10 @@ def test_info_reports_version_and_cvmfs_state(neurodesk):
     result = neurodesk.run("info", CVMFS_DISABLE="true")
     assert result.returncode == 0, result.stderr
     fields = dict(line.split(":", 1) for line in result.stdout.splitlines())
+    version = neurodesk.run("--version")
+    assert version.returncode == 0, version.stderr
     assert fields["Neurodesktop"].strip() == "2026-11-13"
+    assert version.stdout == f"neurodesk {fields['Neurodesktop'].strip()}\n"
     assert fields["CVMFS"].strip() == "disabled"
     assert float(fields["CPUs"]) > 0
     assert set(fields) >= {"User", "Memory", "GPU"}

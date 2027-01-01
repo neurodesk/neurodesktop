@@ -4,7 +4,7 @@ description: Two-tier test suite, per-area focused test commands, container
   build/run modes, and the negative-test convention
 parent: index.md
 status: current
-last-reviewed: "2026-12-28"
+last-reviewed: "2027-01-01"
 ---
 
 # Testing
@@ -367,6 +367,14 @@ The widget patch CLI uses frozen excerpts from the pinned upstream wheel under
 `tests/fixtures/widget-manager/`; changing its search constants cannot silently
 change those fixtures too.
 
+For each test, identify a plausible regression and the observation that would
+expose it. Consolidate cases that would fail on the same input for the same
+reason. Keep independent invariants and distinct execution paths. For example,
+the prompt-budget tests check that the retained text fits **and** that keeping
+one more character would exceed the JSON limit. A missing file after a timeout
+alone cannot prove that a child was stopped. The process test records the
+child's PID before checking that it exited.
+
 In checkout tests, reserve loopback ports or stub availability probes and clear
 inherited settings that override the defaults under test. Allow for busy hosts
 when setting hang guards and check required timing separately.
@@ -386,11 +394,12 @@ through the real document factory. The installed browser journey opens the
 example from the file browser, selects a universe and evidence mode, saves
 changed files through Jupyter Contents, and refreshes the graph.
 
-The Bash negative case requires a successful calculation and the specific
-missing-command error in executed cell output. An unrelated nbconvert failure
-fails the test. DataLad creates a local annexed dataset, saves and clones it,
+The Bash notebook carries an array between cells, computes the expected value,
+then reports the specific missing-command error in the failing cell. The PDF
+export test extracts text from the generated document and checks both the
+heading and code. DataLad creates a local annexed dataset, saves and clones it,
 retrieves exact content, drops the clone's content, and retrieves it again.
-Neither test needs an external dataset or account.
+These checks need no external dataset or account.
 
 The FSL notebook workflow executes the self-contained anatomical phantom
 (`tests/container/fixtures/fsl-bet/anatomical-phantom.ipynb`) over the
@@ -485,10 +494,11 @@ The same test checks that sesman's private session directory and mode-0660
 Xorg sockets grant the `xrdp` group access while excluding other users.
 
 Pull-request CI runs the checkout tier and native image acceptance. Release
-workflows also validate installed applications before promotion. Neither a
-version check nor a passing checkout suite proves every shipped application works. The
-[behavior audit](designs/test-behavior-audit-2026-10-03.md) records the coverage
-and remaining acceptance gaps.
+workflows also validate installed applications before promotion. The
+[October audit](designs/test-behavior-audit-2026-10-03.md) records application
+coverage and remaining acceptance gaps. The
+[January audit](designs/test-behavior-audit-2027-01-01.md) documents how
+duplicate checks were identified and which faults the replacements caught.
 
 ## Bundled code-server security regressions
 
@@ -703,6 +713,8 @@ in, and is installed next to the container tier at `/opt/tests/testlib.py`
 - `run_cmd_streams(cmd, cwd=, env=, timeout=)` — shell out and return
   `(exit_code, stdout, stderr)` when stdout is itself the value under test and
   diagnostics must remain separate. `env` overlays the caller's environment.
+- `run_workflow(args, cwd=, timeout=)` runs a pipeline with an argument list,
+  returns its status and combined output, and kills its process group on timeout.
 - `process_running(pid)` — whether a process is still running. It counts a
   zombie as exited, and a process that is reaped during the check as exited.
 
@@ -907,6 +919,15 @@ measures the chat completion. The controlled fixture also covers title requests.
 The controlled completion remains required without external services.
 
 ### Desktop tests
+
+The [Guacamole checkout tests](../tests/unit/test_guacamole_observation.py)
+drive the macOS clipboard shim in jsdom with the same dependencies as the
+launcher tests. They check paste ordering, focus restoration and delivery of
+a remote copy on the next gesture. In the image, the clipboard checks verify
+the script's cache key against its contents and transfer text from CLIPBOARD
+to PRIMARY on an isolated Xvfb display using the installed xrdp session hook.
+The credential checks read the VNC password file left by initialization and
+compare it with the encoded per-user secret across two starts.
 
 The private VS Code socket check in
 [`tests/container/test_security_policy.py`](../tests/container/test_security_policy.py)
@@ -1408,6 +1429,13 @@ with nonzero voxel values. Each runner executes `fslmaths -mul 2`; the assertion
 loads the output and checks every voxel and the affine. These tests skip only
 when CVMFS is explicitly disabled. A missing module or invalid output fails.
 Each execution has a 600-second timeout to allow a cold Apptainer launch.
+The session-scoped `fsl_environment` fixture verifies the module catalogue,
+Lmod and FSL before running the success and missing-module cases. The Nipype
+rename node and Snakemake dry run also exercise those engines when CVMFS is
+disabled.
+
+The interactive Slurm check verifies the job ID, rank, notebook UID and node
+reported by the scheduled task. The MUNGE check encodes and decodes a payload.
 
 The Slurm batch test waits for successful job completion and verifies a file
 written by the job. A 180-second deadline bounds queueing and execution, and
@@ -1493,22 +1521,22 @@ that the workflow fails with a non-zero exit code and does not produce output.
 This guards against silent failures caused by `set +euo pipefail` and `|| true`
 patterns in workflow scripts.
 
-A non-zero exit code on its own is **not** enough. `module load` also exits
-non-zero when Lmod is not installed at all, so a negative test that asserts only
-on the exit status passes on a machine with no Lmod, no CVMFS, and no pipeline
-tool — which is exactly how
-`test_nipype.py::test_nipype_nonexistent_module_fails` used to pass outside the
-container. Every negative test must therefore:
+A missing Lmod installation also produces a non-zero exit code. To distinguish
+the intended failure from a broken environment, follow the
+[Nipype example](../tests/container/test_nipype.py).
 
-1. execute a successful prerequisite check, such as loading FSL and importing
-   the pipeline library;
-2. use valid input so malformed data cannot cause the expected failure;
-3. check that the error identifies the deliberately missing module; and
-4. assert that the pipeline produced **no output file**. When module loading
+1. Verify the prerequisites by loading FSL and importing the pipeline library.
+2. Use valid input so malformed data cannot cause the expected failure.
+3. Check that the error identifies the deliberately missing module.
+4. Assert that the pipeline produced **no output file**. When module loading
    gates execution, also check that the interface was never entered.
 
-`test_nextflow.py::test_nextflow_nonexistent_module_fails` is the reference
-shape.
+In [Nextflow](../tests/container/test_nextflow.py) the same process runs for
+both module names. The failure case inspects the staged input, the task's
+`.command.err`, the working directory and the publication directory.
+[Snakemake](../tests/container/test_snakemake.py) captures Lmod's own stderr.
+Both runners can echo a command containing the missing name even when an
+unrelated error caused the failure.
 
 ## Building the Container
 
@@ -1669,6 +1697,13 @@ in the regular and native profiles still fail the probe. Native CC acceptance
 remains in [the Glass deployment contract](architecture/glass.md#acceptance).
 
 ### Shared startup regressions
+
+The [installed startup checks](../tests/container/test_startup_modes.py) wait
+for the deferred worker once per module. They check the current boot's Jupyter
+wait and completion, then probe local Slurm and compare the cached CVMFS server
+order with the active configuration when those services use lazy startup.
+External mounts need no selection cache. A fully eager boot must leave no
+deferred log or completion marker.
 
 The Lmod cache checks use a local module tree with the installed Lmod. They
 verify the reported cache directory under a custom `HOME`, with and without

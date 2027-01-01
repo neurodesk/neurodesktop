@@ -1,178 +1,67 @@
-"""Verify the bash Jupyter kernel is installed and usable."""
+"""Exercise the Bash kernel through Jupyter discovery and notebook execution."""
+
 import json
-import subprocess
 from pathlib import Path
+import subprocess
 
 
-KERNEL_SEARCH_ROOTS = (
-    "/opt/conda/share/jupyter/kernels",
-    "/usr/local/share/jupyter/kernels",
-    "/usr/share/jupyter/kernels",
-)
+JUPYTER = "/opt/conda/bin/jupyter"
 
 
-def _find_bash_kernelspec():
-    for root in KERNEL_SEARCH_ROOTS:
-        spec = Path(root) / "bash" / "kernel.json"
-        if spec.is_file():
-            return spec
-    return None
-
-
-def test_bash_kernelspec_installed():
-    """A 'bash' kernelspec should be discoverable by Jupyter."""
-    spec = _find_bash_kernelspec()
-    assert spec is not None, (
-        "bash kernelspec not found under any of: "
-        + ", ".join(KERNEL_SEARCH_ROOTS)
-    )
-    data = json.loads(spec.read_text())
-    assert data.get("language") == "bash", (
-        f"bash kernelspec has unexpected language field: {data!r}"
-    )
-
-
-def test_bash_kernel_listed_by_jupyter():
-    """`jupyter kernelspec list` should report the bash kernel."""
+def test_jupyter_discovers_the_system_bash_kernel():
     result = subprocess.run(
-        ["/opt/conda/bin/jupyter", "kernelspec", "list", "--json"],
-        capture_output=True,
-        text=True,
-        timeout=30,
+        [JUPYTER, "kernelspec", "list", "--json"],
+        capture_output=True, text=True, check=True, timeout=30,
     )
-    assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout)
-    kernels = payload.get("kernelspecs", {})
-    assert "bash" in kernels, (
-        f"bash kernel not in `jupyter kernelspec list`: {sorted(kernels)!r}"
-    )
+    bash = json.loads(result.stdout)["kernelspecs"]["bash"]
+    assert bash["spec"]["language"] == "bash"
+    assert Path(bash["resource_dir"]).parent in {
+        Path("/opt/conda/share/jupyter/kernels"),
+        Path("/usr/local/share/jupyter/kernels"),
+        Path("/usr/share/jupyter/kernels"),
+    }
 
 
-def test_bash_kernel_module_importable():
-    """The bash_kernel Python package must be importable from the conda env."""
-    result = subprocess.run(
-        ["/opt/conda/bin/python", "-c", "import bash_kernel; print(bash_kernel.__name__)"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == 0, (
-        f"bash_kernel is not importable: {result.stderr}"
-    )
-    assert "bash_kernel" in result.stdout
-
-
-def test_bash_kernel_executes_via_nbconvert(tmp_path):
-    """Execute a tiny bash notebook end-to-end via nbconvert to confirm the
-    kernel actually runs (not just that the spec file exists).
-    """
-    nb = {
+def test_bash_notebook_keeps_state_and_reports_the_failing_command(tmp_path):
+    """A successful computation must precede the deliberate shell error."""
+    sources = [
+        "values=(6 7)",
+        "printf '%s\\n' $((values[0] * values[1]))",
+        "funny-name-tool --version",
+    ]
+    notebook = {
         "cells": [
-            {
-                "cell_type": "code",
-                "execution_count": None,
-                "metadata": {},
-                "outputs": [],
-                "source": "echo hello-from-bash-kernel",
-            }
+            {"cell_type": "code", "id": f"bash-{index}", "source": source,
+             "execution_count": None, "metadata": {}, "outputs": []}
+            for index, source in enumerate(sources)
         ],
         "metadata": {
-            "kernelspec": {
-                "display_name": "Bash",
-                "language": "bash",
-                "name": "bash",
-            }
+            "kernelspec": {"display_name": "Bash", "language": "bash", "name": "bash"}
         },
         "nbformat": 4,
         "nbformat_minor": 5,
     }
-    nb_path = tmp_path / "bash_smoke.ipynb"
-    nb_path.write_text(json.dumps(nb))
-
+    path = tmp_path / "bash.ipynb"
+    path.write_text(json.dumps(notebook))
+    executed = tmp_path / "executed.ipynb"
     result = subprocess.run(
-        [
-            "/opt/conda/bin/jupyter",
-            "nbconvert",
-            "--to",
-            "notebook",
-            "--execute",
-            "--ExecutePreprocessor.kernel_name=bash",
-            "--output",
-            "bash_smoke.executed.ipynb",
-            str(nb_path),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        cwd=tmp_path,
-    )
-    assert result.returncode == 0, (
-        f"nbconvert failed to execute the bash notebook: {result.stderr}"
-    )
-
-    executed = json.loads((tmp_path / "bash_smoke.executed.ipynb").read_text())
-    outputs = executed["cells"][0].get("outputs", [])
-    assert outputs, "Bash cell produced no outputs after execution"
-    text = "".join(
-        o.get("text", "") if isinstance(o.get("text"), str) else "".join(o.get("text", []))
-        for o in outputs
-    )
-    assert "hello-from-bash-kernel" in text, (
-        f"bash kernel did not echo the expected output. Got: {text!r}"
-    )
-
-
-def test_bash_kernel_negative_nonexistent_command(tmp_path):
-    nb = {
-        "cells": [
-            {
-                "cell_type": "code",
-                "execution_count": None,
-                "metadata": {},
-                "outputs": [],
-                "source": "printf '%s\\n' $((6 * 7)); funny-name-tool --version",
-            }
-        ],
-        "metadata": {
-            "kernelspec": {
-                "display_name": "Bash",
-                "language": "bash",
-                "name": "bash",
-            }
-        },
-        "nbformat": 4,
-        "nbformat_minor": 5,
-    }
-    nb_path = tmp_path / "bash_negative.ipynb"
-    nb_path.write_text(json.dumps(nb))
-    out_name = "bash_negative.executed.ipynb"
-    result = subprocess.run(
-        [
-            "/opt/conda/bin/jupyter",
-            "nbconvert",
-            "--to",
-            "notebook",
-            "--execute",
-            "--allow-errors",
-            "--ExecutePreprocessor.kernel_name=bash",
-            "--output",
-            out_name,
-            str(nb_path),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        cwd=tmp_path,
+        [JUPYTER, "nbconvert", "--to", "notebook", "--execute", "--allow-errors",
+         "--output", executed.name, path.name],
+        capture_output=True, text=True, timeout=120, cwd=tmp_path,
     )
     assert result.returncode == 0, result.stderr
-    executed = json.loads((tmp_path / out_name).read_text())
-    cell = executed["cells"][0]
-    assert cell["execution_count"] is not None
-    chunks = []
-    for output in cell["outputs"]:
-        text = output.get("text", "")
-        chunks.append(text if isinstance(text, str) else "".join(text))
-        chunks.append(output.get("evalue", ""))
-    combined = "".join(chunks)
-    assert "42" in combined.splitlines(), combined
-    assert "funny-name-tool" in combined and "command not found" in combined, combined
+    setup, calculation, failure = json.loads(executed.read_text())["cells"]
+    for cell in (setup, calculation, failure):
+        assert cell["execution_count"] is not None
+    for cell in (setup, calculation):
+        assert not any(o["output_type"] == "error" for o in cell["outputs"]), cell["outputs"]
+    stdout = "".join(
+        "".join(output["text"]) for output in calculation["outputs"]
+        if output.get("name") == "stdout"
+    )
+    assert stdout.splitlines() == ["42"]
+    errors = "\n".join(
+        "".join(output.get("text", "")) + output.get("evalue", "")
+        for output in failure["outputs"]
+    )
+    assert "funny-name-tool" in errors and "command not found" in errors, errors

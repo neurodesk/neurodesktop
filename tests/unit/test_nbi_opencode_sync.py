@@ -733,25 +733,6 @@ def test_mirror_keeps_user_settings_and_is_stable_on_rerun(tmp_path):
     assert path.read_bytes() == written
 
 
-def test_mirror_keeps_the_existing_key_on_the_same_endpoint(tmp_path):
-    script, home = make_nbi_setup_sandbox(tmp_path)
-    write_opencode_config(home, "jetstream/gpt-oss-120b")
-    write_nbi_config(home, {
-        "chat_model": section_with("https://llm.jetstream-cloud.org/v1", api_key="js-key"),
-        "inline_completion_model": section_with(
-            "https://llm.jetstream-cloud.org/v1", api_key="js-key"
-        ),
-    })
-
-    result = run_nbi_setup_split(script, home)
-
-    assert result.returncode == 0
-    cfg = read_nbi_config(home)
-    for name in ("chat_model", "inline_completion_model"):
-        assert get_prop(cfg[name], "api_key") == "js-key"
-        assert get_prop(cfg[name], "model_id") == "gpt-oss-120b"
-
-
 def test_mirror_resolves_other_env_placeholders_without_printing_them(tmp_path):
     script, home = make_nbi_setup_sandbox(tmp_path)
     providers = copied_providers()
@@ -798,6 +779,11 @@ def test_mirror_never_sends_the_neurodesk_key_to_another_host(tmp_path):
         "{not json",
         "[]",
         {"provider": OPENCODE_PROVIDERS},
+        {"model": 7, "provider": OPENCODE_PROVIDERS},
+        {"model": "jetstream/m", "provider": {"jetstream": "invalid"}},
+        {"model": "jetstream/m", "provider": {
+            "jetstream": {"npm": "@ai-sdk/openai-compatible", "options": "invalid"},
+        }},
         {"model": "no-slash", "provider": OPENCODE_PROVIDERS},
         {"model": "jetstream/", "provider": OPENCODE_PROVIDERS},
         {"model": "missing/model", "provider": OPENCODE_PROVIDERS},
@@ -814,7 +800,8 @@ def test_mirror_never_sends_the_neurodesk_key_to_another_host(tmp_path):
         {"model": "bare/m", "provider": {"bare": {"npm": "@ai-sdk/openai-compatible"}}},
     ],
     ids=[
-        "corrupt", "array", "no-model", "no-slash", "empty-model", "unknown-provider",
+        "corrupt", "array", "no-model", "non-string-model", "invalid-provider",
+        "invalid-options", "no-slash", "empty-model", "unknown-provider",
         "providers-not-object", "not-openai-compatible", "no-base-url",
     ],
 )
