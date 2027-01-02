@@ -27,7 +27,10 @@ Image scan jobs install Trivy 0.70.0 directly from its GitHub release using
 [the shared installer](../../.github/scripts/install_trivy.sh). The installer
 selects the native architecture, retries downloads, and verifies the release
 checksum before installing. Scan and SBOM actions reuse that binary rather
-than downloading it through `get.trivy.dev`.
+than downloading it through `get.trivy.dev`. Image scans download the current
+vulnerability database and leave the scan action's cache off: each daily entry
+took about 1 GB of the repository's 10 GB Actions cache and was out of date by
+the next day.
 
 The shared [Trivy policy](../../.trivyignore.yaml) records individual scan
 exceptions. Each kernel CVE exception covers only the exact `linux-libc-dev`

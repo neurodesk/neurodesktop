@@ -97,7 +97,6 @@ start_cvmfs() {
             echo "[deferred] Creating CVMFS cache directory at $CACHE_DIR"
             mkdir -p "$CACHE_DIR"
         fi
-        chmod 755 "${HOME}"
     fi
 
     # Try autofs or external mount first

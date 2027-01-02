@@ -52,6 +52,11 @@ image="${url##*/}"
 image="${image%.simg}"
 printf '%s\n' "$image" >> "$FAKE_CURL_LOG"
 
+# Answer only once this many probes run at the same time.
+for ((i = 0; i < 500 && $(wc -l < "$FAKE_CURL_LOG") < ${FAKE_CURL_PEERS:-1}; i++)); do
+    /bin/sleep 0.01
+done
+
 if [[ "$image" == "${FAKE_TRANSPORT_IMAGE:-}" ]]; then
     printf '000'
     exit 7
@@ -91,6 +96,8 @@ def _run_checker(
     appears_on=2,
     attempts=2,
     download_fails=False,
+    jobs=None,
+    peers=1,
 ):
     tmp_path.mkdir(parents=True, exist_ok=True)
     inventory_file = tmp_path / "inventory.log"
@@ -123,8 +130,12 @@ def _run_checker(
             "OBJECT_STORAGE_INVENTORY_URL": "https://example.invalid/log.txt",
             "OBJECT_STORAGE_CHECK_ATTEMPTS": str(attempts),
             "OBJECT_STORAGE_RETRY_DELAY": "0",
+            "FAKE_CURL_PEERS": str(peers),
         }
     )
+    env.pop("OBJECT_STORAGE_PROBE_JOBS", None)
+    if jobs is not None:
+        env["OBJECT_STORAGE_PROBE_JOBS"] = str(jobs)
     result = subprocess.run(
         ["bash", str(CHECKER), "https://objects.example.invalid/neurodesk/"],
         capture_output=True,
@@ -146,7 +157,7 @@ def test_object_storage_check_accepts_a_complete_snapshot(tmp_path):
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Validated 2 object-storage inventory entries" in result.stdout
-    assert requests == ["present-one_1.0_20260101", "present-two_2.0_20260202"]
+    assert sorted(requests) == ["present-one_1.0_20260101", "present-two_2.0_20260202"]
 
 
 def test_object_storage_check_retries_only_missing_images(tmp_path):
@@ -160,11 +171,8 @@ def test_object_storage_check_retries_only_missing_images(tmp_path):
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "retrying 1 missing entry" in result.stdout
-    assert requests == [
-        "present_1.0_20260101",
-        "late_2.0_20260202",
-        "late_2.0_20260202",
-    ]
+    assert sorted(requests[:2]) == ["late_2.0_20260202", "present_1.0_20260101"]
+    assert requests[2:] == ["late_2.0_20260202"]
     assert sleep_log.read_text() == "0\n"
 
 
@@ -192,6 +200,7 @@ def test_object_storage_check_stops_on_a_transport_failure(tmp_path):
         "unreachable_1.0_20260101 categories:testing,\n"
         "unchecked_2.0_20260202 categories:testing,\n",
         transport_image="unreachable_1.0_20260101",
+        jobs=1,
     )
 
     assert result.returncode == 1
@@ -207,6 +216,7 @@ def test_object_storage_check_rejects_a_redirect(tmp_path):
         "unchecked_2.0_20260202 categories:testing,\n",
         present=("unchecked_2.0_20260202",),
         redirect_image="redirected_1.0_20260101",
+        jobs=1,
     )
 
     assert result.returncode == 1, result.stdout + result.stderr
@@ -214,6 +224,48 @@ def test_object_storage_check_rejects_a_redirect(tmp_path):
     assert "Validated" not in result.stdout
     assert requests == ["redirected_1.0_20260101"]
     assert not sleep_log.exists()
+
+
+def test_object_storage_check_probes_in_parallel_and_reports_in_order(tmp_path):
+    names = [f"tool-{i:02d}_1.0_20260101" for i in range(40)]
+    missing = names[3::10]
+    result, requests, _ = _run_checker(
+        tmp_path,
+        "".join(f"{name} categories:testing,\n" for name in names),
+        present=[name for name in names if name not in missing],
+        attempts=1,
+        peers=16,
+    )
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert sorted(requests) == names
+    reported = [line.split(": ")[2] for line in result.stdout.splitlines() if "entry is missing" in line]
+    assert reported == [f"{name}.simg" for name in missing]
+    found = [line.split()[1] for line in result.stdout.splitlines() if line.startswith("[DEBUG]")]
+    assert found == [f"{name}.simg" for name in names if name not in missing]
+
+
+def test_object_storage_check_prefers_a_transport_failure_over_missing_images(tmp_path):
+    result, _, sleep_log = _run_checker(
+        tmp_path,
+        "missing_1.0_20260101\nunreachable_1.0_20260101\nmissing_2.0_20260101\n",
+        transport_image="unreachable_1.0_20260101",
+        peers=3,
+    )
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "request failed for unreachable_1.0_20260101.simg (curl status 7, HTTP status 000)" in result.stdout
+    assert "Validated" not in result.stdout and "are missing" not in result.stdout
+    assert not sleep_log.exists()
+
+
+@pytest.mark.parametrize("jobs", ["0", "-1", "many"])
+def test_object_storage_check_rejects_an_invalid_probe_limit(tmp_path, jobs):
+    result, requests, _ = _run_checker(tmp_path, "present\n", present=("present",), jobs=jobs)
+
+    assert result.returncode == 1
+    assert "OBJECT_STORAGE_PROBE_JOBS must be a positive integer" in result.stdout
+    assert requests == []
 
 
 def test_object_storage_check_rejects_failed_or_empty_download(tmp_path):
@@ -361,7 +413,7 @@ def test_object_storage_check_reads_multi_domain_catalog_by_default(tmp_path):
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Validated 3 object-storage inventory entries" in result.stdout
-    assert requests == [
+    assert sorted(requests) == [
         "elastix_5.3.1_20261121",
         "neurodesktop-lite_20260428_20260813",
         "nextpyp_0.7.3_20261118",

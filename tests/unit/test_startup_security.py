@@ -370,7 +370,7 @@ def test_pr_image_validation_checks_rdp_restarts_after_the_scan():
     steps = workflow["jobs"]["image"]["steps"]
     check = next(step for step in steps if "verify_rdp_restart_image.sh" in step.get("run", ""))
     assert check["run"] == 'exec bash scripts/verify_rdp_restart_image.sh "$IMAGE_REF"'
-    assert "if" not in check
+    assert check["if"] == "needs.detect.outputs.build == 'true'"
     assert steps.index(check) > [step.get("name") for step in steps].index("Scan local candidate")
 
 

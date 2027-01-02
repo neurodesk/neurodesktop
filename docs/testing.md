@@ -341,9 +341,10 @@ dependency result fails the aggregate.
 Branches need not be up to date with `main` before merging. A missing, pending,
 or cancelled required check blocks a normal merge. Every pull request to `main`
 must emit all eight contexts, so these workflows must not gain workflow-level
-path filters. Renaming a required job also requires updating the ruleset in the
-same change. No merge queue is configured; add a `merge_group` trigger to each
-workflow before enabling one. Read the active configuration back with:
+path filters, nor the image job a job-level condition. Renaming a required job
+also requires updating the ruleset in the same change. No merge queue is
+configured; add a `merge_group` trigger to each workflow before enabling one.
+Read the active configuration back with:
 
 ```bash
 gh api repos/neurodesk/neurodesktop/rulesets/24091967
@@ -524,6 +525,11 @@ run SHA on disposable native runners. ARM64 runs on Fusion's
 External fork PRs use GitHub-hosted ARM64, and amd64 stays GitHub-hosted.
 Fusion uses the built-in Docker Buildx driver and shared `runner.temp` for
 the HPC bind mounts. Only GitHub-hosted jobs modify the AppArmor setting.
+The `detect` job compares the pull request's merge commit with its base. If no
+image input changed, both image checks skip their steps on a standard runner and
+succeed within seconds. Manual runs and failed comparisons always validate the
+image. Add any new image source or file the job executes to the list in that job;
+`pytest tests/unit/test_pr_image_validation.py` checks it against the Dockerfile.
 The workflow token has only `contents: read`. Checkout credentials are not persisted. The candidate stays
 local to each runner, and the workflow neither publishes nor promotes tags.
 Both architectures run the package-only sudo and foreign-UID HPC suites.

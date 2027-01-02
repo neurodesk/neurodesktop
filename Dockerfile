@@ -170,7 +170,7 @@ RUN --mount=type=bind,source=config/guacamole/guacamole-1.6.0-GUACAMOLE-2328.pat
        -e 's/^static guaclog_keydef\* guaclog_get_known_key/static const guaclog_keydef* guaclog_get_known_key/' \
        -e 's/guaclog_copy_key(guaclog_keydef\* keydef)/guaclog_copy_key(const guaclog_keydef* keydef)/' \
        -e 's/^    guaclog_keydef\* keydef;$/    const guaclog_keydef* keydef;/' src/guaclog/keydef.c \
-    && make \
+    && make -j"$(nproc)" \
     && make install \
     && test -e /usr/local/lib/libguac-client-rdp.so \
     && ldconfig \

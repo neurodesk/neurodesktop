@@ -240,6 +240,9 @@ for RDP initialization and VS Code isolation.
   `NEURODESKTOP_VNC_PORT`, `NEURODESKTOP_SFTP_PORT`:
   port overrides for the desktop stack; by default each is allocated
   automatically starting from its conventional port
+- `CATALINA_OPTS`: JVM options for Guacamole's Tomcat. `guacamole.sh` adds
+  `-Xmx512m` unless this variable, `JAVA_OPTS`, `JDK_JAVA_OPTIONS`, or
+  `JAVA_TOOL_OPTIONS` already sets a maximum heap size
 - `NEURODESKTOP_VOXL_RESIZE_SCALE`: desktop pixels per CSS pixel of the
   viewer's window in the
   [voxl desktop](architecture/desktop.md#voxl-desktop-streaming); defaults to
