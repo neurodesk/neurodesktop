@@ -34,6 +34,7 @@ env:
 jobs:
   prepare-build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       build_date: ${{ steps.metadata.outputs.build_date }}
     steps:
@@ -43,6 +44,7 @@ jobs:
   build-image:
     needs: prepare-build
     runs-on: ${{ matrix.platform.runs_on }}
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: write
@@ -168,6 +170,7 @@ jobs:
   merge-manifests:
     needs: [prepare-build, build-image, test-image, scan-image]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: write
       packages: write
@@ -338,6 +341,7 @@ jobs:
       contents: read
       packages: read
     runs-on: ${{ matrix.arch == 'arm64' && 'ibm-arm-nd-tests' || 'ubuntu-22.04' }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -495,6 +499,7 @@ jobs:
     needs: build-image
     # The builder has room for the Trivy cache and the exported image.
     runs-on: ${{ matrix.arch == 'arm64' && 'ibm-arm-neurodesktop' || 'ubuntu-22.04' }}
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: read

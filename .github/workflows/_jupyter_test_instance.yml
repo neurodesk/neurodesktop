@@ -23,6 +23,7 @@ jobs:
   test-jupyterhub:
     name: ${{ inputs.server_name }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       ADMIN_TOKEN: ${{ secrets.JUPYTER_TOKEN }}
       USER: ${{ inputs.user }}

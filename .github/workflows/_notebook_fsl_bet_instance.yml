@@ -23,6 +23,7 @@ jobs:
   test-notebooks:
     name: ${{ inputs.server_name }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       USER_TOKEN: ${{ secrets.JUPYTER_TOKEN }}
       USER: ${{ inputs.user }}

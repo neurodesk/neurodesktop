@@ -18,6 +18,7 @@ jobs:
   # reports the same omission and obscures the single publication failure.
   test_cvmfs_origin:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
     - name: check if the authoritative CVMFS repository is online and complete
@@ -36,6 +37,7 @@ jobs:
     env:
       CVMFS_INVENTORY_REPLICA_RETRY: "true"
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
     - name: download validated CVMFS inventory snapshot
@@ -57,6 +59,7 @@ jobs:
         cvmfs-melbourne.neurodesk.org 2027-01-01
         s1melbourne-cvmfs.openhtc.io 2027-01-01
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
