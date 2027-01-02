@@ -63,9 +63,14 @@ def _clean_apptainer_env(root: Path, *, runtime: str, extra: dict[str, str] | No
             ("APPTAINER", "SINGULARITY", "LIBGL_", "GALLIUM_", "VTEST_")
         )
     }
+    # Mirror environment_variables.sh's APPTAINER_HOME default (issue #804):
+    # under rootless Podman the mapped host UID from /proc/self/uid_map has no
+    # /etc/passwd entry inside the container, so Apptainer aborts with an empty
+    # session-directory home unless APPTAINER_HOME is set explicitly.
     env.update(
         HOME=str(home),
         NEURODESKTOP_RUNTIME=runtime,
+        APPTAINER_HOME=str(home),
         APPTAINER_CACHEDIR=str(cache),
         APPTAINER_TMPDIR=str(tmpdir),
         APPTAINER_BINDPATH="",

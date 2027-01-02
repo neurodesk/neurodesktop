@@ -1,12 +1,14 @@
 """Regression coverage for Apptainer home initialization."""
 
+import importlib.util
 import os
+from pathlib import Path
 import shlex
 import subprocess
 
 import pytest
 
-from testlib import resolve_source
+from testlib import repo_path, resolve_source
 
 
 ENV_SCRIPT = resolve_source(
@@ -55,3 +57,36 @@ def test_child_does_not_inherit_an_unusable_home(tmp_path):
     invalid.touch()
     for home in (None, "", tmp_path / "missing", invalid):
         assert _source_environment(home=home) == UNSET, home
+
+
+def test_glass_runtime_clean_apptainer_env_sets_apptainer_home(tmp_path, monkeypatch):
+    path = repo_path("tests/container/test_glass_runtime.py")
+    spec = importlib.util.spec_from_file_location("glass_runtime_container", path)
+    assert spec is not None and spec.loader is not None
+    glass_runtime = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(glass_runtime)
+    monkeypatch.setenv("APPTAINER_HOME", "/stale/inherited-home")
+    monkeypatch.setenv("SINGULARITY_HOME", "/stale/singularity-home")
+    monkeypatch.setenv("GALLIUM_DRIVER", "llvmpipe")
+    monkeypatch.setenv("NEURODESKTOP_DISABLE_VIRGL", "1")
+
+    env = glass_runtime._clean_apptainer_env(tmp_path, runtime="glass")
+
+    expected_home = str(tmp_path / "home")
+    assert env["HOME"] == expected_home
+    assert env["APPTAINER_HOME"] == expected_home
+    assert Path(env["APPTAINER_HOME"]).is_dir()
+    assert env["NEURODESKTOP_RUNTIME"] == "glass"
+    assert "SINGULARITY_HOME" not in env
+    assert "GALLIUM_DRIVER" not in env
+    assert "NEURODESKTOP_DISABLE_VIRGL" not in env
+
+    monkeypatch.delenv("APPTAINER_HOME", raising=False)
+    custom_home = tmp_path / "custom-home"
+    custom_home.mkdir()
+    overridden = glass_runtime._clean_apptainer_env(
+        tmp_path,
+        runtime="glass",
+        extra={"APPTAINER_HOME": str(custom_home)},
+    )
+    assert overridden["APPTAINER_HOME"] == str(custom_home)
