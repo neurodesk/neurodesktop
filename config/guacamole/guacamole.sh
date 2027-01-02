@@ -581,6 +581,17 @@ fi
 # they do not leak into Tomcat, guacd, or desktop session environments.
 unset NEURODESKTOP_GUACAMOLE_PASSWORD NEURODESKTOP_VNC_PASSWORD
 
+# The JVM otherwise sizes its heap from the memory of the whole host. Tomcat puts
+# CATALINA_OPTS after the other option variables, so a default there would
+# override a heap limit set in any of them.
+set_default_tomcat_heap() {
+    case " ${CATALINA_OPTS:-} ${JAVA_OPTS:-} ${JDK_JAVA_OPTIONS:-} ${JAVA_TOOL_OPTIONS:-}" in
+        *" -Xmx"*|*" -XX:MaxHeapSize="*|*" -XX:MaxRAM="*|*" -XX:MaxRAMPercentage="*) ;;
+        *) export CATALINA_OPTS="-Xmx512m${CATALINA_OPTS:+ ${CATALINA_OPTS}}" ;;
+    esac
+}
+
+set_default_tomcat_heap
 /usr/local/tomcat/bin/startup.sh
 
 # Guacamole daemon, started while Tomcat is still deploying - guacd forks and

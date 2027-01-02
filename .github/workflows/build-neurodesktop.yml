@@ -541,6 +541,9 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           skip-setup-trivy: true
+          # Trivy replaces a restored database that is out of date, so the action's
+          # daily cache costs about 1 GB per entry without saving the download.
+          cache: "false"
           image-ref: ${{ env.IMAGEID }}:run-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
           format: table
           exit-code: "1"

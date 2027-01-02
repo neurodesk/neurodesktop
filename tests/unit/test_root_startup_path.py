@@ -755,7 +755,8 @@ def test_deferred_cvmfs_prepares_cache_and_keeps_root_path(tmp_path, euid):
     else:
         assert run.security_call is None
         assert (run.home / "cvmfs_cache").is_dir()
-        assert stat.S_IMODE(run.home.stat().st_mode) == 0o755
+        # A home on shared storage must stay closed to other users.
+        assert stat.S_IMODE(run.home.stat().st_mode) == 0o700
     # Only root keeps its path; others take the one from environment_variables.sh.
     assert (run.final_path == run.incoming) == (euid == "0")
 
@@ -1633,5 +1634,5 @@ def test_pr_image_validation_checks_root_startup_path_after_the_scan():
         step for step in steps if "verify_root_startup_path_image.sh" in step.get("run", "")
     )
     assert check["run"] == 'exec bash scripts/verify_root_startup_path_image.sh "$IMAGE_REF"'
-    assert "if" not in check
+    assert check["if"] == "needs.detect.outputs.build == 'true'"
     assert steps.index(check) > [step.get("name") for step in steps].index("Scan local candidate")

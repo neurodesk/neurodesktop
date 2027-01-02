@@ -111,3 +111,29 @@ def test_image_default_and_runtime_both_install_the_loopback_policy():
     ) in dockerfile
     assert "/usr/bin/python3 -I /opt/neurodesktop/configure_tomcat.py" in launcher
     assert os.access(HELPER, os.R_OK)
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, "-Xmx512m"),
+        ({"CATALINA_OPTS": "-Dexample=1"}, "-Xmx512m -Dexample=1"),
+        ({"JAVA_TOOL_OPTIONS": "-XX:UseSVE=0"}, "-Xmx512m"),
+        ({"CATALINA_OPTS": "-Dexample=1 -Xmx2g"}, "-Dexample=1 -Xmx2g"),
+        ({"CATALINA_OPTS": "-XX:MaxRAMPercentage=50"}, "-XX:MaxRAMPercentage=50"),
+        ({"JAVA_OPTS": "-Xmx2g"}, "unset"),
+        ({"JAVA_TOOL_OPTIONS": "-Xmx2g"}, "unset"),
+    ],
+)
+def test_tomcat_heap_has_a_default_that_any_java_option_variable_overrides(options, expected):
+    launcher = repo_path("config/guacamole/guacamole.sh").read_text(encoding="utf-8")
+    name = "set_default_tomcat_heap"
+    body = launcher.split(f"{name}() {{", 1)[1].split("\n}\n", 1)[0]
+    assert f"\n{name}\n/usr/local/tomcat/bin/startup.sh\n" in launcher
+    variables = ("CATALINA_OPTS", "JAVA_OPTS", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS")
+    env = {key: value for key, value in os.environ.items() if key not in variables}
+    result = subprocess.run(
+        ["bash", "-c", f'{name}() {{{body}\n}}\n{name}\nbash -c \'printf %s "${{CATALINA_OPTS-unset}}"\''],
+        env={**env, **options}, capture_output=True, text=True, timeout=30, check=True,
+    )
+    assert result.stdout == expected

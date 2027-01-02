@@ -280,7 +280,8 @@ again once it returns.
 The scheduled [object-storage health workflow](../../.github/workflows/test-objectstorage.yml)
 checks a validated snapshot of the same Neurocommand inventory. Each object's
 HEAD request must finish successfully with HTTP 200. Redirects, other HTTP
-responses except 404, and transport failures stop the check. Missing objects
+responses except 404, and transport failures stop the check. Up to 16 requests
+run at once; set `OBJECT_STORAGE_PROBE_JOBS` to change the limit. Missing objects
 receive up to three total checks, with a 30-second delay between attempts by
 default. Persistent omissions produce one annotation per object and exit code 2.
 The checker reports publication omissions; it does not upload or repair objects.

@@ -109,8 +109,9 @@ def test_pr_candidates_use_the_release_security_scan_before_runtime_checks():
     assert scan["with"]["severity"] == "CRITICAL"
     for setting in ("format", "trivyignores", "timeout", "skip-files"):
         assert scan["with"][setting] == release_scan["with"][setting]
-    assert "if" not in scan and not scan.get("continue-on-error", False)
     build = next(step for step in steps if step.get("name") == "Build local candidate")
+    assert scan["if"] == build["if"] == "needs.detect.outputs.build == 'true'"
+    assert not scan.get("continue-on-error", False)
     runtime = next(step for step in steps if step.get("name") == "Validate Slurm under default Docker permissions")
     assert steps.index(build) < steps.index(scan) < steps.index(runtime)
     assert build["with"]["load"] is True

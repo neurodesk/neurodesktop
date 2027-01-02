@@ -170,7 +170,7 @@ RUN --mount=type=bind,source=config/guacamole/guacamole-1.6.0-GUACAMOLE-2328.pat
        -e 's/^static guaclog_keydef\* guaclog_get_known_key/static const guaclog_keydef* guaclog_get_known_key/' \
        -e 's/guaclog_copy_key(guaclog_keydef\* keydef)/guaclog_copy_key(const guaclog_keydef* keydef)/' \
        -e 's/^    guaclog_keydef\* keydef;$/    const guaclog_keydef* keydef;/' src/guaclog/keydef.c \
-    && make \
+    && make -j"$(nproc)" \
     && make install \
     && test -e /usr/local/lib/libguac-client-rdp.so \
     && ldconfig \
@@ -768,6 +768,10 @@ RUN --mount=type=bind,source=config/jupyter/patch_ipyniivue.py,target=/tmp/patch
     # inside its pytest11 plugin, which mdhtml 0.3.0 removed. Keep mdhtml on
     # the 0.2 line until aai-octavo supports mdhtml 0.3+.
     "mdhtml<0.3" \
+    # aai-octavo 0.0.8 (pulled in by nbdev) imports fastcore.basics._clsmethod
+    # inside its pytest11 plugin, which fastcore 2.3.48 removed. Keep fastcore
+    # below 2.3.48 until aai-octavo supports fastcore 2.3.48+.
+    "fastcore<2.3.48" \
     nf-core \
     pydra==1.0a13 \
     nipoppy \

@@ -186,6 +186,13 @@ CATALOG = (
         "<0.3",
         "aai-octavo 0.0.8 (pulled in by nbdev) imports mdhtml2dom in its pytest11 plugin, which mdhtml 0.3 removed.",
     ),
+    CatalogEntry(
+        "requirement:pypi:fastcore",
+        "pypi:fastcore",
+        "pypi",
+        "<2.3.48",
+        "aai-octavo 0.0.8 (pulled in by nbdev) imports fastcore.basics._clsmethod in its pytest11 plugin, which fastcore 2.3.48 removed.",
+    ),
 )
 
 

@@ -7,6 +7,7 @@ CATALOG_URL="${OBJECT_STORAGE_CATALOG_URL:-https://apps-catalog.scigetorg.worker
 CATALOG_USER_AGENT="${OBJECT_STORAGE_CATALOG_USER_AGENT:-neurodesk-objectstorage-check}"
 CHECK_ATTEMPTS="${OBJECT_STORAGE_CHECK_ATTEMPTS:-3}"
 RETRY_DELAY="${OBJECT_STORAGE_RETRY_DELAY:-30}"
+PROBE_JOBS="${OBJECT_STORAGE_PROBE_JOBS:-16}"
 SERVER_ADDRESS="${1:-}"
 
 if [[ -z "$SERVER_ADDRESS" ]]; then
@@ -21,6 +22,10 @@ if [[ ! "$CHECK_ATTEMPTS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if [[ ! "$RETRY_DELAY" =~ ^[0-9]+$ ]]; then
     echo "ERROR: OBJECT_STORAGE_RETRY_DELAY must be a non-negative integer."
+    exit 1
+fi
+if [[ ! "$PROBE_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: OBJECT_STORAGE_PROBE_JOBS must be a positive integer."
     exit 1
 fi
 
@@ -183,34 +188,76 @@ if [[ "$invalid_count" -ne 0 ]]; then
     exit 1
 fi
 
+# Print "image<TAB>result<TAB>curl status<TAB>HTTP status" for one container.
+probe_image() {
+    local curl_status=0
+    local http_code
+    local image="$1"
+    local result=failed
+
+    http_code=$(curl \
+        --connect-timeout 10 \
+        --max-time 30 \
+        --output /dev/null \
+        --silent \
+        --head \
+        --fail \
+        --write-out "%{http_code}" \
+        "${SERVER_ADDRESS}${image}.simg") || curl_status=$?
+    if [[ "$curl_status" -eq 0 && "$http_code" == "200" ]]; then
+        result=present
+    elif [[ "$http_code" == "404" ]]; then
+        result=missing
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$image" "$result" "$curl_status" "${http_code:-unavailable}"
+    # xargs starts no further probes after exit status 255.
+    [[ "$result" != failed ]] || exit 255
+}
+export -f probe_image
+export SERVER_ADDRESS
+
 missing_images=()
 find_missing_images() {
     local curl_status
+    local failed_count=0
     local http_code
     local image
+    local probe_status=0
+    local result
+    local unfinished_count=0
     local -a candidates=("$@")
+    local -A results=()
 
     missing_images=()
+    # The inner shell expands its own argument.
+    # shellcheck disable=SC2016
+    printf '%s\0' "${candidates[@]}" |
+        xargs -0 -n 1 -P "$PROBE_JOBS" bash -c 'probe_image "$1"' probe_image \
+            > "$workdir/probes.tsv" || probe_status=$?
+    while IFS=$'\t' read -r image result; do
+        results["$image"]="$result"
+    done < "$workdir/probes.tsv"
+
+    # Report in inventory order, whichever probe finished first.
     for image in "${candidates[@]}"; do
-        curl_status=0
-        http_code=$(curl \
-            --connect-timeout 10 \
-            --max-time 30 \
-            --output /dev/null \
-            --silent \
-            --head \
-            --fail \
-            --write-out "%{http_code}" \
-            "${SERVER_ADDRESS}${image}.simg") || curl_status=$?
-        if [[ "$curl_status" -eq 0 && "$http_code" == "200" ]]; then
-            echo "[DEBUG] ${image}.simg exists in $SERVER_ADDRESS"
-        elif [[ "$http_code" == "404" ]]; then
-            missing_images+=("$image")
-        else
-            echo "ERROR: object-storage request failed for ${image}.simg (curl status $curl_status, HTTP status ${http_code:-unavailable})."
-            return 1
-        fi
+        IFS=$'\t' read -r result curl_status http_code <<< "${results[$image]:-unfinished}"
+        case "$result" in
+            present) echo "[DEBUG] ${image}.simg exists in $SERVER_ADDRESS" ;;
+            missing) missing_images+=("$image") ;;
+            failed)
+                echo "ERROR: object-storage request failed for ${image}.simg (curl status $curl_status, HTTP status $http_code)."
+                failed_count=$((failed_count + 1))
+                ;;
+            *) unfinished_count=$((unfinished_count + 1)) ;;
+        esac
     done
+    if [[ "$failed_count" -ne 0 ]]; then
+        return 1
+    fi
+    if [[ "$probe_status" -ne 0 || "$unfinished_count" -ne 0 ]]; then
+        echo "ERROR: $unfinished_count object-storage probes did not finish (xargs status $probe_status)."
+        return 1
+    fi
 }
 
 find_missing_images "${images[@]}"

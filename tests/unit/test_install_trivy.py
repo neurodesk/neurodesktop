@@ -80,12 +80,26 @@ def test_all_scan_actions_use_verified_installer():
     for workflow in workflows:
         for job in yaml.safe_load(workflow.read_text()).get("jobs", {}).values():
             installed = False
+            condition = None
             for step in job.get("steps", []):
                 if step.get("run") == "bash .github/scripts/install_trivy.sh":
-                    assert not step.get("if")
+                    condition = step.get("if")
                     installed = True
                 if step.get("uses", "").startswith("aquasecurity/trivy-action@"):
                     scanners += 1
                     assert installed, workflow.name
+                    assert step.get("if") == condition, workflow.name
                     assert step["with"]["skip-setup-trivy"] is True
     assert scanners == 6
+
+
+@pytest.mark.parametrize("name", [
+    "pr-image-validation.yml", "build-neurodesktop.yml",
+    "build-neurodesktop-dev.yml", "build-neurodesktop-test.yml",
+])
+def test_image_scans_do_not_fill_the_actions_cache(name):
+    """Each entry takes about 1 GB of the repository's 10 GB and is out of date a day later."""
+    jobs = yaml.safe_load(repo_path(f".github/workflows/{name}").read_text())["jobs"]
+    scans = [step for job in jobs.values() for step in job.get("steps", [])
+             if step.get("uses", "").startswith("aquasecurity/trivy-action@")]
+    assert [scan["with"]["cache"] for scan in scans] == ["false"]

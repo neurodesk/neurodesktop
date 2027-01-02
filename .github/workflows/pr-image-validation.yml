@@ -13,9 +13,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Both image checks are required, so a pull request must always report them.
+  # Path filters or a job-level condition would leave them pending.
+  detect:
+    name: Detect image changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      # Anything but an explicit "false" validates the image.
+      build: ${{ steps.changes.outputs.build != 'false' }}
+    steps:
+      - name: Checkout candidate and its base
+        continue-on-error: true
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Compare image inputs
+        id: changes
+        continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          image_inputs=(
+            Dockerfile
+            .dockerignore
+            .trivyignore.yaml
+            config/
+            extensions/
+            scripts/
+            tests/container/
+            tests/fixtures/
+            tests/conftest.py
+            tests/testlib.py
+            tests/pytest.ini
+            .github/actions/
+            .github/scripts/
+            .github/workflows/pr-image-validation.yml
+          )
+          # A pull request runs on a merge commit whose first parent is the base.
+          build=true
+          if [ "$EVENT_NAME" = pull_request ] \
+            && git rev-parse --verify --quiet 'HEAD^2' \
+            && git diff --quiet 'HEAD^1' HEAD -- "${image_inputs[@]}"; then
+            build=false
+          fi
+          echo "build=$build" | tee -a "$GITHUB_OUTPUT"
+
   image:
     name: Installed image (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+    needs: detect
+    # Required checks: this job always runs. Without image changes its steps are
+    # skipped, so it needs no native runner.
+    runs-on: ${{ needs.detect.outputs.build == 'true' && matrix.runner || 'ubuntu-latest' }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -32,7 +83,11 @@ jobs:
     env:
       IMAGE_REF: neurodesktop-pr:run-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
     steps:
+      - name: Report unchanged image inputs
+        if: needs.detect.outputs.build != 'true'
+        run: echo "This pull request changes no image input, so there is no image to validate."
       - name: Checkout candidate
+        if: needs.detect.outputs.build == 'true'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.sha }}
@@ -40,7 +95,7 @@ jobs:
       # Run in the background alongside Buildx setup and image build: the runner
       # starts with room for it, and foreground removal blocked amd64 runs ~3.4m.
       - name: Make room on the disposable runner
-        if: runner.environment == 'github-hosted'
+        if: needs.detect.outputs.build == 'true' && runner.environment == 'github-hosted'
         run: |
           sudo nohup rm -rf \
             /usr/share/dotnet \
@@ -50,9 +105,10 @@ jobs:
             /usr/local/share/boost \
             /usr/share/swift >/dev/null 2>&1 &
       - name: Set up Docker Buildx
-        if: runner.environment == 'github-hosted'
+        if: needs.detect.outputs.build == 'true' && runner.environment == 'github-hosted'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build local candidate
+        if: needs.detect.outputs.build == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -66,15 +122,21 @@ jobs:
             NEURODESKTOP_VERSION=pr-${{ github.event.pull_request.number || github.run_id }}
           cache-from: type=registry,ref=ghcr.io/neurodesk/neurodesktop:latest
       - name: Release build cache before image export
+        if: needs.detect.outputs.build == 'true'
         run: |
           docker buildx prune --all --force
           df -h /
       - name: Install pinned Trivy from GitHub releases
+        if: needs.detect.outputs.build == 'true'
         run: bash .github/scripts/install_trivy.sh
       - name: Scan local candidate
+        if: needs.detect.outputs.build == 'true'
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           skip-setup-trivy: true
+          # Trivy replaces a restored database that is out of date, so the action's
+          # daily cache costs about 1 GB per entry without saving the download.
+          cache: "false"
           image-ref: ${{ env.IMAGE_REF }}
           format: table
           exit-code: "1"
@@ -83,39 +145,44 @@ jobs:
           timeout: 25m0s
           skip-files: /opt/rclone-v1.60.1-linux-amd64/README.txt,/opt/rclone-v1.60.1-linux-amd64/README.html,/opt/rclone-v1.60.1-linux-amd64/rclone.1,/opt/code-server/lib/vscode/package.json,/opt/code-server/lib/vscode/extensions/handlebars/package.json
       - name: Validate Slurm under default Docker permissions
+        if: needs.detect.outputs.build == 'true'
         run: exec bash scripts/verify_slurm_image.sh "$IMAGE_REF"
       - name: Validate RDP recovery across container restarts
+        if: needs.detect.outputs.build == 'true'
         run: exec bash scripts/verify_rdp_restart_image.sh "$IMAGE_REF"
       - name: Validate root startup uses system programs only
+        if: needs.detect.outputs.build == 'true'
         run: exec bash scripts/verify_root_startup_path_image.sh "$IMAGE_REF"
       - name: Permit nested scientific containers on the disposable runner
-        if: runner.environment == 'github-hosted'
+        if: needs.detect.outputs.build == 'true' && runner.environment == 'github-hosted'
         run: |
           sysctl -n kernel.apparmor_restrict_unprivileged_userns > "$RUNNER_TEMP/neurodesktop-userns-policy"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Validate package-only sudo and portable applications
+        if: needs.detect.outputs.build == 'true'
         run: exec bash .github/scripts/validate_image_runtime.sh "$IMAGE_REF" regular true packages false
       - name: Validate foreign UID and HPC startup
+        if: needs.detect.outputs.build == 'true'
         # Only the workspace is shared with Fusion's Docker sidecar.
         env:
           TMPDIR: ${{ runner.temp }}
         run: exec bash .github/scripts/validate_image_runtime.sh "$IMAGE_REF" hpc
       - name: Install CVMFS
-        if: matrix.arch == 'amd64'
+        if: needs.detect.outputs.build == 'true' && matrix.arch == 'amd64'
         uses: cvmfs-contrib/github-action-cvmfs@72f2a8d366043978d6aebee154bc9ed321c2f2a8 # v5.6
       - name: Select scientific tool mirrors
-        if: matrix.arch == 'amd64'
+        if: needs.detect.outputs.build == 'true' && matrix.arch == 'amd64'
         run: |
           NEURODESKTOP_CVMFS_TARGET_CONFIG="$RUNNER_TEMP/neurodesk-cvmfs.conf" \
           NEURODESKTOP_CVMFS_CACHE_FILE="$RUNNER_TEMP/neurodesk-cvmfs-selection.env" \
             bash config/jupyter/cvmfs_server_select.sh --force-probe
       - name: Locate scientific tool cache
         id: cvmfs-cache-key
-        if: matrix.arch == 'amd64'
+        if: needs.detect.outputs.build == 'true' && matrix.arch == 'amd64'
         run: bash .github/scripts/cvmfs_ci_cache.sh init amd64 >> "$GITHUB_OUTPUT"
       - name: Restore scientific tool cache
         id: cvmfs-cache
-        if: matrix.arch == 'amd64'
+        if: needs.detect.outputs.build == 'true' && matrix.arch == 'amd64'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.cvmfs-cache-key.outputs.path }}
@@ -123,10 +190,10 @@ jobs:
           restore-keys: ${{ steps.cvmfs-cache-key.outputs.restore-prefix }}
       - name: Use scientific tool cache
         id: cvmfs-cache-prepare
-        if: matrix.arch == 'amd64'
+        if: needs.detect.outputs.build == 'true' && matrix.arch == 'amd64'
         run: bash .github/scripts/cvmfs_ci_cache.sh prepare
       - name: Mount scientific tools
-        if: matrix.arch == 'amd64'
+        if: needs.detect.outputs.build == 'true' && matrix.arch == 'amd64'
         run: |
           sudo mkdir -p /etc/cvmfs/keys/ardc.edu.au
           sudo cp config/cvmfs/neurodesk.ardc.edu.au.pub /etc/cvmfs/keys/ardc.edu.au/
@@ -135,10 +202,10 @@ jobs:
           sudo cvmfs_config setup
           ls /cvmfs/neurodesk.ardc.edu.au
       - name: Validate scientific and desktop applications with required WebGL
-        if: matrix.arch == 'amd64'
+        if: needs.detect.outputs.build == 'true' && matrix.arch == 'amd64'
         run: exec bash .github/scripts/validate_image_runtime.sh "$IMAGE_REF" acceptance
       - name: Report scientific mount status
-        if: always() && matrix.arch == 'amd64'
+        if: always() && needs.detect.outputs.build == 'true' && matrix.arch == 'amd64'
         run: |
           if command -v cvmfs_config >/dev/null 2>&1; then
             sudo timeout 20 cvmfs_talk -i neurodesk.ardc.edu.au host info || true
@@ -157,12 +224,12 @@ jobs:
           path: ${{ steps.cvmfs-cache-key.outputs.path }}
           key: ${{ steps.cvmfs-cache-key.outputs.key }}
       - name: Restore host user namespace policy
-        if: always() && runner.environment == 'github-hosted'
+        if: always() && needs.detect.outputs.build == 'true' && runner.environment == 'github-hosted'
         run: |
           if [ -s "$RUNNER_TEMP/neurodesktop-userns-policy" ]; then
             read -r userns_policy < "$RUNNER_TEMP/neurodesktop-userns-policy"
             sudo sysctl -w "kernel.apparmor_restrict_unprivileged_userns=$userns_policy"
           fi
       - name: Remove candidate
-        if: always()
+        if: always() && needs.detect.outputs.build == 'true'
         run: docker image rm "$IMAGE_REF" || true

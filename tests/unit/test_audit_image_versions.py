@@ -280,3 +280,23 @@ def test_mdhtml_constraint_holds_below_incompatible_0_3_line(tmp_path):
     assert row["latest_compatible"] == "0.2.5"
     assert row["latest_upstream"] == "0.3.2"
     assert row["status"] == "held"
+
+
+def test_fastcore_constraint_holds_below_incompatible_2_3_48_release(tmp_path):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text('RUN pip install nbdev "fastcore<2.3.48"\n', encoding="utf-8")
+    fixtures = tmp_path / "releases.json"
+    fixtures.write_text(
+        json.dumps({"pypi:fastcore": ["2.3.47", "2.3.48", "2.3.49"]}),
+        encoding="utf-8",
+    )
+
+    completed = run_audit(dockerfile, fixtures)
+
+    assert completed.returncode == 0, completed.stdout
+    row = json.loads(completed.stdout)["dependencies"][0]
+    assert row["key"] == "pypi:fastcore"
+    assert row["current"] == "<2.3.48"
+    assert row["latest_compatible"] == "2.3.47"
+    assert row["latest_upstream"] == "2.3.49"
+    assert row["status"] == "held"
