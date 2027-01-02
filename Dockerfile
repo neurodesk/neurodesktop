@@ -768,6 +768,10 @@ RUN --mount=type=bind,source=config/jupyter/patch_ipyniivue.py,target=/tmp/patch
     # inside its pytest11 plugin, which mdhtml 0.3.0 removed. Keep mdhtml on
     # the 0.2 line until aai-octavo supports mdhtml 0.3+.
     "mdhtml<0.3" \
+    # aai-octavo 0.0.8 (pulled in by nbdev) imports fastcore.basics._clsmethod
+    # inside its pytest11 plugin, which fastcore 2.3.48 removed. Keep fastcore
+    # below 2.3.48 until aai-octavo supports fastcore 2.3.48+.
+    "fastcore<2.3.48" \
     nf-core \
     pydra==1.0a13 \
     nipoppy \
